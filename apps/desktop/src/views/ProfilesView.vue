@@ -1,0 +1,703 @@
+<script setup lang="ts">
+import { computed, onMounted, ref } from "vue";
+import { useRouter } from "vue-router";
+import {
+  NAlert,
+  NButton,
+  NCollapse,
+  NCollapseItem,
+  NInput,
+  NModal,
+  NTag,
+  NTooltip,
+  useDialog,
+  useMessage,
+} from "naive-ui";
+import { invokeCommand, toApiError, type Binding, type HotkeyCombo, type PhysicalMouseButton, type Profile, type TriggerSpec } from "../api";
+import { useEngineStore } from "../stores/engine";
+import { triggerEquivalenceKey } from "../utils/bindingRules";
+import {
+  PLAYBACK_MODE_LABELS,
+  hotkeyComboLabel,
+  triggerLabel,
+} from "../utils/labels";
+import MouseSlotCard from "../components/MouseSlotCard.vue";
+import BindingEditorModal from "../components/BindingEditorModal.vue";
+import HotkeyCaptureModal from "../components/HotkeyCaptureModal.vue";
+
+const router = useRouter();
+const engineStore = useEngineStore();
+const message = useMessage();
+const dialog = useDialog();
+
+const selectedProfileId = ref<string>("");
+const busy = ref(false);
+
+const sortedProfiles = computed(() =>
+  [...engineStore.profiles].sort((a, b) => a.order - b.order),
+);
+
+const activeProfileId = computed(
+  () =>
+    engineStore.engineStatus?.activeProfileId ||
+    engineStore.profilesActiveId ||
+    (sortedProfiles.value[0]?.id ?? ""),
+);
+
+const viewedProfile = computed<Profile | null>(() => {
+  if (sortedProfiles.value.length === 0) return null;
+  return (
+    sortedProfiles.value.find((p) => p.id === selectedProfileId.value) ??
+    sortedProfiles.value.find((p) => p.id === activeProfileId.value) ??
+    sortedProfiles.value[0]
+  );
+});
+
+const viewedIndex = computed(() =>
+  viewedProfile.value
+    ? sortedProfiles.value.findIndex((p) => p.id === viewedProfile.value!.id)
+    : -1,
+);
+
+const editName = ref("");
+const editNotes = ref("");
+const renameModalOpen = ref(false);
+const renameModalName = ref("");
+const renameModalNotes = ref("");
+
+const createModalOpen = ref(false);
+const createName = ref("");
+const createCopySelected = ref(false);
+
+const captureHotkeyOpen = ref(false);
+const bindingEditorOpen = ref(false);
+const editingBinding = ref<Binding | null>(null);
+const presetTrigger = ref<TriggerSpec | null>(null);
+
+function macroNameById(id: string | null | undefined): string {
+  if (!id) return "未分配";
+  const m = engineStore.macros.find((x) => x.id === id);
+  return m ? m.name : `未知宏（${id.slice(0, 8)}…）`;
+}
+
+function bindingSummary(b: Binding): string {
+  if (b.mode === "pressReleasePair") {
+    return `按下：${macroNameById(b.onPressMacroId)} / 松开：${macroNameById(b.onReleaseMacroId)}`;
+  }
+  return macroNameById(b.macroId);
+}
+
+function bindingForMouse(button: PhysicalMouseButton): Binding | null {
+  if (!viewedProfile.value) return null;
+  return (
+    viewedProfile.value.bindings.find(
+      (b) => b.trigger.type === "mouse_button" && b.trigger.button === button,
+    ) ?? null
+  );
+}
+
+const keyboardBindings = computed(() =>
+  (viewedProfile.value?.bindings ?? []).filter(
+    (b) => b.trigger.type === "keyboard_hotkey",
+  ),
+);
+
+function syncEditFields(p: Profile | null) {
+  editName.value = p?.name ?? "";
+  editNotes.value = p?.notes ?? "";
+}
+
+function selectProfile(p: Profile) {
+  selectedProfileId.value = p.id;
+  syncEditFields(p);
+}
+
+onMounted(async () => {
+  if (!engineStore.initialized && !engineStore.initializing) {
+    await engineStore.init();
+  }
+  selectedProfileId.value = activeProfileId.value;
+  syncEditFields(viewedProfile.value);
+  if (!engineStore.settings) {
+    try {
+      await engineStore.refreshSettings();
+    } catch {
+      // 顶栏/设置页也可重试
+    }
+  }
+});
+
+function applyError(e: unknown, prefix = "操作失败") {
+  const err = toApiError(e);
+  if (err.code === "PROFILE_MIN_REQUIRED") {
+    message.warning("至少需要保留一套方案，不允许删除最后一套（可改为清空其绑定）");
+    return;
+  }
+  message.error(`${prefix}：${err.message}（${err.code}）`);
+}
+
+async function activateProfile(id: string) {
+  busy.value = true;
+  try {
+    await engineStore.switchProfile(id);
+    message.success("已切换激活方案");
+  } catch (e) {
+    applyError(e, "切换方案失败");
+  } finally {
+    busy.value = false;
+  }
+}
+
+async function createProfileSubmit() {
+  busy.value = true;
+  try {
+    const p = await invokeCommand("create_profile", {
+      name: createName.value.trim(),
+      copyFromId:
+        createCopySelected.value && viewedProfile.value
+          ? viewedProfile.value.id
+          : undefined,
+    });
+    await engineStore.refreshProfiles();
+    selectedProfileId.value = p.id;
+    syncEditFields(p);
+    createModalOpen.value = false;
+    createName.value = "";
+    message.success(`已创建方案「${p.name}」`);
+  } catch (e) {
+    applyError(e, "新建方案失败");
+  } finally {
+    busy.value = false;
+  }
+}
+
+async function duplicateViewed() {
+  const src = viewedProfile.value;
+  if (!src) return;
+  busy.value = true;
+  try {
+    const p = await invokeCommand("create_profile", {
+      name: `${src.name} 副本`,
+      copyFromId: src.id,
+    });
+    await engineStore.refreshProfiles();
+    selectedProfileId.value = p.id;
+    syncEditFields(p);
+    message.success(`已复制方案为「${p.name}」`);
+    message.info("提示：复制的方案仍共享宏库中的宏本体，修改宏会影响所有引用它的方案");
+  } catch (e) {
+    applyError(e, "复制方案失败");
+  } finally {
+    busy.value = false;
+  }
+}
+
+function openRenameModal() {
+  const p = viewedProfile.value;
+  if (!p) return;
+  renameModalName.value = p.name;
+  renameModalNotes.value = p.notes;
+  renameModalOpen.value = true;
+}
+
+async function saveRename(name: string, notes: string) {
+  const p = viewedProfile.value;
+  if (!p) return;
+  if (!name.trim()) {
+    message.warning("方案名称不能为空");
+    return;
+  }
+  busy.value = true;
+  try {
+    const updated = await invokeCommand("rename_profile", {
+      id: p.id,
+      name: name.trim(),
+      notes,
+    });
+    await engineStore.refreshProfiles();
+    syncEditFields(updated);
+    renameModalOpen.value = false;
+    message.success("方案名称与备注已保存");
+  } catch (e) {
+    applyError(e, "保存名称失败");
+  } finally {
+    busy.value = false;
+  }
+}
+
+function confirmDeleteViewed() {
+  const p = viewedProfile.value;
+  if (!p) return;
+  if (sortedProfiles.value.length <= 1) {
+    message.warning("至少需要保留一套方案，最后一套方案不可删除");
+    return;
+  }
+  const isActive = p.id === activeProfileId.value;
+  dialog.warning({
+    title: `删除方案「${p.name}」？`,
+    content: isActive
+      ? "这是当前激活方案。删除后引擎会先安全切换到剩余方案中排序最前的一套再继续删除，宏库中的宏本体不会被删除。"
+      : "仅删除这套方案及其按键绑定规则，不会删除宏库中的宏本体。此操作不可撤销。",
+    positiveText: "确认删除",
+    negativeText: "取消",
+    onPositiveClick: async () => {
+      try {
+        const res = await invokeCommand("delete_profile", { id: p.id });
+        engineStore.applyProfilesState(res);
+        selectedProfileId.value = res.activeProfileId;
+        syncEditFields(viewedProfile.value);
+        message.success("方案已删除");
+      } catch (e) {
+        applyError(e, "删除方案失败");
+      }
+    },
+  });
+}
+
+async function moveViewed(delta: -1 | 1) {
+  const idx = viewedIndex.value;
+  if (idx < 0) return;
+  const target = idx + delta;
+  if (target < 0 || target >= sortedProfiles.value.length) return;
+  const orderedIds = sortedProfiles.value.map((p) => p.id);
+  const [moved] = orderedIds.splice(idx, 1);
+  orderedIds.splice(target, 0, moved);
+  busy.value = true;
+  try {
+    const res = await invokeCommand("reorder_profiles", { orderedIds });
+    engineStore.applyProfilesState(res);
+    message.success("方案顺序已保存");
+  } catch (e) {
+    applyError(e, "调整顺序失败");
+  } finally {
+    busy.value = false;
+  }
+}
+
+function openSlotEditor(button: PhysicalMouseButton) {
+  editingBinding.value = bindingForMouse(button);
+  presetTrigger.value = { type: "mouse_button", button };
+  bindingEditorOpen.value = true;
+}
+
+function openEditExisting(b: Binding) {
+  editingBinding.value = b;
+  presetTrigger.value = null;
+  bindingEditorOpen.value = true;
+}
+
+async function unbind(b: Binding) {
+  const p = viewedProfile.value;
+  if (!p) return;
+  try {
+    await invokeCommand("remove_binding", { profileId: p.id, bindingId: b.id });
+    await engineStore.refreshProfiles();
+    message.success("已解绑该槽位（相关循环任务如存在会被安全取消）");
+  } catch (e) {
+    applyError(e, "解绑失败");
+  }
+}
+
+function editMacroJump(macroId: string) {
+  void router.push({ path: "/macros", query: { id: macroId } });
+}
+
+function startAddKeyboardBinding() {
+  captureHotkeyOpen.value = true;
+}
+
+function onKeyboardCaptured(combo: HotkeyCombo | null) {
+  if (!combo || !viewedProfile.value) return;
+  const trigger: TriggerSpec = {
+    type: "keyboard_hotkey",
+    ctrl: combo.ctrl,
+    alt: combo.alt,
+    shift: combo.shift,
+    win: combo.win,
+    key: combo.key,
+  };
+  const tKey = triggerEquivalenceKey(trigger);
+  const existing = viewedProfile.value.bindings.find(
+    (b) => triggerEquivalenceKey(b.trigger) === tKey,
+  );
+  if (existing) {
+    message.info("该键盘组合在当前方案已有绑定，已为您打开编辑窗口");
+    openEditExisting(existing);
+    return;
+  }
+  editingBinding.value = null;
+  presetTrigger.value = trigger;
+  bindingEditorOpen.value = true;
+}
+</script>
+
+<template>
+  <div>
+    <div class="page-header">
+      <div>
+        <h1 class="page-title">方案配置</h1>
+        <p class="page-subtitle">
+          方案是一组“触发器 → 宏 + 播放策略”的规则集合；任一时刻只有一套方案处于激活运行状态，修改非激活方案不影响当前触发。
+        </p>
+      </div>
+    </div>
+
+    <NAlert type="info" :bordered="false" style="margin-bottom: 14px">
+      方案共享宏库中的宏本体：修改某个宏的正文会影响所有引用它的方案。想让某方案独立改宏，可先在宏库中“复制宏副本”再更换绑定。
+    </NAlert>
+
+    <div class="two-pane-layout">
+      <!-- 左栏：方案列表 -->
+      <div class="stack" style="gap: 10px">
+        <div class="panel" style="padding: 12px">
+          <div class="panel-header">
+            <h2 class="panel-title">方案列表（{{ sortedProfiles.length }}/100）</h2>
+          </div>
+          <div v-if="sortedProfiles.length === 0" class="muted" style="padding: 16px 0; text-align: center">
+            正在加载方案…
+          </div>
+          <div class="list-stack" style="max-height: 380px">
+            <div
+              v-for="p in sortedProfiles"
+              :key="p.id"
+              class="list-item-card"
+              :class="{ 'is-selected': viewedProfile?.id === p.id }"
+              @click="selectProfile(p)"
+            >
+              <div class="row-between">
+                <strong style="font-size: 13px">{{ p.name }}</strong>
+                <NTag v-if="p.id === activeProfileId" size="tiny" type="success">当前激活</NTag>
+              </div>
+              <div class="row-between" style="margin-top: 6px">
+                <span class="muted">绑定 {{ p.bindings.length }} 条 · 序号 {{ p.order + 1 }}</span>
+                <NButton
+                  v-if="p.id !== activeProfileId"
+                  size="tiny"
+                  quaternary
+                  type="primary"
+                  @click.stop="activateProfile(p.id)"
+                >
+                  设为激活
+                </NButton>
+              </div>
+            </div>
+          </div>
+
+          <div class="btn-row" style="margin-top: 12px">
+            <NButton size="small" type="primary" secondary @click="createModalOpen = true">
+              ＋ 新建
+            </NButton>
+            <NButton size="small" secondary :disabled="!viewedProfile || busy" @click="duplicateViewed">
+              复制
+            </NButton>
+            <NButton size="small" secondary :disabled="!viewedProfile || busy" @click="openRenameModal">
+              重命名/备注
+            </NButton>
+            <NTooltip>
+              <template #trigger>
+                <span>
+                  <NButton
+                    size="small"
+                    secondary
+                    type="error"
+                    :disabled="!viewedProfile || sortedProfiles.length <= 1 || busy"
+                    @click="confirmDeleteViewed"
+                  >
+                    删除
+                  </NButton>
+                </span>
+              </template>
+              {{ sortedProfiles.length <= 1 ? "至少需要保留一套方案" : "删除选中的方案（不删宏本体）" }}
+            </NTooltip>
+          </div>
+          <div class="btn-row" style="margin-top: 8px">
+            <NButton size="small" quaternary :disabled="viewedIndex <= 0 || busy" @click="moveViewed(-1)">
+              ↑ 上移
+            </NButton>
+            <NButton
+              size="small"
+              quaternary
+              :disabled="viewedIndex < 0 || viewedIndex >= sortedProfiles.length - 1 || busy"
+              @click="moveViewed(1)"
+            >
+              ↓ 下移
+            </NButton>
+            <span class="muted small-text">顺序决定 Ctrl+Alt+P/N 切换顺序</span>
+          </div>
+        </div>
+      </div>
+
+      <!-- 主区：查看/编辑方案 -->
+      <div v-if="viewedProfile" class="stack">
+        <div class="panel">
+          <div class="panel-header">
+            <div class="tag-row">
+              <h2 class="panel-title" style="font-size: 17px">{{ viewedProfile.name }}</h2>
+              <NTag v-if="viewedProfile.id === activeProfileId" type="success" size="small">
+                当前激活运行方案
+              </NTag>
+              <NTag v-else type="warning" size="small">
+                正在查看 / 编辑（非当前激活方案）
+              </NTag>
+            </div>
+            <NButton
+              v-if="viewedProfile.id !== activeProfileId"
+              size="small"
+              type="primary"
+              :loading="busy"
+              @click="activateProfile(viewedProfile.id)"
+            >
+              切换到此方案运行
+            </NButton>
+          </div>
+
+          <div class="form-row">
+            <span class="small-text muted" style="width: 60px">名称</span>
+            <NInput
+              v-model:value="editName"
+              style="width: 240px"
+              placeholder="方案名称"
+            />
+            <span class="small-text muted">备注</span>
+            <NInput
+              v-model:value="editNotes"
+              style="flex: 1; min-width: 180px"
+              placeholder="用途说明（可选）"
+            />
+            <NButton
+              size="small"
+              type="primary"
+              secondary
+              :loading="busy"
+              @click="saveRename(editName, editNotes)"
+            >
+              保存名称与备注
+            </NButton>
+          </div>
+
+          <div
+            style="
+              margin-top: 10px;
+              background: #f8fafc;
+              border-radius: 8px;
+              padding: 10px 12px;
+            "
+          >
+            <div class="row-between">
+              <div class="small-text">
+                <span class="muted">方案切换热键：</span>
+                上一套 <span class="kbd-badge">{{ hotkeyComboLabel(engineStore.settings?.hotkeys.prevProfile) }}</span>
+                下一套 <span class="kbd-badge" style="margin-left: 4px">{{ hotkeyComboLabel(engineStore.settings?.hotkeys.nextProfile) }}</span>
+                <span class="muted" style="margin-left: 10px">直达 1～3：</span>
+                <span class="mono">
+                  {{ hotkeyComboLabel(engineStore.settings?.hotkeys.directProfiles[0]) }} /
+                  {{ hotkeyComboLabel(engineStore.settings?.hotkeys.directProfiles[1]) }} /
+                  {{ hotkeyComboLabel(engineStore.settings?.hotkeys.directProfiles[2]) }}
+                </span>
+              </div>
+              <NButton size="tiny" quaternary type="primary" @click="router.push('/settings')">
+                前往设置修改 →
+              </NButton>
+            </div>
+          </div>
+        </div>
+
+        <!-- 常用鼠标槽位 -->
+        <div class="panel">
+          <div class="panel-header">
+            <h2 class="panel-title">常用鼠标槽位</h2>
+            <span class="muted">默认只展示侧键与中键，避免误改左/右键</span>
+          </div>
+          <div class="slot-grid">
+            <MouseSlotCard
+              title="X1（后退侧键）"
+              button="X1"
+              :binding="bindingForMouse('X1')"
+              :macros="engineStore.macros"
+              @configure="openSlotEditor('X1')"
+              @unbind="bindingForMouse('X1') && unbind(bindingForMouse('X1')!)"
+              @edit-macro="editMacroJump"
+            />
+            <MouseSlotCard
+              title="X2（前进侧键）"
+              button="X2"
+              :binding="bindingForMouse('X2')"
+              :macros="engineStore.macros"
+              @configure="openSlotEditor('X2')"
+              @unbind="bindingForMouse('X2') && unbind(bindingForMouse('X2')!)"
+              @edit-macro="editMacroJump"
+            />
+            <MouseSlotCard
+              title="中键（Middle）"
+              button="Middle"
+              :binding="bindingForMouse('Middle')"
+              :macros="engineStore.macros"
+              @configure="openSlotEditor('Middle')"
+              @unbind="bindingForMouse('Middle') && unbind(bindingForMouse('Middle')!)"
+              @edit-macro="editMacroJump"
+            />
+          </div>
+
+          <NCollapse style="margin-top: 12px">
+            <NCollapseItem name="advanced" title="高级鼠标槽位：左键 / 右键（⚠ 防误触警示）">
+              <NAlert type="warning" :bordered="false" style="margin-bottom: 10px">
+                ⚠ 左键与右键是 Windows 日常操作的核心按键。若给左/右键绑定宏并开启「拦截原键」，正常点击行为将被接管。建议优先使用侧键/中键或键盘热键；如已拦截左/右键，可随时关闭顶部总开关恢复鼠标。
+              </NAlert>
+              <div class="slot-grid">
+                <MouseSlotCard
+                  title="左键（Left）· 谨慎"
+                  button="Left"
+                  :binding="bindingForMouse('Left')"
+                  :macros="engineStore.macros"
+                  danger
+                  @configure="openSlotEditor('Left')"
+                  @unbind="bindingForMouse('Left') && unbind(bindingForMouse('Left')!)"
+                  @edit-macro="editMacroJump"
+                />
+                <MouseSlotCard
+                  title="右键（Right）· 谨慎"
+                  button="Right"
+                  :binding="bindingForMouse('Right')"
+                  :macros="engineStore.macros"
+                  danger
+                  @configure="openSlotEditor('Right')"
+                  @unbind="bindingForMouse('Right') && unbind(bindingForMouse('Right')!)"
+                  @edit-macro="editMacroJump"
+                />
+              </div>
+            </NCollapseItem>
+          </NCollapse>
+        </div>
+
+        <!-- 键盘热键绑定 -->
+        <div class="panel">
+          <div class="panel-header">
+            <h2 class="panel-title">键盘组合热键绑定（{{ keyboardBindings.length }}）</h2>
+            <NButton type="primary" size="small" @click="startAddKeyboardBinding">
+              ＋ 添加键盘组合热键绑定
+            </NButton>
+          </div>
+          <p class="muted" style="margin-top: 0">
+            也适用于把鼠标厂商驱动里第 6 个及以后的侧键映射为某个键盘组合（如 Ctrl+Shift+F8）后，用该键盘组合作为触发器。
+          </p>
+
+          <div v-if="keyboardBindings.length > 0" class="table-wrap" style="max-height: 300px">
+            <table class="data-table">
+              <thead>
+                <tr>
+                  <th>触发组合</th>
+                  <th>模式</th>
+                  <th>执行宏</th>
+                  <th>拦截原键</th>
+                  <th>操作</th>
+                </tr>
+              </thead>
+              <tbody>
+                <tr v-for="b in keyboardBindings" :key="b.id">
+                  <td><span class="kbd-badge">{{ triggerLabel(b.trigger) }}</span></td>
+                  <td>{{ PLAYBACK_MODE_LABELS[b.mode] }}</td>
+                  <td>{{ bindingSummary(b) }}</td>
+                  <td>
+                    <NTag size="tiny" :type="b.blockOriginal ? 'warning' : 'default'" :bordered="false">
+                      {{ b.blockOriginal ? "是" : "否" }}
+                    </NTag>
+                  </td>
+                  <td>
+                    <div class="btn-row">
+                      <NButton size="tiny" secondary @click="openEditExisting(b)">编辑</NButton>
+                      <NButton size="tiny" type="error" secondary @click="unbind(b)">解绑</NButton>
+                    </div>
+                  </td>
+                </tr>
+              </tbody>
+            </table>
+          </div>
+          <div v-else class="muted" style="padding: 14px 0">当前方案还没有键盘组合热键绑定。</div>
+        </div>
+      </div>
+
+      <div v-else class="panel">
+        <div class="muted">暂无方案数据，请确认后端连接后重试。</div>
+      </div>
+    </div>
+
+    <!-- 新建方案弹窗 -->
+    <NModal
+      :show="createModalOpen"
+      preset="card"
+      title="新建方案"
+      style="width: 420px"
+      @update:show="(v: boolean) => (createModalOpen = v)"
+    >
+      <div class="stack" style="gap: 12px">
+        <div>
+          <div class="field-label">方案名称（留空自动命名，重名自动加序号）</div>
+          <NInput
+            v-model:value="createName"
+            placeholder="例如：修图软件方案"
+            @keyup.enter="createProfileSubmit"
+          />
+        </div>
+        <label class="small-text" style="display: flex; align-items: center; gap: 8px; cursor: pointer">
+          <input
+            type="checkbox"
+            :checked="createCopySelected"
+            @change="createCopySelected = ($event.target as HTMLInputElement).checked"
+          />
+          复制当前选中方案「{{ viewedProfile?.name }}」的绑定（生成新绑定 UUID，共享宏本体）
+        </label>
+        <div class="btn-row" style="justify-content: flex-end">
+          <NButton secondary @click="createModalOpen = false">取消</NButton>
+          <NButton type="primary" :loading="busy" @click="createProfileSubmit">创建</NButton>
+        </div>
+      </div>
+    </NModal>
+
+    <!-- 重命名与备注弹窗 -->
+    <NModal
+      :show="renameModalOpen"
+      preset="card"
+      title="重命名方案与备注"
+      style="width: 420px"
+      @update:show="(v: boolean) => (renameModalOpen = v)"
+    >
+      <div class="stack" style="gap: 12px">
+        <div>
+          <div class="field-label">方案名称</div>
+          <NInput v-model:value="renameModalName" placeholder="方案名称" />
+        </div>
+        <div>
+          <div class="field-label">备注</div>
+          <NInput v-model:value="renameModalNotes" type="textarea" placeholder="备注说明" />
+        </div>
+        <div class="btn-row" style="justify-content: flex-end">
+          <NButton secondary @click="renameModalOpen = false">取消</NButton>
+          <NButton
+            type="primary"
+            :loading="busy"
+            @click="saveRename(renameModalName, renameModalNotes)"
+          >
+            保存
+          </NButton>
+        </div>
+      </div>
+    </NModal>
+
+    <HotkeyCaptureModal
+      :show="captureHotkeyOpen"
+      title="捕获要添加的键盘热键"
+      :initial="null"
+      :allow-clear="false"
+      @update:show="(v: boolean) => (captureHotkeyOpen = v)"
+      @confirm="onKeyboardCaptured"
+    />
+
+    <BindingEditorModal
+      :show="bindingEditorOpen"
+      :profile="viewedProfile"
+      :binding="editingBinding"
+      :preset-trigger="presetTrigger"
+      @update:show="(v: boolean) => (bindingEditorOpen = v)"
+    />
+  </div>
+</template>

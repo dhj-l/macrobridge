@@ -804,6 +804,7 @@ name = "engine"
 version = "0.1.0"
 dependencies = [
  "core-types",
+ "serde_json",
 ]
 
 [[package]]
@@ -3033,6 +3034,9 @@ version = "0.1.0"
 dependencies = [
  "core-types",
  "full_moon",
+ "proptest",
+ "serde_json",
+ "tempfile",
 ]
 
 [[package]]
@@ -3040,6 +3044,8 @@ name = "source-xmbc"
 version = "0.1.0"
 dependencies = [
  "core-types",
+ "proptest",
+ "serde_json",
 ]
 
 [[package]]
@@ -4126,6 +4132,7 @@ dependencies = [
  "arc-swap",
  "core-types",
  "crossbeam-channel",
+ "encoding_rs",
  "serde_json",
  "windows 0.101.0",
 ]

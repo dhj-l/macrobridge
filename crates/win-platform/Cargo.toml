@@ -12,7 +12,8 @@ workspace = true
 core-types = { path = "../core-types" }
 arc-swap.workspace = true
 crossbeam-channel.workspace = true
-windows.workspace = true
+encoding_rs.workspace = true
+windows = { workspace = true, features = ["Win32_Globalization"] }
 
 [dev-dependencies]
 serde_json.workspace = true

@@ -13,6 +13,23 @@
 
 use core_types::ApiError;
 
+mod bundle;
+mod preview_cache;
+mod store;
+
+pub use bundle::{
+    build_import_preview, export_bundle, merge_bundle, reference_count,
+    remove_macro_with_references, ImportMergeSummary,
+};
+pub use preview_cache::ImportPreviewCache;
+pub use store::{
+    app_data_dir, corrupt_backup_path, load_from_dir, migrate, save_to_dir, ConfigStore,
+    LoadOutcome, CONFIG_DEFAULT_CREATED_CODE, CONFIG_RECOVERED_FROM_BACKUP_CODE,
+};
+
+#[cfg(test)]
+mod tests_extra;
+
 pub const CONFIG_FILE_NAME: &str = "config.json";
 pub const BACKUP_FILE_NAME: &str = "config.json.bak";
 pub const TEMP_FILE_NAME: &str = "config.json.tmp";

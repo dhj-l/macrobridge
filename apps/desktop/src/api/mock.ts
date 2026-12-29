@@ -13,28 +13,54 @@ import type {
   CommandName,
   CommandResult,
   Diagnostic,
+  DryRunActionDto,
   DryRunTraceDto,
   EngineEventName,
   EngineStatusDto,
   EventPayload,
   HookStatus,
+  InputAction,
   IrNode,
   IrProgram,
+  KeyRef,
   LogEntryDto,
   MacroDetailDto,
   MacroDefinition,
   ParseOptions,
+  PhysicalMouseButton,
+  PlaybackMode,
   SaveCandidateRequest,
   SaveCandidatesRequest,
   ParseOutcome,
   ParsedMacroCandidate,
   Profile,
   RunningTaskDto,
+  SelfTestEvent,
   StepSummary,
   TestSessionDto,
   TriggerSpec,
 } from "../types/api";
 import type { IpcTransport, UnlistenFn } from "./ipc";
+
+interface CachedImport {
+  macroCount: number;
+  macroNames: string[];
+  profileName: string;
+  bindingCount: number;
+}
+
+interface ActiveTaskEntry {
+  dto: RunningTaskDto;
+  interval: ReturnType<typeof setInterval>;
+  timeout: ReturnType<typeof setTimeout>;
+}
+
+interface TestSessionEntry {
+  dto: TestSessionDto;
+  timer?: ReturnType<typeof setTimeout>;
+  finishTimer?: ReturnType<typeof setTimeout>;
+  taskId?: string;
+}
 
 interface MockStore {
   config: AppConfig;
@@ -43,16 +69,48 @@ interface MockStore {
   runState: EngineStatusDto["runState"];
   statusMessage?: string;
   hookStatus: HookStatus;
+  isAdmin: boolean;
   logs: LogEntryDto[];
   seq: number;
-  importTokens: Map<string, { names: string[]; profileNames: string[] }>;
-  testSessions: Map<string, { dto: TestSessionDto; timer?: ReturnType<typeof setTimeout> }>;
+  importTokens: Map<string, CachedImport>;
+  testSessions: Map<string, TestSessionEntry>;
   cancelledRequests: Set<string>;
   selfTestActive: boolean;
+  selfTestCleanup: (() => void) | null;
   todayTriggerCount: number;
+  rateLimitedCount: number;
+  selfInjectedFilteredCount: number;
+  runningTasks: Map<string, ActiveTaskEntry>;
 }
 
 type AnyListener = (payload: unknown) => void;
+
+const KNOWN_IR_TYPES = new Set([
+  "sequence",
+  "key_down",
+  "key_up",
+  "key_tap",
+  "type_text",
+  "mouse_down",
+  "mouse_up",
+  "mouse_click",
+  "mouse_move_relative",
+  "mouse_move_absolute",
+  "mouse_wheel_vertical",
+  "mouse_wheel_horizontal",
+  "delay_ms",
+  "random_delay_ms",
+  "repeat_times",
+  "release_modifiers",
+]);
+
+const MOUSE_VK: Record<string, number> = {
+  Left: 1,
+  Right: 2,
+  Middle: 4,
+  X1: 5,
+  X2: 6,
+};
 
 function makeId(prefix: string): string {
   return `${prefix}-${crypto.randomUUID()}`;
@@ -60,6 +118,11 @@ function makeId(prefix: string): string {
 
 function nowIso(): string {
   return new Date().toISOString();
+}
+
+function monoMicros(): number {
+  const base = typeof performance !== "undefined" ? performance.now() : Date.now();
+  return Math.round(base * 1000);
 }
 
 function key(name: string) {
@@ -100,6 +163,7 @@ function summarizeNodes(steps: IrNode[], depth = 0, prefix = ""): StepSummary[] 
     const path = prefix ? `${prefix}.${i}` : String(i);
     let label: string = n.type;
     if (n.type === "delay_ms") label = `等待 ${n.ms} ms`;
+    else if (n.type === "type_text") label = `输入文本（${Array.from(n.text).length} 字符）`;
     else if (n.type === "mouse_down" || n.type === "mouse_up" || n.type === "mouse_click") {
       label = `${n.button} ${n.type}`;
     } else if (n.type === "key_tap" || n.type === "key_down" || n.type === "key_up") {
@@ -121,7 +185,9 @@ function countNodes(ir: IrNode): number {
 
 function leafEstimate(ir: IrNode): number {
   if (ir.type === "sequence") return ir.steps.reduce((s, c) => s + leafEstimate(c), 0);
-  if (ir.type === "repeat_times") return ir.count * ir.steps.reduce((s, c) => s + leafEstimate(c), 0);
+  if (ir.type === "repeat_times") {
+    return Math.min(1_000_000, ir.count * ir.steps.reduce((s, c) => s + leafEstimate(c), 0));
+  }
   return 1;
 }
 
@@ -180,6 +246,45 @@ function seedStore(): MockStore {
     sourceText: "{LMBD}{WAITMS:20}{LMBU}",
   };
 
+  const macroText: MacroDefinition = {
+    id: "macro-text-demo",
+    name: "文本与循环示例",
+    notes: "演示步骤编辑嵌套循环、type_text 脱敏显示与 XMBC 不可导出提示（Mock 种子）",
+    revision: 1,
+    irVersion: 1,
+    origin: {
+      adapterId: "ghub.lua.static",
+      adapterVersion: "1.0.0",
+      sourceKind: "ghubLua",
+      sourceApp: "G HUB",
+      sourceAppVersion: "2024.1",
+      sourceHash: "3".repeat(64),
+      importedAt: nowIso(),
+      downgradeNotes: [],
+    },
+    triggerHint: { mouseButton: "X2", event: "pressed", playbackMode: "onPress" },
+    defaults: { clickHoldMs: 10 },
+    program: {
+      irVersion: 1,
+      root: {
+        type: "sequence",
+        steps: [
+          { type: "type_text", text: "Hello MacroBridge" },
+          { type: "delay_ms", ms: 50 },
+          {
+            type: "repeat_times",
+            count: 3,
+            steps: [
+              { type: "mouse_click", button: "Left", holdMs: 10 },
+              { type: "delay_ms", ms: 30 },
+            ],
+          },
+        ],
+      },
+    },
+    sourceText: "PressAndReleaseMouseButton(1)\nSleep(50)\nfor i=1,3 do PressAndReleaseMouseButton(1) Sleep(30) end",
+  };
+
   const x1Bind: Binding = {
     id: "bind-x1",
     trigger: { type: "mouse_button", button: "X1" },
@@ -199,7 +304,21 @@ function seedStore(): MockStore {
       name: "办公方案",
       notes: "默认办公宏方案",
       order: 0,
-      bindings: [x1Bind],
+      bindings: [
+        x1Bind,
+        {
+          id: "bind-kbd-f8",
+          trigger: { type: "keyboard_hotkey", ctrl: true, alt: true, shift: false, win: false, key: key("F8") },
+          mode: "onPress",
+          blockOriginal: true,
+          retriggerPolicy: "ignoreIfRunning",
+          repeatIntervalMs: 10,
+          intervalIncludesBodyDelay: true,
+          macroId: macroClick.id,
+          onPressMacroId: null,
+          onReleaseMacroId: null,
+        },
+      ],
       createdAt: nowIso(),
       updatedAt: nowIso(),
     },
@@ -226,7 +345,11 @@ function seedStore(): MockStore {
       schemaVersion: 1,
       activeProfileId: profiles[0].id,
       masterEnabled: true,
-      macros: { [macroCopy.id]: macroCopy, [macroClick.id]: macroClick },
+      macros: {
+        [macroCopy.id]: macroCopy,
+        [macroClick.id]: macroClick,
+        [macroText.id]: macroText,
+      },
       profiles,
       settings: defaultSettings(),
     },
@@ -234,14 +357,269 @@ function seedStore(): MockStore {
     emergencyStopped: false,
     runState: "paused",
     hookStatus: "normal",
+    isAdmin: false,
     logs: [],
     seq: 0,
     importTokens: new Map(),
     testSessions: new Map(),
     cancelledRequests: new Set(),
     selfTestActive: false,
+    selfTestCleanup: null,
     todayTriggerCount: 0,
+    rateLimitedCount: 0,
+    selfInjectedFilteredCount: 0,
+    runningTasks: new Map(),
   };
+}
+
+function isModifierNamed(name: string): string | null {
+  switch (name.toUpperCase()) {
+    case "LCTRL":
+      return "{CTRL}";
+    case "RCTRL":
+      return "{RCTRL}";
+    case "LALT":
+      return "{ALT}";
+    case "RALT":
+      return "{RALT}";
+    case "LSHIFT":
+      return "{SHIFT}";
+    case "RSHIFT":
+      return "{RSHIFT}";
+    case "LWIN":
+      return "{LWIN}";
+    case "RWIN":
+      return "{RWIN}";
+    default:
+      return null;
+  }
+}
+
+function isModifierKey(k: KeyRef): boolean {
+  if (k.kind === "named") return isModifierNamed(k.name) !== null;
+  if (k.kind === "virtualKey") return [0xa0, 0xa1, 0xa2, 0xa3, 0xa4, 0xa5, 0x5b, 0x5c].includes(k.code);
+  return false;
+}
+
+/**
+ * 仅用于 Mock 的简化 XMBC 导出预览（非真实 source-xmbc 导出器），用于演示 Tab C 两种状态。
+ */
+function mockExportXmbcText(program: IrProgram): { ok: boolean; text: string; diagnostics: Diagnostic[] } {
+  const diagnostics: Diagnostic[] = [];
+  const keyLabel = (k: KeyRef): string => {
+    if (k.kind === "named") {
+      const n = k.name.toUpperCase();
+      if (/^[A-Z0-9]$/.test(n)) return n;
+      const map: Record<string, string> = {
+        SPACE: "{SPACE}",
+        RETURN: "{RETURN}",
+        ESCAPE: "{ESCAPE}",
+        TAB: "{TAB}",
+        BACKSPACE: "{BACKSPACE}",
+      };
+      if (map[n]) return map[n];
+      if (/^F([1-9]|1\d|2[0-4])$/.test(n)) return `{${n}}`;
+      return "{VKC:65}";
+    }
+    if (k.kind === "virtualKey") return `{VKC:${k.code}}`;
+    return k.extended ? `{SCE:${k.code}}` : `{SC:${k.code}}`;
+  };
+
+  const walkSeq = (steps: IrNode[], basePath: string): string => {
+    let out = "";
+    let i = 0;
+    while (i < steps.length) {
+      const node = steps[i];
+      const path = basePath === "" ? String(i) : `${basePath}.${i}`;
+      if (node.type === "sequence") {
+        out += walkSeq(node.steps, path);
+        i += 1;
+        continue;
+      }
+      // Peephole：modifier down + key_tap + modifier up
+      if (node.type === "key_down" && isModifierKey(node.key)) {
+        const next = steps[i + 1];
+        const after = steps[i + 2];
+        if (
+          next &&
+          next.type === "key_tap" &&
+          after &&
+          after.type === "key_up" &&
+          isModifierKey(after.key) &&
+          JSON.stringify(next.key) !== JSON.stringify(node.key)
+        ) {
+          const mLabel =
+            node.key.kind === "named" ? isModifierNamed(node.key.name) : null;
+          if (mLabel) {
+            out += `${mLabel}{HOLDMS:${next.holdMs ?? 10}}${keyLabel(next.key)}`;
+            i += 3;
+            continue;
+          }
+        }
+      }
+      switch (node.type) {
+        case "key_tap":
+          out += `{HOLDMS:${node.holdMs ?? 10}}${keyLabel(node.key)}`;
+          break;
+        case "key_down":
+        case "key_up":
+          diagnostics.push({
+            severity: "error",
+            code: "XMBC_EXPORT_UNSUPPORTED",
+            message: "未配对的跨步骤 key_down/key_up 无法无损导出为 XMBC 标签（Mock 简化规则）",
+            nodePath: path,
+          });
+          break;
+        case "mouse_click": {
+          const tag =
+            node.button === "Left"
+              ? "{LMB}"
+              : node.button === "Middle"
+                ? "{MMB}"
+                : node.button === "Right"
+                  ? "{RMB}"
+                  : node.button === "X1"
+                    ? "{MB4}"
+                    : "{MB5}";
+          out += `{HOLDMS:${node.holdMs ?? 10}}${tag}`;
+          break;
+        }
+        case "mouse_down":
+          out += node.button === "Left" ? "{LMBD}" : node.button === "Right" ? "{RMBD}" : "{MMBD}";
+          break;
+        case "mouse_up":
+          out += node.button === "Left" ? "{LMBU}" : node.button === "Right" ? "{RMBU}" : "{MMBU}";
+          break;
+        case "delay_ms":
+          out += `{WAITMS:${node.ms}}`;
+          break;
+        case "random_delay_ms":
+          out += `{WAITMS:${node.minMs}-${node.maxMs}}`;
+          break;
+        case "mouse_move_relative":
+          out += `{MADD:${node.dx},${node.dy}}`;
+          break;
+        case "mouse_wheel_vertical":
+          if (node.clicks === 0) {
+            diagnostics.push({
+              severity: "error",
+              code: "XMBC_EXPORT_UNSUPPORTED",
+              message: "滚轮格数为 0 不可导出",
+              nodePath: path,
+            });
+          } else {
+            out += (node.clicks > 0 ? "{MWUP}" : "{MWDN}").repeat(Math.abs(node.clicks));
+          }
+          break;
+        case "mouse_wheel_horizontal":
+          if (node.clicks === 0) {
+            diagnostics.push({
+              severity: "error",
+              code: "XMBC_EXPORT_UNSUPPORTED",
+              message: "水平滚轮格数为 0 不可导出",
+              nodePath: path,
+            });
+          } else {
+            out += (node.clicks > 0 ? "{TILTR}" : "{TILTL}").repeat(Math.abs(node.clicks));
+          }
+          break;
+        case "repeat_times": {
+          const inner = walkSeq(node.steps, path);
+          out += inner.repeat(Math.min(node.count, 500));
+          if (node.count > 500) {
+            diagnostics.push({
+              severity: "error",
+              code: "XMBC_EXPORT_EXPAND_LIMIT",
+              message: "循环展开超出 Mock 预览上限（真实上限为 20,000 叶子步骤 / 1 MiB）",
+              nodePath: path,
+            });
+          }
+          break;
+        }
+        case "type_text":
+          if (node.text.length === 0 || /[\x00-\x7F{}]/.test(node.text)) {
+            diagnostics.push({
+              severity: "error",
+              code: "XMBC_EXPORT_UNSUPPORTED",
+              message: "包含 ASCII 字符、花括号或空文本的 type_text 不能安全按纯文本导出为 XMBC",
+              nodePath: path,
+              suggestion: "可在本软件中直接运行该宏，XMBC 导出仅用于跨工具迁移纯标签步骤",
+            });
+          } else {
+            out += node.text;
+          }
+          break;
+        case "mouse_move_absolute":
+          diagnostics.push({
+            severity: "error",
+            code: "XMBC_EXPORT_UNSUPPORTED",
+            message: "绝对坐标移动无对应纯 XMBC 标签（不影响本软件直接运行）",
+            nodePath: path,
+          });
+          break;
+        case "release_modifiers":
+          diagnostics.push({
+            severity: "error",
+            code: "XMBC_EXPORT_UNSUPPORTED",
+            message: "release_modifiers 无对应纯 XMBC 标签",
+            nodePath: path,
+          });
+          break;
+      }
+      i += 1;
+    }
+    return out;
+  };
+
+  const text = walkSeq(program.root.type === "sequence" ? program.root.steps : [program.root], "");
+  return { ok: diagnostics.length === 0, text: diagnostics.length === 0 ? text : "", diagnostics };
+}
+
+function validateMockIr(program: IrProgram): Diagnostic[] {
+  const diags: Diagnostic[] = [];
+  const walk = (n: IrNode, path: string) => {
+    const here = path === "" ? "root" : path;
+    if (!n || typeof n !== "object" || !KNOWN_IR_TYPES.has((n as IrNode).type)) {
+      diags.push({
+        severity: "error",
+        code: "IR_UNKNOWN_NODE_TYPE",
+        message: `未知 IR 节点类型：${String((n as { type?: unknown })?.type)}`,
+        nodePath: here,
+      });
+      return;
+    }
+    if (n.type === "sequence" || n.type === "repeat_times") {
+      if (n.type === "repeat_times" && (!Number.isInteger(n.count) || n.count < 1 || n.count > 100_000)) {
+        diags.push({
+          severity: "error",
+          code: "IR_VALIDATION_FAILED",
+          message: "repeat_times.count 必须为 1..=100000 的整数",
+          nodePath: path || "root",
+        });
+      }
+      n.steps.forEach((c, i) => walk(c, path === "" ? String(i) : `${path}.${i}`));
+    } else if (n.type === "delay_ms") {
+      if (!Number.isInteger(n.ms) || n.ms < 0 || n.ms > 600_000) {
+        diags.push({
+          severity: "error",
+          code: "IR_VALIDATION_FAILED",
+          message: "delay_ms.ms 必须在 0..=600000 范围内",
+          nodePath: path || "root",
+        });
+      }
+    } else if (n.type === "random_delay_ms") {
+      if (n.minMs < 0 || n.maxMs > 600_000 || n.minMs > n.maxMs) {
+        diags.push({
+          severity: "error",
+          code: "IR_VALIDATION_FAILED",
+          message: "random_delay_ms 需满足 0 <= minMs <= maxMs <= 600000",
+          nodePath: path || "root",
+        });
+      }
+    }
+  };
+  walk(program.root, "");
+  return diags;
 }
 
 export function createMockTransport(): IpcTransport {
@@ -270,6 +648,10 @@ export function createMockTransport(): IpcTransport {
 
   function statusDto(): EngineStatusDto {
     const p = state.config.profiles.find((x) => x.id === state.config.activeProfileId);
+    const allSessions = [...state.testSessions.values()];
+    const activeTest =
+      allSessions.find((t) => t.dto.status === "countingDown" || t.dto.status === "running") ??
+      allSessions[allSessions.length - 1];
     const out: EngineStatusDto = {
       masterEnabled: effectiveMaster(),
       emergencyStopped: state.emergencyStopped,
@@ -279,23 +661,29 @@ export function createMockTransport(): IpcTransport {
       activeProfileName: p?.name ?? "",
       profileGeneration: state.generation,
       hookStatus: state.hookStatus,
-      isAdmin: false,
-      activeTaskCount: 0,
+      isAdmin: state.isAdmin,
+      activeTaskCount: state.runningTasks.size,
       maxConcurrentTasks: state.config.settings.maxConcurrentTasks,
       todayTriggerCount: state.todayTriggerCount,
-      rateLimitedCount: 0,
-      selfInjectedFilteredCount: 0,
+      rateLimitedCount: state.rateLimitedCount,
+      selfInjectedFilteredCount: state.selfInjectedFilteredCount,
+      activeTestSession: activeTest ? { ...activeTest.dto } : null,
     };
     if (state.statusMessage) out.statusMessage = state.statusMessage;
-    const activeTest = [...state.testSessions.values()].find(
-      (t) => t.dto.status === "countingDown" || t.dto.status === "running",
-    );
-    if (activeTest) out.activeTestSession = { ...activeTest.dto };
     return out;
   }
 
   function emitStatus(): void {
     emit("engine://status", statusDto());
+  }
+
+  function emitTasksChanged(): void {
+    const tasks = [...state.runningTasks.values()].map((t) => structuredClone(t.dto));
+    emit("engine://tasks-changed", {
+      tasks,
+      activeCount: tasks.filter((t) => t.state === "running").length,
+      maxConcurrentTasks: state.config.settings.maxConcurrentTasks,
+    });
   }
 
   function referenceCount(id: string): number {
@@ -361,8 +749,102 @@ export function createMockTransport(): IpcTransport {
     return [...mods, k].join("+");
   }
 
+  function removeRunningTask(taskId: string, logMessage?: string): void {
+    const entry = state.runningTasks.get(taskId);
+    if (!entry) return;
+    clearInterval(entry.interval);
+    clearTimeout(entry.timeout);
+    state.runningTasks.delete(taskId);
+    if (logMessage) pushLog("info", logMessage);
+    emitTasksChanged();
+    emitStatus();
+  }
+
+  function clearAllTasks(reason?: string): void {
+    const count = state.runningTasks.size;
+    for (const entry of state.runningTasks.values()) {
+      clearInterval(entry.interval);
+      clearTimeout(entry.timeout);
+    }
+    state.runningTasks.clear();
+    if (count > 0 && reason) pushLog("info", `${reason}（已停止 ${count} 个任务并释放账本）`);
+    if (count > 0) {
+      emitTasksChanged();
+      emitStatus();
+    }
+  }
+
+  function cancelActiveTestSessions(message: string): void {
+    for (const entry of state.testSessions.values()) {
+      if (entry.dto.status === "countingDown" || entry.dto.status === "running") {
+        if (entry.timer) clearTimeout(entry.timer);
+        if (entry.finishTimer) clearTimeout(entry.finishTimer);
+        if (entry.taskId) removeRunningTask(entry.taskId);
+        entry.dto.status = "cancelled";
+        entry.dto.message = message;
+      }
+    }
+  }
+
+  function startMockTask(opts: {
+    macroId: string | null;
+    macroName: string;
+    mode: PlaybackMode;
+    durationMs: number;
+    isLiveTest: boolean;
+    trigger?: TriggerSpec | null;
+  }): string {
+    const activeProfile =
+      state.config.profiles.find((p) => p.id === state.config.activeProfileId) ??
+      state.config.profiles[0];
+    const taskId = makeId("task");
+    const dto: RunningTaskDto = {
+      taskId,
+      macroId: opts.macroId,
+      macroName: opts.macroName,
+      profileId: activeProfile.id,
+      profileName: activeProfile.name,
+      mode: opts.mode,
+      state: "running",
+      elapsedMs: 0,
+      roundCount: opts.mode === "onPress" ? 1 : 0,
+      stepCount: 0,
+      isLiveTest: opts.isLiveTest,
+      trigger: opts.trigger ?? null,
+    };
+    const interval = setInterval(() => {
+      const cur = state.runningTasks.get(taskId);
+      if (!cur) return;
+      cur.dto.elapsedMs += 300;
+      cur.dto.stepCount += 4;
+      if (cur.dto.mode !== "onPress") cur.dto.roundCount += 1;
+      state.selfInjectedFilteredCount += 3;
+      emitTasksChanged();
+    }, 300);
+    const timeout = setTimeout(() => {
+      const cur = state.runningTasks.get(taskId);
+      if (!cur) return;
+      if (!opts.isLiveTest) state.todayTriggerCount += 1;
+      removeRunningTask(
+        taskId,
+        opts.mode === "onPress"
+          ? `宏「${opts.macroName}」执行完成并已检查账本释放`
+          : `循环会话「${opts.macroName}」已结束，持有输入已全部释放`,
+      );
+    }, opts.durationMs);
+    state.runningTasks.set(taskId, { dto, interval, timeout });
+    emitTasksChanged();
+    emitStatus();
+    return taskId;
+  }
+
   function switchToProfile(id: string): EngineStatusDto {
     const target = requireProfile(id);
+    const changed = state.config.activeProfileId !== target.id;
+    if (changed) {
+      clearAllTasks("切换方案：旧方案任务已安全取消");
+      cancelActiveTestSessions("切换方案取消了进行中的测试");
+    }
     state.config.activeProfileId = target.id;
     state.generation += 1;
     emit("engine://profile-changed", {
@@ -380,15 +862,41 @@ export function createMockTransport(): IpcTransport {
       adapterId: "xmbc.simkeys",
       adapterVersion: "1.0.0",
       candidates: [],
-      diagnostics: [],
+      diagnostics: [
+        {
+          severity: "info",
+          code: "MOCK_PREVIEW_NOTE",
+          message: "当前为前端 Mock 预览（简化结果），连接 Rust 后端后展示真实适配器编译结果",
+        },
+      ],
       skippedBranches: [],
+      enablePrimaryMouseButtonEvents: null,
     };
     const trimmed = text.replace(/[\r\n]+$/, "").replace(/^[\r\n]+/, "");
-    if (trimmed.includes("{FOO}")) {
+    if (!trimmed.trim()) {
+      outcome.diagnostics.push({
+        severity: "error",
+        code: "XMBC_BAD_PARAM",
+        message: "输入文本为空，请粘贴 XMBC SimKeys 文本或选择文件",
+      });
+      return outcome;
+    }
+    if (trimmed.includes("{FOO}") || /\{UNKNOWN[A-Z]*\}/i.test(trimmed)) {
+      const idx = trimmed.search(/\{[A-Z]+\}/i);
       outcome.diagnostics.push({
         severity: "error",
         code: "XMBC_UNKNOWN_TAG",
         message: "未知标签 `{FOO}`（Mock 示例诊断；真实解析由 Rust source-xmbc 完成）",
+        span: {
+          startByte: 0,
+          endByte: 5,
+          startLine: 1,
+          startColumn: Math.max(1, idx + 1),
+          endLine: 1,
+          endColumn: Math.max(6, idx + 6),
+        },
+        sourceExcerpt: trimmed.slice(0, 80),
+        suggestion: "请检查花括号标签拼写，或参考官方 SimKeys 标签白名单",
       });
       return outcome;
     }
@@ -397,28 +905,27 @@ export function createMockTransport(): IpcTransport {
         severity: "error",
         code: "XMBC_RUN_DISABLED",
         message: "MVP 为防止粘贴恶意宏自动执行程序而禁用启动外部程序标签（{RUN}）",
+        suggestion: "请移除 {RUN:...} 标签后再导入",
       });
       return outcome;
     }
-    // Mock 仅生成固定预览（Ctrl+C 或原样提示），真实解析阶段 2 替换
-    const steps: IrNode[] =
-      trimmed.toUpperCase().includes("{CTRL}C") || trimmed === "{CTRL}C"
-        ? [
-            { type: "key_down", key: key("LCTRL") },
-            { type: "key_tap", key: key("C"), holdMs: 10 },
-            { type: "key_up", key: key("LCTRL") },
-          ]
-        : [{ type: "key_tap", key: key("C"), holdMs: 10 }];
+    const steps: IrNode[] = trimmed.toUpperCase().includes("{CTRL}C")
+      ? [
+          { type: "key_down", key: key("LCTRL") },
+          { type: "key_tap", key: key("C"), holdMs: 10 },
+          { type: "key_up", key: key("LCTRL") },
+        ]
+      : [{ type: "key_tap", key: key("C"), holdMs: 10 }];
     const rootNode: IrNode = { type: "sequence", steps };
     const program: IrProgram = { irVersion: 1, root: rootNode };
-    const previewText = "{LMBD}{WAITMS:10}{LMBU}";
+    const exportPrev = mockExportXmbcText(program);
     const cand: ParsedMacroCandidate = {
       candidateKey: "xmbc:main",
       suggestedName: "XMBC 导入宏",
-      triggerHint: { mouseButton: "X1", event: "pressed", playbackMode: "onPress" },
+      triggerHint: null,
       defaultBindingSuggestion: {
         mode: "onPress",
-        blockOriginal: true,
+        blockOriginal: false,
         retriggerPolicy: "ignoreIfRunning",
         repeatIntervalMs: 10,
         intervalIncludesBodyDelay: true,
@@ -427,12 +934,17 @@ export function createMockTransport(): IpcTransport {
       program,
       previewSteps: summarizeNodes(steps),
       estimatedLeafActions: leafEstimate(program.root),
-      xmbcPreview: { exportable: true, previewText, diagnostics: [] },
+      xmbcPreview: {
+        exportable: exportPrev.ok,
+        previewText: exportPrev.ok ? exportPrev.text : null,
+        message: exportPrev.ok ? null : "部分节点不可导出为纯 XMBC，不影响本软件直接运行",
+        diagnostics: exportPrev.diagnostics,
+      },
       diagnostics: [
         {
           severity: "info",
           code: "MOCK_PREVIEW_NOTE",
-          message: "当前为前端 Mock 预览（固定示例 IR）；连接 Rust 后端后展示真实编译结果",
+          message: "当前为前端 Mock 预览（简化示例 IR）；连接 Rust 后端后展示真实编译结果",
         },
       ],
       downgradeNotes: [],
@@ -462,6 +974,7 @@ export function createMockTransport(): IpcTransport {
     ): ParsedMacroCandidate => {
       const rootNode: IrNode = { type: "sequence", steps };
       const program: IrProgram = { irVersion: 1, root: rootNode };
+      const exportPrev = mockExportXmbcText(program);
       return {
         candidateKey: keyStr,
         suggestedName: name,
@@ -478,9 +991,10 @@ export function createMockTransport(): IpcTransport {
         previewSteps: summarizeNodes(steps),
         estimatedLeafActions: leafEstimate(program.root),
         xmbcPreview: {
-          exportable: true,
-          previewText: keyStr === "pressed:4" ? "{LMBD}{WAITMS:80}{LMBU}" : "{LCTRL}C",
-          diagnostics: [],
+          exportable: exportPrev.ok,
+          previewText: exportPrev.ok ? exportPrev.text : null,
+          message: exportPrev.ok ? null : "部分节点不可导出为 XMBC，不影响本软件运行",
+          diagnostics: exportPrev.diagnostics,
         },
         diagnostics: [],
         downgradeNotes: extraNotes,
@@ -490,20 +1004,39 @@ export function createMockTransport(): IpcTransport {
       adapterId: "ghub.lua.static",
       adapterVersion: "1.0.0",
       candidates: [],
-      diagnostics: [],
+      diagnostics: [
+        {
+          severity: "info",
+          code: "MOCK_PREVIEW_NOTE",
+          message: "当前为前端 Mock 预览（固定分支示例），连接 Rust 后端后展示真实 Lua 静态编译结果",
+        },
+      ],
       skippedBranches: [],
     };
+    if (!text.includes("OnEvent")) {
+      outcome.diagnostics.push({
+        severity: "error",
+        code: "LUA_NO_ON_EVENT",
+        message: "未找到 OnEvent(event, arg) 入口函数，无法提取按键分支（Mock 提示）",
+        suggestion: "罗技 G HUB Lua 脚本需包含 function OnEvent(event, arg) ... end",
+      });
+      return outcome;
+    }
     // Mock 局部受阻演示：源文本含 IsMouseButtonPressed 时 pressed:4 模拟动态循环受阻，其余分支仍可导入。
     // 遵循 ADR 0003：受阻候选 program 一律空 sequence、previewSteps 为空，错误与 SuggestedFix 只放 diagnostics。
     const hasDynamicLoop = text.includes("IsMouseButtonPressed");
+    const ignorePeripheral = options.ignorePeripheralEffects === true;
     const loopFixApplied = (options.appliedFixes ?? []).some(
       (f) =>
         f.kind === "extract_loop_body_as_hold_repeat" &&
         (f.candidateKey == null || f.candidateKey === "*" || f.candidateKey === "pressed:4"),
     );
+    const ignoreFixApplied =
+      ignorePeripheral ||
+      (options.appliedFixes ?? []).some((f) => f.kind === "ignore_peripheral_effects");
+
     if (hasDynamicLoop && !loopFixApplied) {
-      const blockedSteps: IrNode[] = [];
-      const blockedRoot: IrNode = { type: "sequence", steps: blockedSteps };
+      const blockedRoot: IrNode = { type: "sequence", steps: [] };
       outcome.candidates.push({
         candidateKey: "pressed:4",
         suggestedName: "4号键宏（Mock 受阻示例）",
@@ -528,7 +1061,17 @@ export function createMockTransport(): IpcTransport {
           {
             severity: "error",
             code: "LUA_DYNAMIC_LOOP_UNSUPPORTED",
-            message: "不支持依赖运行时状态的 repeat/until 循环（Mock 受阻示例，点击降级按钮可重新解析）",
+            message: "不支持依赖运行时状态 IsMouseButtonPressed 的循环（Mock 受阻示例，点击降级按钮可重新解析）",
+            span: {
+              startByte: 0,
+              endByte: 20,
+              startLine: 3,
+              startColumn: 5,
+              endLine: 5,
+              endColumn: 12,
+            },
+            sourceExcerpt: "repeat\n  PressMouseButton(1)\nuntil not IsMouseButtonPressed(1)",
+            suggestion: "可将循环体提取为普通宏，并改用软件的‘按住循环，松开停止’触发模式",
             suggestedFix: { kind: "extract_loop_body_as_hold_repeat", payload: {} },
           },
         ],
@@ -546,10 +1089,156 @@ export function createMockTransport(): IpcTransport {
         ]),
       );
     } else {
-      outcome.candidates.push(buildCand("pressed:4", "X1", "4号键宏（Mock）", steps4));
+      const notes: string[] = [];
+      if (text.includes("SetBacklightColor") || text.includes("OutputLCDMessage")) {
+        if (!ignoreFixApplied) {
+          outcome.candidates.push(buildCand("pressed:4", "X1", "4号键宏（灯效阻塞示例）", steps4));
+          const c = outcome.candidates[outcome.candidates.length - 1];
+          c.program = { irVersion: 1, root: { type: "sequence", steps: [] } };
+          c.previewSteps = [];
+          c.estimatedLeafActions = 0;
+          c.xmbcPreview = { exportable: false, message: "候选存在阻塞错误，不展示可执行预览", diagnostics: [] };
+          c.diagnostics = [
+            {
+              severity: "error",
+              code: "LUA_UNSUPPORTED_API",
+              message: "不支持外设灯效/LCD 指令 SetBacklightColor（Mock 示例）",
+              suggestedFix: { kind: "ignore_peripheral_effects", payload: {} },
+            },
+          ];
+          outcome.diagnostics.push({
+            severity: "warning",
+            code: "LUA_PARTIAL_BRANCH_BLOCKED",
+            message: "部分分支未通过编译，其余兼容分支仍可勾选导入",
+          });
+        } else {
+          notes.push("已忽略外设灯效/LCD 指令");
+          outcome.candidates.push(
+            buildCand("pressed:4", "X1", "4号键宏（忽略灯效）", steps4, "onPress", notes),
+          );
+        }
+      } else {
+        outcome.candidates.push(buildCand("pressed:4", "X1", "4号键宏（Mock）", steps4));
+      }
     }
+
     outcome.candidates.push(buildCand("pressed:5", "X2", "5号键宏（Mock）", steps5));
+    outcome.skippedBranches?.push({
+      candidateKey: "released:1",
+      reason: "空分支（仅包含日志或配置语句，已跳过，Mock 示例）",
+    });
     return outcome;
+  }
+
+  function simpleKeyboardKeyFromDom(e: KeyboardEvent): string {
+    if (e.code && /^Key[A-Z]$/.test(e.code)) return e.code.slice(3).toUpperCase();
+    if (e.code && /^Digit[0-9]$/.test(e.code)) return e.code.slice(5);
+    if (e.code && /^F([1-9]|1\d|2[0-4])$/.test(e.code)) return e.code;
+    const map: Record<string, string> = {
+      Enter: "RETURN",
+      Escape: "ESCAPE",
+      " ": "SPACE",
+      Tab: "TAB",
+      ArrowUp: "UP",
+      ArrowDown: "DOWN",
+      ArrowLeft: "LEFT",
+      ArrowRight: "RIGHT",
+    };
+    return map[e.key] ?? e.key.toUpperCase().slice(0, 16);
+  }
+
+  function emitSelfTest(ev: SelfTestEvent): void {
+    if (!state.selfTestActive) return;
+    emit("engine://self-test", ev);
+  }
+
+  function attachBrowserSelfTestListeners(): void {
+    if (state.selfTestCleanup) return;
+    if (typeof window === "undefined" || typeof window.addEventListener !== "function") return;
+    const onKeyDown = (e: Event) => {
+      const ke = e as KeyboardEvent;
+      if (ke.repeat) return;
+      const name = simpleKeyboardKeyFromDom(ke);
+      emitSelfTest({
+        kind: "keyDown",
+        key: key(name),
+        button: null,
+        vk: ke.keyCode || null,
+        isInjected: false,
+        isSelfInjected: false,
+        summary: `物理键盘按下 ${name}`,
+        timestampMicros: monoMicros(),
+        wouldTrigger: false,
+      });
+    };
+    const onKeyUp = (e: Event) => {
+      const ke = e as KeyboardEvent;
+      const name = simpleKeyboardKeyFromDom(ke);
+      emitSelfTest({
+        kind: "keyUp",
+        key: key(name),
+        button: null,
+        vk: ke.keyCode || null,
+        isInjected: false,
+        isSelfInjected: false,
+        summary: `物理键盘松开 ${name}`,
+        timestampMicros: monoMicros(),
+        wouldTrigger: false,
+      });
+    };
+    const btnFromDom = (btn: number): PhysicalMouseButton | null => {
+      if (btn === 0) return "Left";
+      if (btn === 1) return "Middle";
+      if (btn === 2) return "Right";
+      if (btn === 3) return "X1";
+      if (btn === 4) return "X2";
+      return null;
+    };
+    const onMouse = (kind: "mouseDown" | "mouseUp") => (e: Event) => {
+      const me = e as MouseEvent;
+      const button = btnFromDom(me.button);
+      if (!button) return;
+      emitSelfTest({
+        kind,
+        key: null,
+        button,
+        vk: MOUSE_VK[button] ?? null,
+        isInjected: false,
+        isSelfInjected: false,
+        summary: `物理鼠标 ${button} ${kind === "mouseDown" ? "按下" : "松开"}（浏览器鼠标事件模拟）`,
+        timestampMicros: monoMicros(),
+        wouldTrigger: false,
+      });
+    };
+    const onMd = onMouse("mouseDown");
+    const onMu = onMouse("mouseUp");
+    window.addEventListener("keydown", onKeyDown);
+    window.addEventListener("keyup", onKeyUp);
+    window.addEventListener("mousedown", onMd);
+    window.addEventListener("mouseup", onMu);
+    state.selfTestCleanup = () => {
+      window.removeEventListener("keydown", onKeyDown);
+      window.removeEventListener("keyup", onKeyUp);
+      window.removeEventListener("mousedown", onMd);
+      window.removeEventListener("mouseup", onMu);
+      state.selfTestCleanup = null;
+    };
+  }
+
+  function uniqueMockName(base: string): string {
+    const names = new Set(Object.values(state.config.macros).map((m) => m.name));
+    if (!names.has(base)) return base;
+    let i = 2;
+    while (names.has(`${base} (${i})`)) i += 1;
+    return `${base} (${i})`;
+  }
+
+  function uniqueProfileName(base: string): string {
+    const names = new Set(state.config.profiles.map((p) => p.name));
+    if (!names.has(base)) return base;
+    let i = 2;
+    while (names.has(`${base} (${i})`)) i += 1;
+    return `${base} (${i})`;
   }
 
   async function handle<C extends CommandName>(
@@ -572,20 +1261,20 @@ export function createMockTransport(): IpcTransport {
         const a = args as CommandArgs<"detect_source">;
         const text = a.input.text;
         const luaHit = /function\s+OnEvent\s*\(/.test(text) || /\bPressKey\(/.test(text);
-        const xmbcHit = /\{[A-Za-z]+\}/.test(text);
-        const recommended = luaHit ? "ghub.lua.static" : xmbcHit ? "xmbc.simkeys" : undefined;
+        const xmbcHit = /\{[A-Za-z]+[:}][^}]*\}/.test(text) || /\{LMB\}|\{CTRL\}/.test(text);
+        const recommended = luaHit && !xmbcHit ? "ghub.lua.static" : xmbcHit && !luaHit ? "xmbc.simkeys" : undefined;
         return [
           {
             adapterId: "ghub.lua.static",
             displayName: "罗技 G HUB Lua（静态子集）",
-            confidence: luaHit ? 90 : 10,
-            evidence: luaHit ? ["包含 OnEvent 函数特征（Mock）"] : [],
+            confidence: luaHit ? (xmbcHit ? 70 : 90) : 10,
+            evidence: luaHit ? ["包含 function OnEvent 或 PressKey 调用特征（Mock）"] : [],
             recommended: recommended === "ghub.lua.static",
           },
           {
             adapterId: "xmbc.simkeys",
             displayName: "XMBC SimKeys",
-            confidence: xmbcHit ? 85 : 10,
+            confidence: xmbcHit ? (luaHit ? 70 : 85) : 10,
             evidence: xmbcHit ? ["包含 {标签} 结构（Mock）"] : [],
             recommended: recommended === "xmbc.simkeys",
           },
@@ -593,10 +1282,38 @@ export function createMockTransport(): IpcTransport {
       }
       case "parse_source": {
         const a = args as CommandArgs<"parse_source">;
+        await new Promise((r) => setTimeout(r, 120));
         if (a.options.requestId && state.cancelledRequests.has(a.options.requestId)) {
+          state.cancelledRequests.delete(a.options.requestId);
           throw new ApiRequestError("REQUEST_CANCELLED", "解析请求已取消");
         }
-        const adapter = a.adapterId || (a.input.text.includes("OnEvent") ? "ghub.lua.static" : "xmbc.simkeys");
+        let adapter = a.adapterId ?? undefined;
+        if (adapter && adapter !== "xmbc.simkeys" && adapter !== "ghub.lua.static") {
+          throw new ApiRequestError("ADAPTER_UNKNOWN", `未知的适配器 ID：${adapter}`);
+        }
+        if (!adapter) {
+          const text = a.input.text;
+          const luaHit = /function\s+OnEvent\s*\(/.test(text) || /\bPressKey\(/.test(text);
+          const xmbcHit = /\{[A-Za-z]+[:}][^}]*\}/.test(text) || /\{LMB\}|\{CTRL\}/.test(text);
+          const recommended =
+            luaHit && !xmbcHit ? "ghub.lua.static" : xmbcHit && !luaHit ? "xmbc.simkeys" : undefined;
+          if (!recommended) {
+            return {
+              adapterId: luaHit ? "ghub.lua.static" : xmbcHit ? "xmbc.simkeys" : "",
+              adapterVersion: "1.0.0",
+              candidates: [],
+              diagnostics: [
+                {
+                  severity: "info",
+                  code: "ADAPTER_SELECTION_REQUIRED",
+                  message: "自动识别未能确定唯一适配器，请手动选择来源类型后重新解析（ADAPTER_SELECTION_REQUIRED）",
+                },
+              ],
+              skippedBranches: [],
+            };
+          }
+          adapter = recommended;
+        }
         return adapter === "ghub.lua.static"
           ? makeLuaMockOutcome(a.input.text, a.options)
           : makeXmbcCandidate(a.input.text);
@@ -623,22 +1340,39 @@ export function createMockTransport(): IpcTransport {
       case "save_macro_candidate":
       case "save_macro_candidates": {
         const a = args as { req: SaveCandidatesRequest | SaveCandidateRequest };
+        const items = "items" in a.req ? a.req.items : [a.req.item];
+        if (items.length === 0) {
+          throw new ApiRequestError("CONFIG_SCHEMA_INVALID", "批量导入候选列表不能为空");
+        }
         const outcome =
           a.req.adapterId === "ghub.lua.static"
             ? makeLuaMockOutcome(a.req.input.text, a.req.options)
             : makeXmbcCandidate(a.req.input.text);
-        const items = "items" in a.req ? a.req.items : [a.req.item];
-        const created: MacroDefinition[] = [];
+        // 事务性两阶段：先在临时数组中校验并组装全部宏，任一失败抛错即全部回滚（不写入 state.config.macros），全部通过后再一次性提交。
+        const staged: MacroDefinition[] = [];
+        const reservedNames = new Set(Object.values(state.config.macros).map((m) => m.name));
         for (const item of items) {
+          if (item.name && item.name.length > 128) {
+            throw new ApiRequestError("CONFIG_SCHEMA_INVALID", "宏名称长度不能超过 128 个字符");
+          }
           const cand = outcome.candidates.find((c) => c.candidateKey === item.candidateKey);
           if (!cand || cand.diagnostics.some((d) => d.severity === "error")) {
-            throw new ApiRequestError("CANDIDATE_BLOCKED", `候选 ${item.candidateKey} 不存在或包含阻塞错误`);
+            throw new ApiRequestError("CANDIDATE_BLOCKED", `候选 ${item.candidateKey} 不存在或包含阻塞错误（事务已全部回滚）`);
           }
+          const rawBase = item.name?.trim() || cand.suggestedName;
+          let finalName = rawBase;
+          let suffix = 2;
+          while (reservedNames.has(finalName)) {
+            finalName = `${rawBase} (${suffix})`;
+            suffix += 1;
+          }
+          reservedNames.add(finalName);
+
           const id = makeId("macro");
           const srcKind = a.req.adapterId === "ghub.lua.static" ? "ghubLua" : "xmbc";
           const m: MacroDefinition = {
             id,
-            name: item.name?.trim() || cand.suggestedName,
+            name: finalName,
             notes: "",
             revision: 1,
             irVersion: 1,
@@ -657,21 +1391,32 @@ export function createMockTransport(): IpcTransport {
             program: structuredClone(cand.program),
             sourceText: a.req.input.text,
           };
-          state.config.macros[id] = m;
-          created.push(m);
+          staged.push(m);
         }
-        pushLog("info", `导入 ${created.length} 个宏到宏库（未绑定、未运行）`);
-        const first = detailOf(created[0]);
-        return "items" in a.req ? created.map(detailOf) : first;
+        for (const m of staged) {
+          state.config.macros[m.id] = m;
+        }
+        pushLog("info", `导入 ${staged.length} 个宏到宏库（未绑定、未运行）`);
+        return "items" in a.req ? staged.map(detailOf) : detailOf(staged[0]);
       }
       case "apply_macro_ir_draft": {
         const a = args as CommandArgs<"apply_macro_ir_draft">;
         const m = requireMacro(a.id);
-        const draft = a.draftIr as { root?: IrNode };
+        const draft = a.draftIr as { root?: IrNode; irVersion?: number } | null;
         if (!draft || typeof draft !== "object" || !draft.root) {
-          throw new ApiRequestError("IR_VALIDATION_FAILED", "草稿 IR 缺少 root 字段");
+          throw new ApiRequestError("IR_VALIDATION_FAILED", "草稿 IR 缺少 root 字段", {
+            diagnostics: [
+              { severity: "error", code: "IR_VALIDATION_FAILED", message: "草稿 IR 缺少 root 字段", nodePath: "root" },
+            ],
+          });
         }
-        m.program = { irVersion: 1, root: draft.root };
+        const diags = validateMockIr({ irVersion: draft.irVersion ?? 1, root: draft.root });
+        if (diags.length > 0) {
+          throw new ApiRequestError(diags[0].code, `草稿校验未通过：${diags[0].message}（旧版本 revision=${m.revision} 保持不变）`, {
+            diagnostics: diags,
+          });
+        }
+        m.program = structuredClone({ irVersion: 1, root: draft.root });
         m.revision += 1;
         pushLog("info", `宏「${m.name}」草稿 IR 已应用，revision=${m.revision}`);
         return detailOf(m);
@@ -680,15 +1425,19 @@ export function createMockTransport(): IpcTransport {
         const a = args as CommandArgs<"recompile_macro_from_xmbc">;
         const m = requireMacro(a.id);
         const outcome = makeXmbcCandidate(a.source);
-        if (outcome.candidates.length === 0) {
+        if (outcome.candidates.length === 0 || outcome.diagnostics.some((d) => d.severity === "error")) {
           throw new ApiRequestError(
-            outcome.diagnostics[0]?.code ?? "XMBC_UNKNOWN_TAG",
-            outcome.diagnostics[0]?.message ?? "XMBC 编译失败",
+            outcome.diagnostics.find((d) => d.severity === "error")?.code ?? "XMBC_UNKNOWN_TAG",
+            outcome.diagnostics.find((d) => d.severity === "error")?.message ?? "XMBC 编译失败（已保留旧 revision）",
+            { diagnostics: outcome.diagnostics },
           );
         }
         m.program = structuredClone(outcome.candidates[0].program);
         m.sourceText = a.source;
+        m.origin.sourceKind = "xmbc";
+        m.origin.adapterId = "xmbc.simkeys";
         m.revision += 1;
+        pushLog("info", `宏「${m.name}」已从 XMBC 文本重新编译（Mock），revision=${m.revision}`);
         return detailOf(m);
       }
       case "duplicate_macro": {
@@ -696,7 +1445,7 @@ export function createMockTransport(): IpcTransport {
         const src = requireMacro(a.id);
         const copy: MacroDefinition = structuredClone(src);
         copy.id = makeId("macro");
-        copy.name = a.newName?.trim() || `${src.name} 副本`;
+        copy.name = uniqueMockName(a.newName?.trim() || `${src.name} 副本`);
         copy.revision = 1;
         state.config.macros[copy.id] = copy;
         return detailOf(copy);
@@ -705,6 +1454,9 @@ export function createMockTransport(): IpcTransport {
         const a = args as CommandArgs<"rename_macro">;
         const m = requireMacro(a.id);
         if (!a.name.trim()) throw new ApiRequestError("CONFIG_SCHEMA_INVALID", "宏名称不能为空");
+        if (a.name.trim().length > 128) {
+          throw new ApiRequestError("CONFIG_SCHEMA_INVALID", "宏名称长度不能超过 128 个字符");
+        }
         m.name = a.name.trim();
         return detailOf(m);
       }
@@ -713,7 +1465,16 @@ export function createMockTransport(): IpcTransport {
         requireMacro(a.id);
         const refs = referenceCount(a.id);
         if (refs > 0 && !a.unbindReferences) {
-          throw new ApiRequestError("MACRO_IN_USE", `宏仍被 ${refs} 条绑定引用`, { referenceCount: refs });
+          throw new ApiRequestError("MACRO_IN_USE", `宏仍被 ${refs} 条绑定引用`, {
+            referenceCount: refs,
+            references: state.config.profiles
+              .filter((p) =>
+                p.bindings.some(
+                  (b) => b.macroId === a.id || b.onPressMacroId === a.id || b.onReleaseMacroId === a.id,
+                ),
+              )
+              .map((p) => p.name),
+          });
         }
         for (const p of state.config.profiles) {
           p.bindings = p.bindings.filter(
@@ -729,24 +1490,55 @@ export function createMockTransport(): IpcTransport {
       case "export_macro_xmbc": {
         const a = args as CommandArgs<"export_macro_xmbc">;
         const m = requireMacro(a.id);
-        const text = m.sourceText ?? "{CTRL}C";
-        return { macroId: m.id, ok: true, text, byteLength: new TextEncoder().encode(text).length, diagnostics: [] };
+        const exp = mockExportXmbcText(m.program);
+        if (!exp.ok) {
+          return {
+            macroId: m.id,
+            ok: false,
+            text: null,
+            byteLength: 0,
+            message: "部分 IR 步骤超出纯 XMBC 文本表达能力（Mock 导出预览，不影响本软件直接运行）",
+            diagnostics: exp.diagnostics,
+          };
+        }
+        return {
+          macroId: m.id,
+          ok: true,
+          text: exp.text,
+          byteLength: new TextEncoder().encode(exp.text).length,
+          message: null,
+          diagnostics: [
+            {
+              severity: "info",
+              code: "MOCK_PREVIEW_NOTE",
+              message: "Mock 简化 XMBC 导出预览；真实导出由 Rust source-xmbc 生成并保证确定性",
+            },
+          ],
+        };
       }
       case "list_profiles":
         // ProfilesStateDto.masterEnabled 为引擎运行时 masterEnabled（与 get_engine_status 一致），非持久化 config.masterEnabled
         return {
-          profiles: structuredClone(state.config.profiles),
+          profiles: structuredClone(state.config.profiles).sort((a, b) => a.order - b.order),
           activeProfileId: state.config.activeProfileId,
           masterEnabled: effectiveMaster(),
         };
       case "create_profile": {
         const a = args as CommandArgs<"create_profile">;
+        if (state.config.profiles.length >= 100) {
+          throw new ApiRequestError("PROFILE_LIMIT_EXCEEDED", "方案数量已达上限 100 套");
+        }
         const maxOrder = Math.max(0, ...state.config.profiles.map((p) => p.order));
         let bindings: Binding[] = [];
-        if (a.copyFromId) bindings = structuredClone(requireProfile(a.copyFromId).bindings).map((b) => ({ ...b, id: makeId("bind") }));
+        if (a.copyFromId) {
+          bindings = structuredClone(requireProfile(a.copyFromId).bindings).map((b) => ({
+            ...b,
+            id: makeId("bind"),
+          }));
+        }
         const p: Profile = {
           id: makeId("profile"),
-          name: a.name.trim() || `未命名方案 ${state.config.profiles.length + 1}`,
+          name: uniqueProfileName(a.name.trim() || `未命名方案 ${state.config.profiles.length + 1}`),
           notes: "",
           order: maxOrder + 1,
           bindings,
@@ -760,7 +1552,7 @@ export function createMockTransport(): IpcTransport {
         const a = args as CommandArgs<"rename_profile">;
         const p = requireProfile(a.id);
         if (!a.name.trim()) throw new ApiRequestError("CONFIG_SCHEMA_INVALID", "方案名称不能为空");
-        p.name = a.name.trim();
+        p.name = uniqueProfileNameExcluding(a.name.trim(), p.id);
         p.notes = a.notes;
         p.updatedAt = nowIso();
         emitStatus();
@@ -774,10 +1566,11 @@ export function createMockTransport(): IpcTransport {
         requireProfile(a.id);
         state.config.profiles = state.config.profiles.filter((p) => p.id !== a.id);
         if (state.config.activeProfileId === a.id) {
-          switchToProfile(state.config.profiles[0].id);
+          const remaining = [...state.config.profiles].sort((x, y) => x.order - y.order);
+          switchToProfile(remaining[0].id);
         }
         return {
-          profiles: structuredClone(state.config.profiles),
+          profiles: structuredClone(state.config.profiles).sort((x, y) => x.order - y.order),
           activeProfileId: state.config.activeProfileId,
           masterEnabled: effectiveMaster(),
         };
@@ -792,7 +1585,7 @@ export function createMockTransport(): IpcTransport {
         });
         state.config.profiles.sort((x, y) => x.order - y.order);
         return {
-          profiles: structuredClone(state.config.profiles),
+          profiles: structuredClone(state.config.profiles).sort((x, y) => x.order - y.order),
           activeProfileId: state.config.activeProfileId,
           masterEnabled: effectiveMaster(),
         };
@@ -801,15 +1594,23 @@ export function createMockTransport(): IpcTransport {
         const a = args as CommandArgs<"upsert_binding">;
         const p = requireProfile(a.profileId);
         const b = structuredClone(a.binding);
+        if (!b.id) throw new ApiRequestError("CONFIG_SCHEMA_INVALID", "绑定 ID 不能为空");
         if (b.mode === "pressReleasePair") {
           if (!b.onPressMacroId && !b.onReleaseMacroId) {
             throw new ApiRequestError("CONFIG_SCHEMA_INVALID", "成对模式至少选择一个按下或松开宏");
           }
+          if (b.macroId) throw new ApiRequestError("CONFIG_SCHEMA_INVALID", "成对模式 macroId 必须为 null");
           if (b.onPressMacroId) requireMacro(b.onPressMacroId);
           if (b.onReleaseMacroId) requireMacro(b.onReleaseMacroId);
         } else {
           if (!b.macroId) throw new ApiRequestError("CONFIG_SCHEMA_INVALID", "必须选择一个宏");
           requireMacro(b.macroId);
+        }
+        if (b.mode === "holdRepeat" || b.mode === "toggle") {
+          const r = b.repeatIntervalMs ?? 10;
+          if (r < 1 || r > 5000) {
+            throw new ApiRequestError("CONFIG_SCHEMA_INVALID", "repeatIntervalMs 必须在 1..=5000 范围内");
+          }
         }
         if (b.trigger.type === "keyboard_hotkey") {
           const hasMod = b.trigger.ctrl || b.trigger.alt || b.trigger.shift || b.trigger.win;
@@ -828,7 +1629,12 @@ export function createMockTransport(): IpcTransport {
         }
         const idx = p.bindings.findIndex((x) => x.id === b.id);
         if (idx >= 0) p.bindings[idx] = b;
-        else p.bindings.push(b);
+        else {
+          if (p.bindings.length >= 64) {
+            throw new ApiRequestError("BINDING_LIMIT_EXCEEDED", "单方案绑定数量已达上限 64 条");
+          }
+          p.bindings.push(b);
+        }
         p.updatedAt = nowIso();
         return structuredClone(p);
       }
@@ -836,6 +1642,7 @@ export function createMockTransport(): IpcTransport {
         const a = args as CommandArgs<"remove_binding">;
         const p = requireProfile(a.profileId);
         p.bindings = p.bindings.filter((b) => b.id !== a.bindingId);
+        p.updatedAt = nowIso();
         return structuredClone(p);
       }
       case "switch_profile": {
@@ -846,7 +1653,7 @@ export function createMockTransport(): IpcTransport {
         const a = args as CommandArgs<"switch_profile_relative">;
         const sorted = [...state.config.profiles].sort((x, y) => x.order - y.order);
         const idx = sorted.findIndex((p) => p.id === state.config.activeProfileId);
-        const nextIdx = (idx + a.delta + sorted.length) % sorted.length;
+        const nextIdx = (((idx + a.delta) % sorted.length) + sorted.length) % sorted.length;
         return switchToProfile(sorted[nextIdx].id);
       }
       case "set_master_enabled": {
@@ -855,8 +1662,12 @@ export function createMockTransport(): IpcTransport {
           state.emergencyStopped = false;
           state.statusMessage = undefined;
           state.runState = "running";
+          pushLog("info", "总开关已开启（已建立释放屏障，按住未松开的键需先松开再按）");
         } else {
           state.runState = "paused";
+          clearAllTasks("总开关已关闭");
+          cancelActiveTestSessions("总开关关闭取消了真实测试");
+          pushLog("info", "总开关已关闭（宏已暂停），所有运行中任务已停止");
         }
         state.config.masterEnabled = a.enabled;
         emitStatus();
@@ -867,43 +1678,171 @@ export function createMockTransport(): IpcTransport {
         state.config.masterEnabled = false;
         state.runState = "emergencyStopped";
         state.statusMessage = "已触发急停（Fail-Closed），需手动恢复总开关";
-        pushLog("warning", "紧急停止已触发：停止所有宏并关闭总开关", "ENGINE_EMERGENCY_STOPPED");
+        clearAllTasks("紧急停止已触发");
+        cancelActiveTestSessions("紧急停止取消了真实测试");
+        pushLog("warning", "紧急停止已触发：停止所有宏、释放全部持有按键并关闭总开关", "ENGINE_EMERGENCY_STOPPED");
         emitStatus();
         return statusDto();
       }
       case "get_engine_status":
         return statusDto();
-      case "list_running_tasks": {
-        const list: RunningTaskDto[] = [];
-        return list;
-      }
-      case "stop_task":
+      case "list_running_tasks":
+        return [...state.runningTasks.values()].map((t) => structuredClone(t.dto));
+      case "stop_task": {
+        const a = args as CommandArgs<"stop_task">;
+        const entry = state.runningTasks.get(a.taskId);
+        if (entry) {
+          // 同步取消关联的真实测试会话
+          for (const s of state.testSessions.values()) {
+            if (s.taskId === a.taskId) {
+              if (s.finishTimer) clearTimeout(s.finishTimer);
+              s.dto.status = "cancelled";
+              s.dto.message = "通过运行监控单独停止任务";
+            }
+          }
+          removeRunningTask(a.taskId, `用户手动停止任务「${entry.dto.macroName}」，已释放其持有按键`);
+        }
         return null;
+      }
       case "dry_run_macro": {
         const a = args as CommandArgs<"dry_run_macro">;
         const m = requireMacro(a.id);
         const skip = a.skipDelays ?? true;
+        const actions: DryRunActionDto[] = [];
+        let virtualTime = 0;
+        let displayTime = 0;
+        let actionCount = 0;
+        let truncated = false;
+        const MAX_ITEMS = 500;
+
+        const advance = (ms: number) => {
+          virtualTime += ms;
+          displayTime += skip ? 0 : ms;
+        };
+        const pushAct = (action: InputAction, summary: string) => {
+          actionCount += 1;
+          if (actions.length >= MAX_ITEMS) {
+            truncated = true;
+            return;
+          }
+          const item: DryRunActionDto = {
+            sequence: actions.length,
+            timeMs: displayTime,
+            virtualTimeMs: virtualTime,
+            summary,
+            action,
+          };
+          actions.push(item);
+        };
+        let iterations = 0;
+        const walk = (n: IrNode) => {
+          iterations += 1;
+          if (iterations > 3000) {
+            truncated = true;
+            return;
+          }
+          switch (n.type) {
+            case "sequence":
+              n.steps.forEach(walk);
+              break;
+            case "repeat_times": {
+              const count = Math.min(n.count, 50);
+              for (let i = 0; i < count; i += 1) n.steps.forEach(walk);
+              if (n.count > count) truncated = true;
+              break;
+            }
+            case "key_down":
+              pushAct({ type: "key_down", key: n.key }, `键盘按下 ${n.key.kind === "named" ? n.key.name : "键"}`);
+              break;
+            case "key_up":
+              pushAct({ type: "key_up", key: n.key }, `键盘松开 ${n.key.kind === "named" ? n.key.name : "键"}`);
+              break;
+            case "key_tap": {
+              const h = n.holdMs ?? m.defaults.clickHoldMs ?? 10;
+              pushAct({ type: "key_down", key: n.key }, `键盘点击：按下 ${n.key.kind === "named" ? n.key.name : "键"}`);
+              advance(h);
+              pushAct({ type: "key_up", key: n.key }, `键盘点击：松开 ${n.key.kind === "named" ? n.key.name : "键"}`);
+              break;
+            }
+            case "mouse_down":
+              pushAct({ type: "mouse_down", button: n.button }, `鼠标 ${n.button} 按下`);
+              break;
+            case "mouse_up":
+              pushAct({ type: "mouse_up", button: n.button }, `鼠标 ${n.button} 松开`);
+              break;
+            case "mouse_click": {
+              const h = n.holdMs ?? m.defaults.clickHoldMs ?? 10;
+              pushAct({ type: "mouse_down", button: n.button }, `鼠标 ${n.button} 单击：按下`);
+              advance(h);
+              pushAct({ type: "mouse_up", button: n.button }, `鼠标 ${n.button} 单击：松开`);
+              break;
+            }
+            case "mouse_move_relative":
+              pushAct({ type: "mouse_move_relative", dx: n.dx, dy: n.dy }, `鼠标相对移动 (${n.dx}, ${n.dy})`);
+              break;
+            case "mouse_move_absolute":
+              pushAct(
+                { type: "mouse_move_absolute", x: n.x, y: n.y, space: n.space },
+                `鼠标移动到绝对坐标 (${n.x}, ${n.y})`,
+              );
+              break;
+            case "mouse_wheel_vertical":
+              pushAct({ type: "mouse_wheel_vertical", clicks: n.clicks }, `垂直滚轮 ${n.clicks} 格`);
+              break;
+            case "mouse_wheel_horizontal":
+              pushAct({ type: "mouse_wheel_horizontal", clicks: n.clicks }, `水平滚轮 ${n.clicks} 格`);
+              break;
+            case "delay_ms":
+              advance(n.ms);
+              break;
+            case "random_delay_ms":
+              advance(Math.round((n.minMs + n.maxMs) / 2));
+              break;
+            case "type_text": {
+              const chars = Array.from(n.text);
+              for (const ch of chars) {
+                advance(2);
+                pushAct({ type: "type_char", ch }, `Unicode 文本输入（字符已脱敏，共 ${chars.length} 字符）`);
+              }
+              break;
+            }
+            case "release_modifiers":
+              for (const mod of ["LCTRL", "LALT", "LSHIFT", "LWIN"]) {
+                pushAct({ type: "key_up", key: key(mod) }, `释放修饰键 ${mod}`);
+              }
+              break;
+          }
+        };
+        walk(m.program.root);
         const trace: DryRunTraceDto = {
           macroId: m.id,
           skipDelays: skip,
-          completed: true,
-          truncated: false,
-          virtualDurationMs: 100,
-          displayDurationMs: skip ? 10 : 100,
-          elapsedWallMicros: 1200,
-          actionCount: 3,
-          actions: [
-            { sequence: 0, timeMs: 0, virtualTimeMs: 0, summary: "键盘按下 LCTRL", action: { type: "key_down", key: key("LCTRL") } },
-            { sequence: 1, timeMs: skip ? 0 : 10, virtualTimeMs: 10, summary: "键盘点击 C", action: { type: "key_down", key: key("C") } },
-            { sequence: 2, timeMs: skip ? 0 : 10, virtualTimeMs: 10, summary: "键盘松开 LCTRL", action: { type: "key_up", key: key("LCTRL") } },
+          completed: !truncated,
+          truncated,
+          virtualDurationMs: virtualTime,
+          displayDurationMs: displayTime,
+          elapsedWallMicros: 800 + actions.length * 15,
+          actionCount,
+          actions,
+          notes: [
+            "Mock 纯 DryRun 推演结果（不发送真实键鼠输入）；type_text 已按字符展开并脱敏摘要",
+            ...(skip ? ["已开启忽略等待：Delay 不计入展示时间 timeMs，偏移见 virtualTimeMs - timeMs"] : []),
           ],
-          notes: ["Mock 推演结果（不发送真实键鼠输入）"],
         };
         return trace;
       }
       case "test_macro_live": {
         const a = args as CommandArgs<"test_macro_live">;
         const m = requireMacro(a.id);
+        if (state.emergencyStopped || state.runState === "emergencyStopped") {
+          throw new ApiRequestError("ENGINE_EMERGENCY_STOPPED", "当前处于紧急停止保护状态，请先开启顶部总开关恢复后再进行真实测试");
+        }
+        if (state.runState === "rateLimited") {
+          throw new ApiRequestError("ENGINE_RATE_LIMIT_TRIPPED", "当前处于超速率保护状态，请先恢复总开关");
+        }
+        if (a.countdownMs < 0 || a.countdownMs > 10_000) {
+          throw new ApiRequestError("CONFIG_SCHEMA_INVALID", "countdownMs 必须在 0..=10000 范围内");
+        }
         const sessionId = makeId("test");
         const dto: TestSessionDto = {
           sessionId,
@@ -911,21 +1850,32 @@ export function createMockTransport(): IpcTransport {
           countdownMs: a.countdownMs,
           status: "countingDown",
         };
-        const timer = setTimeout(() => {
+        const entry: TestSessionEntry = { dto };
+        entry.timer = setTimeout(() => {
           const cur = state.testSessions.get(sessionId);
-          if (!cur || cur.dto.status === "cancelled") return;
+          if (!cur || cur.dto.status !== "countingDown") return;
           cur.dto.status = "running";
           emitStatus();
-          cur.timer = setTimeout(() => {
+          const taskId = startMockTask({
+            macroId: m.id,
+            macroName: `${m.name}（真实测试 Mock）`,
+            mode: "onPress",
+            durationMs: 1800,
+            isLiveTest: true,
+          });
+          cur.taskId = taskId;
+          cur.finishTimer = setTimeout(() => {
             const fin = state.testSessions.get(sessionId);
             if (fin && fin.dto.status === "running") {
               fin.dto.status = "completed";
+              state.todayTriggerCount += 1;
+              removeRunningTask(taskId);
               pushLog("info", `真实测试宏「${m.name}」已完成（Mock，无真实输入）`);
               emitStatus();
             }
-          }, 300);
+          }, 1850);
         }, a.countdownMs);
-        state.testSessions.set(sessionId, { dto, timer });
+        state.testSessions.set(sessionId, entry);
         emitStatus();
         return { ...dto };
       }
@@ -934,8 +1884,14 @@ export function createMockTransport(): IpcTransport {
         const cur = state.testSessions.get(a.sessionId);
         if (cur) {
           if (cur.timer) clearTimeout(cur.timer);
-          cur.dto.status = "cancelled";
+          if (cur.finishTimer) clearTimeout(cur.finishTimer);
+          if (cur.taskId) removeRunningTask(cur.taskId);
+          if (cur.dto.status === "countingDown" || cur.dto.status === "running") {
+            cur.dto.status = "cancelled";
+            cur.dto.message = "用户主动取消测试";
+          }
           emitStatus();
+          emitTasksChanged();
         }
         return null;
       }
@@ -952,14 +1908,47 @@ export function createMockTransport(): IpcTransport {
         const a = args as CommandArgs<"update_settings">;
         const s = a.patch;
         if (s.maxConcurrentTasks < 1 || s.maxConcurrentTasks > 32) {
-          throw new ApiRequestError("CONFIG_SCHEMA_INVALID", "maxConcurrentTasks 必须在 1..=32");
+          throw new ApiRequestError("CONFIG_SCHEMA_INVALID", "maxConcurrentTasks 必须在 1..=32", {
+            diagnostics: [{ severity: "error", code: "CONFIG_SCHEMA_INVALID", message: "maxConcurrentTasks 必须在 1..=32" }],
+          });
         }
-        const combos = [s.hotkeys.prevProfile, s.hotkeys.nextProfile, s.hotkeys.masterToggle, s.hotkeys.emergencyStop, ...s.hotkeys.directProfiles.filter((x): x is NonNullable<typeof x> => x !== null)];
-        const seen = new Set<string>();
-        for (const c of combos) {
-          const keyId = `${c.ctrl}|${c.alt}|${c.shift}|${c.win}|${c.key.kind === "named" ? c.key.name : JSON.stringify(c.key)}`;
-          if (seen.has(keyId)) throw new ApiRequestError("HOTKEY_CONFLICT", `全局热键重复：${keyId}`);
-          seen.add(keyId);
+        if (s.clickHoldMs < 0 || s.clickHoldMs > 600_000) {
+          throw new ApiRequestError("CONFIG_SCHEMA_INVALID", "clickHoldMs 必须在 0..=600000 范围内");
+        }
+        if (s.maxInputEventsPerSecond < 1) {
+          throw new ApiRequestError("CONFIG_SCHEMA_INVALID", "maxInputEventsPerSecond 必须 ≥ 1");
+        }
+        if (!s.hotkeys.emergencyStop) {
+          throw new ApiRequestError("EMERGENCY_HOTKEY_REQUIRED", "紧急停止热键不可删除");
+        }
+        const named = [
+          { label: "上一套方案", c: s.hotkeys.prevProfile },
+          { label: "下一套方案", c: s.hotkeys.nextProfile },
+          { label: "总开关", c: s.hotkeys.masterToggle },
+          { label: "紧急停止", c: s.hotkeys.emergencyStop },
+          ...s.hotkeys.directProfiles.map((c, i) => ({ label: `直达方案 ${i + 1}`, c })),
+        ].filter((x): x is { label: string; c: NonNullable<typeof x.c> } => x.c !== null);
+        const seen = new Map<string, string>();
+        for (const item of named) {
+          const c = item.c;
+          const keyId = `${c.ctrl}|${c.alt}|${c.shift}|${c.win}|${c.key.kind === "named" ? c.key.name.toUpperCase() : JSON.stringify(c.key)}`;
+          const prev = seen.get(keyId);
+          if (prev) {
+            throw new ApiRequestError("HOTKEY_CONFLICT", `全局热键重复：「${item.label}」与「${prev}」冲突`, {
+              diagnostics: [
+                {
+                  severity: "error",
+                  code: "HOTKEY_CONFLICT",
+                  message: `全局热键重复：「${item.label}」与「${prev}」冲突`,
+                },
+              ],
+            });
+          }
+          seen.set(keyId, item.label);
+          const kName = c.key.kind === "named" ? c.key.name.toUpperCase() : "";
+          if (!c.ctrl && !c.alt && !c.shift && !c.win && /^[A-Z0-9]$/.test(kName)) {
+            throw new ApiRequestError("CONFIG_SCHEMA_INVALID", `「${item.label}」为裸字母/数字热键，必须至少包含一个修饰键`);
+          }
         }
         state.config.settings = structuredClone(s);
         emitStatus();
@@ -970,47 +1959,185 @@ export function createMockTransport(): IpcTransport {
         return null;
       case "export_config_bundle": {
         const a = args as CommandArgs<"export_config_bundle">;
+        if (!a.path.trim()) throw new ApiRequestError("INPUT_FILE_IO", "导出路径不能为空");
         pushLog("info", `配置包导出请求（Mock 未实际写磁盘）：${a.path}`);
         return null;
       }
       case "preview_import_bundle": {
         const a = args as CommandArgs<"preview_import_bundle">;
-        pushLog("info", `预览导入配置包（Mock）：${a.path}`);
+        if (!a.path.trim()) throw new ApiRequestError("INPUT_FILE_IO", "配置包路径不能为空");
+        pushLog("info", `预览导入配置包（Mock 内存预览快照）：${a.path}`);
         const token = makeId("preview");
-        state.importTokens.set(token, { names: ["导入示例宏 A"], profileNames: ["导入的方案 1"] });
+        const missing = a.path.toLowerCase().includes("missing");
+        state.importTokens.set(token, {
+          macroCount: 2,
+          macroNames: ["导入示例宏 A（Mock）", "导入示例宏 B（Mock）"],
+          profileName: "导入的方案",
+          bindingCount: 2,
+        });
+        const diags: Diagnostic[] = [
+          {
+            severity: "info",
+            code: "MOCK_PREVIEW_NOTE",
+            message: "Mock 配置包预览：确认导入后将在内存宏库与方案列表中实际生成示例数据",
+          },
+        ];
+        if (missing) {
+          diags.push({
+            severity: "warning",
+            code: "MACRO_NOT_FOUND",
+            message: "演示：包内存在 1 条本机与包内均缺失的外部宏引用，导入时将移除对应绑定",
+          });
+        }
         return {
           previewToken: token,
           exportedAt: nowIso(),
-          macroCount: 1,
+          macroCount: 2,
           profileCount: 1,
-          bindingCount: 1,
-          duplicateMacroCount: 0,
-          profiles: [{ id: "import-p1", name: "导入的方案 1", bindingCount: 1 }],
-          macroNames: ["导入示例宏 A"],
-          missingMacroRefs: [],
+          bindingCount: 2,
+          duplicateMacroCount: 1,
+          profiles: [{ id: "import-p1", name: "导入的方案", bindingCount: 2 }],
+          macroNames: ["导入示例宏 A（Mock）", "导入示例宏 B（Mock）"],
+          missingMacroRefs: missing ? ["missing-external-macro-id"] : [],
           resolvableExternalMacroRefs: [],
-          diagnostics: [] as Diagnostic[],
+          diagnostics: diags,
         };
       }
       case "commit_import_bundle": {
         const a = args as CommandArgs<"commit_import_bundle">;
         const cached = state.importTokens.get(a.previewToken);
-        if (!cached) throw new ApiRequestError("IMPORT_PREVIEW_NOT_FOUND", "预览 Token 不存在或已过期");
+        if (!cached) {
+          throw new ApiRequestError("IMPORT_PREVIEW_NOT_FOUND", "预览 Token 不存在、已过期或已被消费，请重新预览");
+        }
+        // 一次性消费 token（防文件替换攻击语义在 Mock 内存中也按快照缓存实现）
         state.importTokens.delete(a.previewToken);
+        const newMacroIds: string[] = [];
+        cached.macroNames.forEach((nm, idx) => {
+          const id = makeId("macro");
+          newMacroIds.push(id);
+          const m: MacroDefinition = {
+            id,
+            name: uniqueMockName(nm),
+            notes: "通过配置包导入（Mock）",
+            revision: 1,
+            irVersion: 1,
+            origin: {
+              adapterId: "xmbc.simkeys",
+              adapterVersion: "1.0.0",
+              sourceKind: "xmbc",
+              sourceApp: "MacroBridge Bundle",
+              sourceAppVersion: "1",
+              sourceHash: "4".repeat(64),
+              importedAt: nowIso(),
+              downgradeNotes: [],
+            },
+            triggerHint: null,
+            defaults: { clickHoldMs: 10 },
+            program: {
+              irVersion: 1,
+              root: {
+                type: "sequence",
+                steps: [{ type: "mouse_click", button: idx === 0 ? "Left" : "Right", holdMs: 10 }],
+              },
+            },
+            sourceText: "{LMB}",
+          };
+          state.config.macros[id] = m;
+        });
+        const maxOrder = Math.max(0, ...state.config.profiles.map((p) => p.order));
+        const bindings: Binding[] = newMacroIds.slice(0, cached.bindingCount).map((mid, idx) => ({
+          id: makeId("bind"),
+          trigger: { type: "mouse_button", button: idx === 0 ? "X2" : "Middle" },
+          mode: "onPress",
+          blockOriginal: false,
+          retriggerPolicy: "ignoreIfRunning",
+          repeatIntervalMs: 10,
+          intervalIncludesBodyDelay: true,
+          macroId: mid,
+          onPressMacroId: null,
+          onReleaseMacroId: null,
+        }));
+        const prof: Profile = {
+          id: makeId("profile"),
+          name: uniqueProfileName(cached.profileName),
+          notes: "由配置包导入",
+          order: maxOrder + 1,
+          bindings,
+          createdAt: nowIso(),
+          updatedAt: nowIso(),
+        };
+        state.config.profiles.push(prof);
+        pushLog("info", `配置包已合并导入：新增 ${newMacroIds.length} 个宏、1 套方案（默认不切换激活、不自动运行）`);
+        if (a.resolution.switchToImportedProfile === true) {
+          switchToProfile(prof.id);
+        }
         return null;
       }
       case "start_input_self_test":
         state.selfTestActive = true;
+        attachBrowserSelfTestListeners();
+        pushLog("info", "输入自检会话已开启（仅推送离散按键/鼠标 down/up，不推送鼠标移动）");
         return null;
       case "stop_input_self_test":
         state.selfTestActive = false;
+        if (state.selfTestCleanup) state.selfTestCleanup();
         return null;
       case "test_simulate_mouse_action": {
         const a = args as CommandArgs<"test_simulate_mouse_action">;
-        if (a.buttonNumber < 1 || a.buttonNumber > 5) {
+        if (!state.selfTestActive) {
+          throw new ApiRequestError("CONFIG_SCHEMA_INVALID", "自检会话未开启：请先点击“开启自检”后再执行模拟鼠标动作");
+        }
+        if (!Number.isInteger(a.buttonNumber) || a.buttonNumber < 1 || a.buttonNumber > 5) {
           throw new ApiRequestError("LUA_BAD_API_ARG", "测试按钮编号必须在 1..=5");
         }
-        pushLog("info", `自检模拟鼠标动作编号 ${a.buttonNumber}（Mock 不发送真实点击）`);
+        const mapped = state.config.settings.ghubActionButtonMap[a.buttonNumber - 1] ?? "Left";
+        const button = mapped as PhysicalMouseButton;
+        emitSelfTest({
+          kind: "mouseDown",
+          key: null,
+          button,
+          vk: MOUSE_VK[button] ?? null,
+          isInjected: true,
+          isSelfInjected: true,
+          summary: `模拟动作 ${a.buttonNumber} → 按下 ${button}（映射后动作按钮）`,
+          timestampMicros: monoMicros(),
+          wouldTrigger: false,
+        });
+        setTimeout(() => {
+          emitSelfTest({
+            kind: "mouseUp",
+            key: null,
+            button,
+            vk: MOUSE_VK[button] ?? null,
+            isInjected: true,
+            isSelfInjected: true,
+            summary: `模拟动作 ${a.buttonNumber} → 松开 ${button}`,
+            timestampMicros: monoMicros(),
+            wouldTrigger: false,
+          });
+        }, state.config.settings.clickHoldMs + 40);
+
+        if (state.runState === "running" && !state.emergencyStopped) {
+          const activeProfile = state.config.profiles.find(
+            (p) => p.id === state.config.activeProfileId,
+          );
+          const binding = activeProfile?.bindings.find(
+            (b) => b.trigger.type === "mouse_button" && b.trigger.button === button,
+          );
+          if (binding) {
+            const mid = binding.mode === "pressReleasePair" ? binding.onPressMacroId : binding.macroId;
+            const m = mid ? state.config.macros[mid] : undefined;
+            startMockTask({
+              macroId: m?.id ?? null,
+              macroName: m?.name ?? "模拟触发宏",
+              mode: binding.mode === "pressReleasePair" ? "onPress" : binding.mode,
+              durationMs: binding.mode === "holdRepeat" || binding.mode === "toggle" ? 6000 : 2500,
+              isLiveTest: false,
+              trigger: binding.trigger,
+            });
+          }
+        }
+        pushLog("info", `自检模拟鼠标动作编号 ${a.buttonNumber} → ${mapped}（Mock 未发送真实点击）`);
         return null;
       }
       case "cancel_request": {
@@ -1023,6 +2150,14 @@ export function createMockTransport(): IpcTransport {
         throw new Error(`未实现的 Mock 命令: ${String(_exhaustive)}`);
       }
     }
+  }
+
+  function uniqueProfileNameExcluding(base: string, excludeId: string): string {
+    const names = new Set(state.config.profiles.filter((p) => p.id !== excludeId).map((p) => p.name));
+    if (!names.has(base)) return base;
+    let i = 2;
+    while (names.has(`${base} (${i})`)) i += 1;
+    return `${base} (${i})`;
   }
 
   return {

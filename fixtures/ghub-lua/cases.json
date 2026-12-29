@@ -100,5 +100,521 @@
       }
     ],
     "expectGlobalErrors": []
+  },
+  {
+    "id": "lua-string-name-vs-scancode-type-distinction",
+    "lua": "function OnEvent(event, arg)\n  if event == \"MOUSE_BUTTON_PRESSED\" and arg == 4 then\n    PressKey(\"1\")\n  elseif event == \"MOUSE_BUTTON_PRESSED\" and arg == 5 then\n    PressKey(2)\n  end\nend\n",
+    "expectCandidates": [
+      {
+        "candidateKey": "pressed:4",
+        "triggerMouseButton": "X1",
+        "triggerEvent": "pressed",
+        "programIrSnapshot": {
+          "irVersion": 1,
+          "root": {
+            "type": "sequence",
+            "steps": [ { "type": "key_down", "key": { "kind": "named", "name": "1" } } ]
+          }
+        }
+      },
+      {
+        "candidateKey": "pressed:5",
+        "triggerMouseButton": "X2",
+        "programIrSnapshot": {
+          "irVersion": 1,
+          "root": {
+            "type": "sequence",
+            "steps": [ { "type": "key_down", "key": { "kind": "named", "name": "1" } } ]
+          }
+        }
+      }
+    ],
+    "expectGlobalErrors": []
+  },
+  {
+    "id": "lua-scancode-30-a-and-extended-rctrl",
+    "lua": "function OnEvent(event, arg)\n  if event == \"MOUSE_BUTTON_PRESSED\" and arg == 5 then\n    PressKey(30)\n    PressAndReleaseKey(0x11D)\n  end\nend\n",
+    "expectCandidates": [
+      {
+        "candidateKey": "pressed:5",
+        "programIrSnapshot": {
+          "type": "sequence",
+          "steps": [
+            { "type": "key_down", "key": { "kind": "named", "name": "A" } },
+            { "type": "key_tap", "key": { "kind": "named", "name": "RCTRL" }, "holdMs": 10 }
+          ]
+        }
+      }
+    ],
+    "expectGlobalErrors": []
+  },
+  {
+    "id": "lua-reversed-comparison-and-constants",
+    "lua": "local TARGET = 4\nfunction OnEvent(event, arg)\n  if \"MOUSE_BUTTON_PRESSED\" == event and TARGET == arg then\n    PressKey(\"a\")\n  end\nend\n",
+    "expectCandidates": [
+      {
+        "candidateKey": "pressed:4",
+        "triggerMouseButton": "X1",
+        "irNodeTypesContain": [ "key_down" ]
+      }
+    ],
+    "expectGlobalErrors": []
+  },
+  {
+    "id": "lua-and-or-not-and-lua-truthiness",
+    "lua": "function OnEvent(event, arg)\n  if event == \"MOUSE_BUTTON_PRESSED\" and (arg == 4 or arg == 5) and not (arg == 2) then\n    if 0 and \"\" then PressKey(\"a\") end\n  end\nend\n",
+    "expectCandidates": [
+      { "candidateKey": "pressed:4" },
+      { "candidateKey": "pressed:5" }
+    ],
+    "expectGlobalErrors": []
+  },
+  {
+    "id": "lua-top-level-constant-arithmetic",
+    "lua": "local BASE = 10\nlocal PAUSE_MS = (BASE + 5) * 2 - 10\nfunction OnEvent(event, arg)\n  if event == \"MOUSE_BUTTON_PRESSED\" and arg == 4 then\n    Sleep(PAUSE_MS)\n  end\nend\n",
+    "expectCandidates": [
+      {
+        "candidateKey": "pressed:4",
+        "programIrSnapshot": {
+          "type": "sequence",
+          "steps": [ { "type": "delay_ms", "ms": 20 } ]
+        }
+      }
+    ],
+    "expectGlobalErrors": []
+  },
+  {
+    "id": "lua-block-local-shadowing-allowed",
+    "lua": "function OnEvent(event, arg)\n  if event == \"MOUSE_BUTTON_PRESSED\" and arg == 4 then\n    local n = 1\n    do\n      local n = 3\n      PressMouseButton(n)\n    end\n    PressMouseButton(n)\n  end\nend\n",
+    "expectCandidates": [
+      {
+        "candidateKey": "pressed:4",
+        "programIrSnapshot": {
+          "type": "sequence",
+          "steps": [
+            { "type": "mouse_down", "button": "Right" },
+            { "type": "mouse_down", "button": "Left" }
+          ]
+        }
+      }
+    ],
+    "expectGlobalErrors": []
+  },
+  {
+    "id": "lua-mutable-local-reassignment-blocked",
+    "lua": "function OnEvent(event, arg)\n  if event == \"MOUSE_BUTTON_PRESSED\" and arg == 4 then\n    local n = 1\n    n = 2\n    PressKey(\"a\")\n  elseif event == \"MOUSE_BUTTON_PRESSED\" and arg == 5 then\n    PressKey(\"b\")\n  end\nend\n",
+    "expectCandidates": [
+      {
+        "candidateKey": "pressed:4",
+        "expectErrorCodes": [ "LUA_MUTABLE_LOCAL_UNSUPPORTED" ]
+      },
+      {
+        "candidateKey": "pressed:5",
+        "irNodeTypesContain": [ "key_down" ]
+      }
+    ],
+    "expectGlobalErrors": []
+  },
+  {
+    "id": "lua-undefined-variable-dynamic-variable-error",
+    "lua": "function OnEvent(event, arg)\n  if event == \"MOUSE_BUTTON_PRESSED\" and arg == 4 then\n    PressKey(UNDEFINED_KEY)\n  end\nend\n",
+    "expectCandidates": [
+      {
+        "candidateKey": "pressed:4",
+        "expectErrorCodes": [ "LUA_DYNAMIC_VARIABLE" ]
+      }
+    ],
+    "expectGlobalErrors": []
+  },
+  {
+    "id": "lua-helper-multilevel-inline-params",
+    "lua": "local function inner(k, ms)\n  PressKey(k)\n  Sleep(ms)\n  ReleaseKey(k)\nend\nfunction outer(k)\n  inner(k, 40)\nend\nfunction OnEvent(event, arg)\n  if event == \"MOUSE_BUTTON_PRESSED\" and arg == 5 then\n    outer(\"f\")\n  end\nend\n",
+    "expectCandidates": [
+      {
+        "candidateKey": "pressed:5",
+        "programIrSnapshot": {
+          "type": "sequence",
+          "steps": [
+            { "type": "key_down", "key": { "kind": "named", "name": "F" } },
+            { "type": "delay_ms", "ms": 40 },
+            { "type": "key_up", "key": { "kind": "named", "name": "F" } }
+          ]
+        }
+      }
+    ],
+    "expectGlobalErrors": []
+  },
+  {
+    "id": "lua-helper-direct-recursion-global-error",
+    "lua": "local function r() r() end\nfunction OnEvent(event, arg)\n  if arg == 4 and event == \"MOUSE_BUTTON_PRESSED\" then PressKey(\"a\") end\nend\n",
+    "expectCandidates": [],
+    "expectGlobalErrors": [ "LUA_RECURSION_UNSUPPORTED" ]
+  },
+  {
+    "id": "lua-helper-indirect-recursion-uncalled-global-error",
+    "lua": "local function a() b() end\nlocal function b() a() end\nfunction OnEvent(event, arg)\n  if arg == 5 and event == \"MOUSE_BUTTON_PRESSED\" then PressKey(\"a\") end\nend\n",
+    "expectCandidates": [],
+    "expectGlobalErrors": [ "LUA_RECURSION_UNSUPPORTED" ]
+  },
+  {
+    "id": "lua-for-compact-repeat-50-uat7",
+    "lua": "function OnEvent(event, arg)\n  if event == \"MOUSE_BUTTON_PRESSED\" and arg == 4 then\n    for i = 1, 50 do\n      PressKey(\"a\")\n    end\n  end\nend\n",
+    "expectCandidates": [
+      {
+        "candidateKey": "pressed:4",
+        "playbackMode": "onPress",
+        "irNodeTypesContain": [ "repeat_times" ],
+        "programIrSnapshot": {
+          "type": "sequence",
+          "steps": [
+            {
+              "type": "repeat_times",
+              "count": 50,
+              "steps": [ { "type": "key_down", "key": { "kind": "named", "name": "A" } } ]
+            }
+          ]
+        }
+      }
+    ],
+    "expectGlobalErrors": []
+  },
+  {
+    "id": "lua-for-negative-step-compact-repeat",
+    "lua": "function OnEvent(event, arg)\n  if event == \"MOUSE_BUTTON_PRESSED\" and arg == 4 then\n    for k = 10, 2, -2 do\n      Sleep(15)\n    end\n  end\nend\n",
+    "expectCandidates": [
+      {
+        "candidateKey": "pressed:4",
+        "programIrSnapshot": {
+          "type": "sequence",
+          "steps": [
+            { "type": "repeat_times", "count": 5, "steps": [ { "type": "delay_ms", "ms": 15 } ] }
+          ]
+        }
+      }
+    ],
+    "expectGlobalErrors": []
+  },
+  {
+    "id": "lua-for-index-used-expands-values",
+    "lua": "function OnEvent(event, arg)\n  if event == \"MOUSE_BUTTON_PRESSED\" and arg == 4 then\n    for i = 1, 3 do\n      MoveMouseRelative(i * 5, i)\n    end\n  end\nend\n",
+    "expectCandidates": [
+      {
+        "candidateKey": "pressed:4",
+        "programIrSnapshot": {
+          "type": "sequence",
+          "steps": [
+            { "type": "mouse_move_relative", "dx": 5, "dy": 1 },
+            { "type": "mouse_move_relative", "dx": 10, "dy": 2 },
+            { "type": "mouse_move_relative", "dx": 15, "dy": 3 }
+          ]
+        }
+      }
+    ],
+    "expectGlobalErrors": []
+  },
+  {
+    "id": "lua-for-over-200-blocked",
+    "lua": "function OnEvent(event, arg)\n  if event == \"MOUSE_BUTTON_PRESSED\" and arg == 4 then\n    for i = 1, 201 do PressKey(\"a\") end\n  end\nend\n",
+    "expectCandidates": [
+      { "candidateKey": "pressed:4", "expectErrorCodes": [ "LUA_FOR_LOOP_TOO_LARGE" ] }
+    ],
+    "expectGlobalErrors": []
+  },
+  {
+    "id": "lua-for-zero-step-bad-arg",
+    "lua": "function OnEvent(event, arg)\n  if event == \"MOUSE_BUTTON_PRESSED\" and arg == 4 then\n    for i = 1, 5, 0 do PressKey(\"a\") end\n  end\nend\n",
+    "expectCandidates": [
+      { "candidateKey": "pressed:4", "expectErrorCodes": [ "LUA_BAD_API_ARG" ] }
+    ],
+    "expectGlobalErrors": []
+  },
+  {
+    "id": "lua-for-invalid-direction-too-large",
+    "lua": "function OnEvent(event, arg)\n  if event == \"MOUSE_BUTTON_PRESSED\" and arg == 4 then\n    for i = 20, 1 do PressKey(\"a\") end\n  end\nend\n",
+    "expectCandidates": [
+      { "candidateKey": "pressed:4", "expectErrorCodes": [ "LUA_FOR_LOOP_TOO_LARGE" ] }
+    ],
+    "expectGlobalErrors": []
+  },
+  {
+    "id": "lua-generic-for-unsupported-kind",
+    "lua": "function OnEvent(event, arg)\n  if event == \"MOUSE_BUTTON_PRESSED\" and arg == 4 then\n    for k, v in pairs({1, 2}) do PressKey(\"a\") end\n  end\nend\n",
+    "expectCandidates": [
+      { "candidateKey": "pressed:4", "expectErrorCodes": [ "LUA_UNSUPPORTED_LOOP_KIND" ] }
+    ],
+    "expectGlobalErrors": []
+  },
+  {
+    "id": "lua-sleep-math-random-to-random-delay",
+    "lua": "function OnEvent(event, arg)\n  if event == \"MOUSE_BUTTON_PRESSED\" and arg == 4 then\n    Sleep(math.random(30, 90))\n  end\nend\n",
+    "expectCandidates": [
+      {
+        "candidateKey": "pressed:4",
+        "programIrSnapshot": {
+          "type": "sequence",
+          "steps": [ { "type": "random_delay_ms", "minMs": 30, "maxMs": 90 } ]
+        }
+      }
+    ],
+    "expectGlobalErrors": []
+  },
+  {
+    "id": "lua-sleep-math-random-inverted-rejected",
+    "lua": "function OnEvent(event, arg)\n  if event == \"MOUSE_BUTTON_PRESSED\" and arg == 4 then\n    Sleep(math.random(90, 30))\n  end\nend\n",
+    "expectCandidates": [
+      { "candidateKey": "pressed:4", "expectErrorCodes": [ "LUA_BAD_API_ARG" ] }
+    ],
+    "expectGlobalErrors": []
+  },
+  {
+    "id": "lua-press-and-release-custom-hold-ms",
+    "lua": "function OnEvent(event, arg)\n  if event == \"MOUSE_BUTTON_PRESSED\" and arg == 4 then\n    PressAndReleaseKey(\"c\")\n    PressAndReleaseMouseButton(1)\n  end\nend\n",
+    "options": { "clickHoldMs": 35 },
+    "expectCandidates": [
+      {
+        "candidateKey": "pressed:4",
+        "programIrSnapshot": {
+          "type": "sequence",
+          "steps": [
+            { "type": "key_tap", "key": { "kind": "named", "name": "C" }, "holdMs": 35 },
+            { "type": "mouse_click", "button": "Left", "holdMs": 35 }
+          ]
+        }
+      }
+    ],
+    "expectGlobalErrors": []
+  },
+  {
+    "id": "lua-press-and-release-reject-second-param",
+    "lua": "function OnEvent(event, arg)\n  if event == \"MOUSE_BUTTON_PRESSED\" and arg == 4 then\n    PressAndReleaseKey(\"c\", 50)\n  end\nend\n",
+    "expectCandidates": [
+      { "candidateKey": "pressed:4", "expectErrorCodes": [ "LUA_BAD_API_ARG" ] }
+    ],
+    "expectGlobalErrors": []
+  },
+  {
+    "id": "lua-unknown-key-and-unknown-scancode",
+    "lua": "function OnEvent(event, arg)\n  if event == \"MOUSE_BUTTON_PRESSED\" and arg == 4 then\n    PressKey(\"no_such_key_999\")\n  elseif event == \"MOUSE_BUTTON_PRESSED\" and arg == 5 then\n    PressKey(999)\n  end\nend\n",
+    "expectCandidates": [
+      { "candidateKey": "pressed:4", "expectErrorCodes": [ "LUA_UNKNOWN_KEY_NAME" ] },
+      { "candidateKey": "pressed:5", "expectErrorCodes": [ "LUA_UNKNOWN_SCANCODE" ] }
+    ],
+    "expectGlobalErrors": []
+  },
+  {
+    "id": "lua-move-to-coordinate-spaces-and-wheel",
+    "lua": "function OnEvent(event, arg)\n  if event == \"MOUSE_BUTTON_PRESSED\" and arg == 4 then\n    MoveMouseTo(100, 200)\n    MoveMouseToVirtual(-50, 60)\n    MoveMouseWheel(-3)\n  end\nend\n",
+    "expectCandidates": [
+      {
+        "candidateKey": "pressed:4",
+        "programIrSnapshot": {
+          "type": "sequence",
+          "steps": [
+            { "type": "mouse_move_absolute", "x": 100.0, "y": 200.0, "space": "gHubNormalized65535" },
+            { "type": "mouse_move_absolute", "x": -50.0, "y": 60.0, "space": "virtualDesktopPixels" },
+            { "type": "mouse_wheel_vertical", "clicks": -3 }
+          ]
+        }
+      }
+    ],
+    "expectGlobalErrors": []
+  },
+  {
+    "id": "lua-wheel-over-120-rejected-no-silent-split",
+    "lua": "function OnEvent(event, arg)\n  if event == \"MOUSE_BUTTON_PRESSED\" and arg == 4 then\n    MoveMouseWheel(240)\n  end\nend\n",
+    "expectCandidates": [
+      { "candidateKey": "pressed:4", "expectErrorCodes": [ "LUA_BAD_API_ARG" ] }
+    ],
+    "expectGlobalErrors": []
+  },
+  {
+    "id": "lua-dynamic-condition-only-blocks-matching-branch",
+    "lua": "function OnEvent(event, arg)\n  if event == \"MOUSE_BUTTON_PRESSED\" and arg == 4 then\n    if IsMouseButtonPressed(4) then PressKey(\"a\") end\n  elseif event == \"MOUSE_BUTTON_PRESSED\" and arg == 5 then\n    PressKey(\"b\")\n  end\nend\n",
+    "expectCandidates": [
+      { "candidateKey": "pressed:4", "expectErrorCodes": [ "LUA_DYNAMIC_CONDITION" ] },
+      { "candidateKey": "pressed:5", "irNodeTypesContain": [ "key_down" ] }
+    ],
+    "expectGlobalErrors": []
+  },
+  {
+    "id": "lua-while-button-loop-offers-suggested-fix",
+    "lua": "function OnEvent(event, arg)\n  if event == \"MOUSE_BUTTON_PRESSED\" and arg == 4 then\n    while IsMouseButtonPressed(4) do\n      PressMouseButton(1)\n      Sleep(15)\n      ReleaseMouseButton(1)\n    end\n  end\nend\n",
+    "expectCandidates": [
+      {
+        "candidateKey": "pressed:4",
+        "expectErrorCodes": [ "LUA_DYNAMIC_LOOP_UNSUPPORTED" ],
+        "suggestedFixKindsContain": [ "extract_loop_body_as_hold_repeat" ]
+      }
+    ],
+    "expectGlobalErrors": []
+  },
+  {
+    "id": "lua-while-button-loop-fix-applied-hold-repeat",
+    "lua": "function OnEvent(event, arg)\n  if event == \"MOUSE_BUTTON_PRESSED\" and arg == 4 then\n    while IsMouseButtonPressed(4) do\n      PressMouseButton(1)\n      Sleep(15)\n      ReleaseMouseButton(1)\n    end\n  end\nend\n",
+    "options": {
+      "appliedFixes": [
+        { "kind": "extract_loop_body_as_hold_repeat", "candidateKey": "pressed:4" }
+      ]
+    },
+    "expectCandidates": [
+      {
+        "candidateKey": "pressed:4",
+        "triggerMouseButton": "X1",
+        "triggerEvent": "pressed",
+        "playbackMode": "holdRepeat",
+        "downgradeNotesContain": [ "原始脚本循环条件被移除，改由软件触发模式接管循环" ],
+        "programIrSnapshot": {
+          "type": "sequence",
+          "steps": [
+            { "type": "mouse_down", "button": "Left" },
+            { "type": "delay_ms", "ms": 15 },
+            { "type": "mouse_up", "button": "Left" }
+          ]
+        }
+      }
+    ],
+    "expectGlobalErrors": []
+  },
+  {
+    "id": "lua-while-non-extractable-has-no-fix",
+    "lua": "function OnEvent(event, arg)\n  if event == \"MOUSE_BUTTON_PRESSED\" and arg == 4 then\n    while GetRunningTime() < 500 do\n      PressKey(\"a\")\n    end\n  end\nend\n",
+    "expectCandidates": [
+      { "candidateKey": "pressed:4", "expectErrorCodes": [ "LUA_DYNAMIC_LOOP_UNSUPPORTED" ] }
+    ],
+    "expectGlobalErrors": []
+  },
+  {
+    "id": "lua-lcd-default-rejected-with-ignore-suggested-fix",
+    "lua": "function OnEvent(event, arg)\n  if event == \"MOUSE_BUTTON_PRESSED\" and arg == 4 then\n    OutputLCDMessage(\"status\")\n    PressKey(\"a\")\n  end\nend\n",
+    "expectCandidates": [
+      {
+        "candidateKey": "pressed:4",
+        "expectErrorCodes": [ "LUA_UNSUPPORTED_API" ],
+        "suggestedFixKindsContain": [ "ignore_peripheral_effects" ]
+      }
+    ],
+    "expectGlobalErrors": []
+  },
+  {
+    "id": "lua-backlight-ignore-option-keeps-actions-with-downgrade-note",
+    "lua": "function OnEvent(event, arg)\n  if event == \"MOUSE_BUTTON_PRESSED\" and arg == 4 then\n    SetBacklightColor(255, 0, 0)\n    PressKey(\"a\")\n  end\nend\n",
+    "options": { "ignorePeripheralEffects": true },
+    "expectCandidates": [
+      {
+        "candidateKey": "pressed:4",
+        "warningsContain": [ "灯效" ],
+        "downgradeNotesContain": [ "已忽略外设灯效/LCD 指令（OutputLCDMessage/SetBacklightColor）" ],
+        "irNodeTypesContain": [ "key_down" ]
+      }
+    ],
+    "expectGlobalErrors": []
+  },
+  {
+    "id": "lua-lcd-only-ignored-branch-skipped",
+    "lua": "function OnEvent(event, arg)\n  if event == \"MOUSE_BUTTON_PRESSED\" and arg == 4 then\n    OutputLCDMessage(\"only\")\n  end\nend\n",
+    "options": { "ignorePeripheralEffects": true },
+    "expectCandidates": [],
+    "expectGlobalErrors": [],
+    "expectSkippedBranches": [ "pressed:4" ]
+  },
+  {
+    "id": "lua-cancel-default-event-to-block-suggestion",
+    "lua": "function OnEvent(event, arg)\n  if event == \"MOUSE_BUTTON_PRESSED\" and arg == 4 then\n    CancelDefaultEvent()\n    PressKey(\"a\")\n  end\nend\n",
+    "expectCandidates": [
+      {
+        "candidateKey": "pressed:4",
+        "suggestBlockOriginal": true,
+        "triggerMouseButton": "X1",
+        "diagnosticCodesContain": [ "LUA_CANCEL_DEFAULT_EVENT" ],
+        "programIrSnapshot": {
+          "type": "sequence",
+          "steps": [ { "type": "key_down", "key": { "kind": "named", "name": "A" } } ]
+        }
+      }
+    ],
+    "expectGlobalErrors": []
+  },
+  {
+    "id": "lua-left-button-warning-when-primary-events-false",
+    "lua": "EnablePrimaryMouseButtonEvents(false)\nfunction OnEvent(event, arg)\n  if event == \"MOUSE_BUTTON_PRESSED\" and arg == 1 then\n    PressKey(\"a\")\n  end\nend\n",
+    "expectCandidates": [
+      { "candidateKey": "pressed:1", "warningsContain": [ "左键" ] }
+    ],
+    "expectGlobalErrors": []
+  },
+  {
+    "id": "lua-log-and-empty-branches-skipped-with-reason",
+    "lua": "function OnEvent(event, arg)\n  if event == \"MOUSE_BUTTON_PRESSED\" and arg == 2 then\n    OutputLogMessage(\"log only %d\", arg)\n  elseif event == \"MOUSE_BUTTON_PRESSED\" and arg == 3 then\n  elseif event == \"MOUSE_BUTTON_PRESSED\" and arg == 4 then\n    PressKey(\"a\")\n  end\nend\n",
+    "expectCandidates": [
+      { "candidateKey": "pressed:4" }
+    ],
+    "expectGlobalErrors": [],
+    "expectSkippedBranches": [ "pressed:2", "pressed:3" ]
+  },
+  {
+    "id": "lua-log-aggregate-warning-once",
+    "lua": "function OnEvent(event, arg)\n  if event == \"MOUSE_BUTTON_PRESSED\" and arg == 4 then\n    OutputLogMessage(\"1\")\n    OutputLogMessage(\"2\")\n    ClearLog()\n    PressKey(\"a\")\n  end\nend\n",
+    "expectCandidates": [
+      { "candidateKey": "pressed:4", "warningsContain": [ "LUA_LOG_IGNORED" ] }
+    ],
+    "expectGlobalErrors": []
+  },
+  {
+    "id": "lua-profile-activated-actions-no-candidate-for-profile",
+    "lua": "function OnEvent(event, arg)\n  if event == \"PROFILE_ACTIVATED\" then\n    PressKey(\"f1\")\n    EnablePrimaryMouseButtonEvents(true)\n  end\n  if event == \"MOUSE_BUTTON_PRESSED\" and arg == 5 then\n    PressKey(\"a\")\n  end\nend\n",
+    "expectCandidates": [
+      { "candidateKey": "pressed:5" }
+    ],
+    "expectGlobalErrors": []
+  },
+  {
+    "id": "lua-pair-merge-hint-on-released-candidate",
+    "lua": "function OnEvent(event, arg)\n  if event == \"MOUSE_BUTTON_PRESSED\" and arg == 4 then\n    PressKey(\"lshift\")\n  elseif event == \"MOUSE_BUTTON_RELEASED\" and arg == 4 then\n    ReleaseKey(\"lshift\")\n  end\nend\n",
+    "expectCandidates": [
+      { "candidateKey": "pressed:4", "playbackMode": "onPress" },
+      {
+        "candidateKey": "released:4",
+        "triggerEvent": "released",
+        "playbackMode": "onPress",
+        "diagnosticCodesContain": [ "LUA_PAIR_MERGE_HINT" ]
+      }
+    ],
+    "expectGlobalErrors": []
+  },
+  {
+    "id": "lua-top-level-table-global-unsupported",
+    "lua": "local KEYS = { \"a\", \"b\" }\nfunction OnEvent(event, arg)\nend\n",
+    "expectCandidates": [],
+    "expectGlobalErrors": [ "LUA_UNSUPPORTED_TABLE" ]
+  },
+  {
+    "id": "lua-top-level-action-api-global-error",
+    "lua": "PressKey(\"a\")\nfunction OnEvent(event, arg) end\n",
+    "expectCandidates": [],
+    "expectGlobalErrors": [ "LUA_TOP_LEVEL_ACTION" ]
+  },
+  {
+    "id": "lua-top-level-require-global-unsupported",
+    "lua": "local m = require(\"module_x\")\nfunction OnEvent(event, arg) end\n",
+    "expectCandidates": [],
+    "expectGlobalErrors": [ "LUA_UNSUPPORTED_API" ]
+  },
+  {
+    "id": "lua-no-onevent-global-error",
+    "lua": "local function helper() PressKey(\"a\") end\n",
+    "expectCandidates": [],
+    "expectGlobalErrors": [ "LUA_NO_ON_EVENT" ]
+  },
+  {
+    "id": "lua-duplicate-onevent-global-error",
+    "lua": "function OnEvent(e, a) end\nfunction OnEvent(event, arg) PressKey(\"a\") end\n",
+    "expectCandidates": [],
+    "expectGlobalErrors": [ "LUA_DUPLICATE_ON_EVENT" ]
+  },
+  {
+    "id": "lua-non-51-floor-division-syntax-error",
+    "lua": "local half = 9 // 2\nfunction OnEvent(event, arg) PressKey(\"a\") end\n",
+    "expectCandidates": [],
+    "expectGlobalErrors": [ "LUA_SYNTAX_ERROR" ]
   }
 ]

@@ -17,6 +17,12 @@
 use core_types::SourceSpan;
 use full_moon::tokenizer::Position;
 
+mod ast_walk;
+mod compiler;
+mod value;
+
+pub use compiler::GhubLuaAdapter;
+
 pub const ADAPTER_ID: &str = "ghub.lua.static";
 pub const ADAPTER_VERSION: &str = "1.0.0";
 pub const DISPLAY_NAME: &str = "罗技 G HUB Lua（静态子集）";

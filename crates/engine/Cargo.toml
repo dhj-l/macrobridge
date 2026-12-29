@@ -13,3 +13,5 @@ core-types = { path = "../core-types" }
 
 # PRD 6.2：engine 运行时仅允许依赖 core-types，禁止添加其他运行时依赖。
 # 阶段 1 Agent C 需要 proptest / serde_json 时仅加入 [dev-dependencies] 并使用 .workspace = true。
+[dev-dependencies]
+serde_json.workspace = true
