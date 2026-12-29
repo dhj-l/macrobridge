@@ -1,0 +1,104 @@
+[
+  {
+    "id": "lua-prd24-2-two-candidates",
+    "lua": "function OnEvent(event, arg)\n  if event == \"MOUSE_BUTTON_PRESSED\" and arg == 4 then\n    PressMouseButton(1)\n    Sleep(80)\n    ReleaseMouseButton(1)\n  elseif event == \"MOUSE_BUTTON_PRESSED\" and arg == 5 then\n    PressKey(\"lctrl\")\n    PressAndReleaseKey(\"c\")\n    ReleaseKey(\"lctrl\")\n  end\nend\n",
+    "expectCandidates": [
+      {
+        "candidateKey": "pressed:4",
+        "triggerMouseButton": "X1",
+        "triggerEvent": "pressed",
+        "playbackMode": "onPress",
+        "programIrSnapshot": {
+          "irVersion": 1,
+          "root": {
+            "type": "sequence",
+            "steps": [
+              { "type": "mouse_down", "button": "Left" },
+              { "type": "delay_ms", "ms": 80 },
+              { "type": "mouse_up", "button": "Left" }
+            ]
+          }
+        }
+      },
+      {
+        "candidateKey": "pressed:5",
+        "triggerMouseButton": "X2",
+        "triggerEvent": "pressed",
+        "playbackMode": "onPress",
+        "programIrSnapshot": {
+          "irVersion": 1,
+          "root": {
+            "type": "sequence",
+            "steps": [
+              { "type": "key_down", "key": { "kind": "named", "name": "LCTRL" } },
+              { "type": "key_tap", "key": { "kind": "named", "name": "C" }, "holdMs": 10 },
+              { "type": "key_up", "key": { "kind": "named", "name": "LCTRL" } }
+            ]
+          }
+        }
+      }
+    ],
+    "expectGlobalErrors": []
+  },
+  {
+    "id": "lua-button-numbering-anti-confusion",
+    "lua": "function OnEvent(event, arg)\n  if event == \"MOUSE_BUTTON_PRESSED\" and arg == 2 then\n    PressMouseButton(2)\n  elseif event == \"MOUSE_BUTTON_PRESSED\" and arg == 3 then\n    PressMouseButton(3)\n  end\nend\n",
+    "expectCandidates": [
+      {
+        "candidateKey": "pressed:2",
+        "triggerMouseButton": "Right",
+        "triggerEvent": "pressed",
+        "programIrSnapshot": {
+          "irVersion": 1,
+          "root": {
+            "type": "sequence",
+            "steps": [ { "type": "mouse_down", "button": "Middle" } ]
+          }
+        }
+      },
+      {
+        "candidateKey": "pressed:3",
+        "triggerMouseButton": "Middle",
+        "triggerEvent": "pressed",
+        "programIrSnapshot": {
+          "irVersion": 1,
+          "root": {
+            "type": "sequence",
+            "steps": [ { "type": "mouse_down", "button": "Right" } ]
+          }
+        }
+      }
+    ],
+    "expectGlobalErrors": []
+  },
+  {
+    "id": "lua-dynamic-loop-blocked-with-suggested-fix",
+    "lua": "function OnEvent(event, arg)\n  if event == \"MOUSE_BUTTON_PRESSED\" and arg == 4 then\n    repeat\n      PressMouseButton(1)\n      Sleep(20)\n      ReleaseMouseButton(1)\n    until not IsMouseButtonPressed(4)\n  end\nend\n",
+    "expectCandidates": [
+      {
+        "candidateKey": "pressed:4",
+        "expectErrorCodes": [ "LUA_DYNAMIC_LOOP_UNSUPPORTED" ],
+        "suggestedFixKindsContain": [ "extract_loop_body_as_hold_repeat" ]
+      }
+    ],
+    "expectGlobalErrors": []
+  },
+  {
+    "id": "lua-dynamic-loop-explicit-fix-applied",
+    "lua": "function OnEvent(event, arg)\n  if event == \"MOUSE_BUTTON_PRESSED\" and arg == 4 then\n    repeat\n      PressMouseButton(1)\n      Sleep(20)\n      ReleaseMouseButton(1)\n    until not IsMouseButtonPressed(4)\n  end\nend\n",
+    "options": {
+      "appliedFixes": [
+        { "kind": "extract_loop_body_as_hold_repeat", "candidateKey": "pressed:4" }
+      ]
+    },
+    "expectCandidates": [
+      {
+        "candidateKey": "pressed:4",
+        "playbackMode": "holdRepeat",
+        "irNodeTypesContain": [],
+        "downgradeNotesContain": [ "原始脚本循环条件被移除，改由软件触发模式接管循环" ]
+      }
+    ],
+    "expectGlobalErrors": []
+  }
+]

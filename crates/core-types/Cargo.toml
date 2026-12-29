@@ -1,0 +1,19 @@
+[package]
+name = "core-types"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+serde = { workspace = true, features = ["rc"] }
+serde_json.workspace = true
+schemars.workspace = true
+sha2.workspace = true
+encoding_rs.workspace = true
+
+[dev-dependencies]
+proptest.workspace = true

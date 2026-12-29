@@ -1,0 +1,84 @@
+[
+  {
+    "id": "xmbc-prd24-1-ctrl-copy-lmbd",
+    "input": "{CTRL}C{WAITMS:50}{LMBD}{WAITMS:80}{LMBU}",
+    "expect": {
+      "ok": true,
+      "irSnapshot": {
+        "irVersion": 1,
+        "root": {
+          "type": "sequence",
+          "steps": [
+            { "type": "key_down", "key": { "kind": "named", "name": "LCTRL" } },
+            { "type": "key_tap", "key": { "kind": "named", "name": "C" }, "holdMs": 10 },
+            { "type": "key_up", "key": { "kind": "named", "name": "LCTRL" } },
+            { "type": "delay_ms", "ms": 50 },
+            { "type": "mouse_down", "button": "Left" },
+            { "type": "delay_ms", "ms": 80 },
+            { "type": "mouse_up", "button": "Left" }
+          ]
+        }
+      },
+      "warningsContain": [],
+      "exportOk": true
+    }
+  },
+  {
+    "id": "xmbc-pending-modifiers-only-next-key",
+    "input": "{CTRL}{SHIFT}AB",
+    "expect": {
+      "ok": true,
+      "irSnapshot": {
+        "irVersion": 1,
+        "root": {
+          "type": "sequence",
+          "steps": [
+            { "type": "key_down", "key": { "kind": "named", "name": "LCTRL" } },
+            { "type": "key_down", "key": { "kind": "named", "name": "LSHIFT" } },
+            { "type": "key_tap", "key": { "kind": "named", "name": "A" }, "holdMs": 10 },
+            { "type": "key_up", "key": { "kind": "named", "name": "LSHIFT" } },
+            { "type": "key_up", "key": { "kind": "named", "name": "LCTRL" } },
+            { "type": "key_tap", "key": { "kind": "named", "name": "B" }, "holdMs": 10 }
+          ]
+        }
+      },
+      "warningsContain": []
+    }
+  },
+  {
+    "id": "xmbc-unknown-tag-foo-rejected",
+    "input": "{FOO}",
+    "expect": {
+      "ok": false,
+      "errorCode": "XMBC_UNKNOWN_TAG",
+      "warningsContain": []
+    }
+  },
+  {
+    "id": "xmbc-run-disabled",
+    "input": "{RUN:notepad.exe}",
+    "expect": {
+      "ok": false,
+      "errorCode": "XMBC_RUN_DISABLED",
+      "warningsContain": []
+    }
+  },
+  {
+    "id": "xmbc-dangling-modifier-at-end",
+    "input": "{CTRL}",
+    "expect": {
+      "ok": false,
+      "errorCode": "XMBC_DANGLING_MODIFIER",
+      "warningsContain": []
+    }
+  },
+  {
+    "id": "xmbc-unverified-press-release-blocked-until-verified",
+    "input": "{PRESS}{LMB}{RELEASE}{LMB}",
+    "expect": {
+      "ok": false,
+      "errorCode": "XMBC_UNVERIFIED_TAG",
+      "warningsContain": []
+    }
+  }
+]

@@ -1,0 +1,154 @@
+[
+  {
+    "id": "engine-seed-onpress-basic-timeline",
+    "description": "onPress：按下后立即派发 mouse_down，Delay(10) 挂起，10ms 到期派发 mouse_up 并结束",
+    "setup": {
+      "profiles": [
+        {
+          "id": "p1",
+          "name": "默认方案",
+          "notes": "",
+          "order": 0,
+          "bindings": [
+            {
+              "id": "b1",
+              "trigger": { "type": "mouse_button", "button": "X1" },
+              "mode": "onPress",
+              "blockOriginal": true,
+              "retriggerPolicy": "ignoreIfRunning",
+              "repeatIntervalMs": 10,
+              "intervalIncludesBodyDelay": true,
+              "macroId": "m1",
+              "onPressMacroId": null,
+              "onReleaseMacroId": null
+            }
+          ],
+          "createdAt": "2026-12-29T00:00:00Z",
+          "updatedAt": "2026-12-29T00:00:00Z"
+        }
+      ],
+      "activeProfileId": "p1",
+      "macros": [
+        {
+          "id": "m1",
+          "ir": {
+            "irVersion": 1,
+            "root": {
+              "type": "sequence",
+              "steps": [
+                { "type": "mouse_down", "button": "Left" },
+                { "type": "delay_ms", "ms": 10 },
+                { "type": "mouse_up", "button": "Left" }
+              ]
+            }
+          }
+        }
+      ],
+      "masterEnabled": true,
+      "rngSeed": 42,
+      "startTimeMs": 0
+    },
+    "steps": [
+      { "op": "hook", "event": { "kind": "mouseDown", "mouseButton": "X1" } },
+      {
+        "op": "assert",
+        "expect": {
+          "actionsSinceLastAssert": [
+            { "type": "mouse_down", "button": "Left" }
+          ],
+          "activeTaskCount": 1,
+          "heldMouseButtons": [ "Left" ]
+        }
+      },
+      { "op": "advanceMs", "ms": 5 },
+      { "op": "assert", "expect": { "actionsSinceLastAssert": [] } },
+      { "op": "advanceMs", "ms": 5 },
+      {
+        "op": "assert",
+        "expect": {
+          "actionsSinceLastAssert": [
+            { "type": "mouse_up", "button": "Left" }
+          ],
+          "activeTaskCount": 0,
+          "heldMouseButtons": [],
+          "heldKeys": []
+        }
+      }
+    ]
+  },
+  {
+    "id": "engine-seed-holdrepeat-cancel-in-long-sleep",
+    "description": "holdRepeat：在 2000ms Sleep 中松开 X1，立即取消剩余步骤并逆序释放会话持有的鼠标左键",
+    "setup": {
+      "profiles": [
+        {
+          "id": "p1",
+          "name": "默认方案",
+          "notes": "",
+          "order": 0,
+          "bindings": [
+            {
+              "id": "b1",
+              "trigger": { "type": "mouse_button", "button": "X1" },
+              "mode": "holdRepeat",
+              "blockOriginal": true,
+              "retriggerPolicy": "ignoreIfRunning",
+              "repeatIntervalMs": 10,
+              "intervalIncludesBodyDelay": true,
+              "macroId": "m1",
+              "onPressMacroId": null,
+              "onReleaseMacroId": null
+            }
+          ],
+          "createdAt": "2026-12-29T00:00:00Z",
+          "updatedAt": "2026-12-29T00:00:00Z"
+        }
+      ],
+      "activeProfileId": "p1",
+      "macros": [
+        {
+          "id": "m1",
+          "ir": {
+            "irVersion": 1,
+            "root": {
+              "type": "sequence",
+              "steps": [
+                { "type": "mouse_down", "button": "Left" },
+                { "type": "delay_ms", "ms": 2000 },
+                { "type": "mouse_up", "button": "Left" }
+              ]
+            }
+          }
+        }
+      ],
+      "masterEnabled": true,
+      "rngSeed": 7,
+      "startTimeMs": 0
+    },
+    "steps": [
+      { "op": "hook", "event": { "kind": "mouseDown", "mouseButton": "X1" } },
+      {
+        "op": "assert",
+        "expect": {
+          "actionsSinceLastAssert": [
+            { "type": "mouse_down", "button": "Left" }
+          ],
+          "activeTaskCount": 1
+        }
+      },
+      { "op": "advanceMs", "ms": 1000 },
+      { "op": "assert", "expect": { "actionsSinceLastAssert": [] } },
+      { "op": "hook", "event": { "kind": "mouseUp", "mouseButton": "X1" } },
+      {
+        "op": "assert",
+        "expect": {
+          "actionsSinceLastAssert": [
+            { "type": "mouse_up", "button": "Left" }
+          ],
+          "activeTaskCount": 0,
+          "heldMouseButtons": []
+        }
+      }
+    ]
+  }
+]

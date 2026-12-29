@@ -1,0 +1,1157 @@
+//! 配置 Schema 类型与规则校验（PRD 10.1–10.2 / 12.1–12.5 / 15.5 / 18.2）。
+
+use std::collections::{BTreeMap, HashMap, HashSet};
+
+use schemars::JsonSchema;
+use serde::{Deserialize, Serialize};
+
+use crate::adapter::{MacroSourceKind, TriggerHint};
+use crate::diagnostic::Diagnostic;
+use crate::error_codes as codes;
+use crate::input::KeyboardMode;
+use crate::ir::{IrProgram, KeyRef, MacroMouseButton};
+use crate::keys::{is_letter_or_digit_vk, resolve_key_ref, PhysicalMouseButton};
+use crate::validator::ProgramValidator;
+use crate::{
+    DEFAULT_CLICK_HOLD_MS, IR_VERSION, MAX_BINDINGS_PER_PROFILE, MAX_MACROS, MAX_PROFILES,
+};
+
+fn default_click_hold_ms() -> u32 {
+    DEFAULT_CLICK_HOLD_MS
+}
+fn default_repeat_interval_ms() -> u32 {
+    10
+}
+fn default_true() -> bool {
+    true
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+pub enum PlaybackMode {
+    #[serde(rename = "onPress")]
+    OnPress,
+    #[serde(rename = "holdRepeat")]
+    HoldRepeat,
+    #[serde(rename = "toggle")]
+    Toggle,
+    #[serde(rename = "pressReleasePair")]
+    PressReleasePair,
+}
+
+impl PlaybackMode {
+    pub fn label_zh(self) -> &'static str {
+        match self {
+            Self::OnPress => "单击执行",
+            Self::HoldRepeat => "按住循环，松开停止",
+            Self::Toggle => "开关切换",
+            Self::PressReleasePair => "按下/松开成对动作",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+pub enum RetriggerPolicy {
+    #[serde(rename = "ignoreIfRunning")]
+    IgnoreIfRunning,
+    #[serde(rename = "restart")]
+    Restart,
+}
+
+/// 归一化后的键盘热键查表键（Hook 回调 O(1) 查找与冲突去重使用）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct HotkeyLookupKey {
+    pub vk: u16,
+    pub ctrl: bool,
+    pub alt: bool,
+    pub shift: bool,
+    pub win: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct HotkeyCombo {
+    pub ctrl: bool,
+    pub alt: bool,
+    pub shift: bool,
+    pub win: bool,
+    pub key: KeyRef,
+}
+
+impl HotkeyCombo {
+    pub fn new(key: KeyRef, ctrl: bool, alt: bool, shift: bool, win: bool) -> Self {
+        Self {
+            ctrl,
+            alt,
+            shift,
+            win,
+            key,
+        }
+    }
+
+    pub fn lookup_key(&self) -> Option<HotkeyLookupKey> {
+        let resolved = resolve_key_ref(&self.key)?;
+        Some(HotkeyLookupKey {
+            vk: resolved.vk,
+            ctrl: self.ctrl,
+            alt: self.alt,
+            shift: self.shift,
+            win: self.win,
+        })
+    }
+
+    pub fn to_trigger_spec(&self) -> TriggerSpec {
+        TriggerSpec::KeyboardHotkey {
+            ctrl: self.ctrl,
+            alt: self.alt,
+            shift: self.shift,
+            win: self.win,
+            key: self.key.clone(),
+        }
+    }
+
+    pub fn is_bare_letter_or_digit(&self) -> bool {
+        if self.ctrl || self.alt || self.shift || self.win {
+            return false;
+        }
+        resolve_key_ref(&self.key)
+            .map(|r| is_letter_or_digit_vk(r.vk))
+            .unwrap_or(false)
+    }
+
+    pub fn display_label(&self) -> String {
+        let mut parts = Vec::new();
+        if self.ctrl {
+            parts.push("Ctrl".to_string());
+        }
+        if self.alt {
+            parts.push("Alt".to_string());
+        }
+        if self.shift {
+            parts.push("Shift".to_string());
+        }
+        if self.win {
+            parts.push("Win".to_string());
+        }
+        parts.push(crate::input::display_key(&self.key));
+        parts.join("+")
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum TriggerEquivalenceKey {
+    Mouse(PhysicalMouseButton),
+    Keyboard(HotkeyLookupKey),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+#[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
+pub enum TriggerSpec {
+    MouseButton {
+        button: PhysicalMouseButton,
+    },
+    KeyboardHotkey {
+        ctrl: bool,
+        alt: bool,
+        shift: bool,
+        win: bool,
+        key: KeyRef,
+    },
+}
+
+impl TriggerSpec {
+    pub fn mouse(button: PhysicalMouseButton) -> Self {
+        Self::MouseButton { button }
+    }
+
+    pub fn equivalence_key(&self) -> Option<TriggerEquivalenceKey> {
+        match self {
+            Self::MouseButton { button } => Some(TriggerEquivalenceKey::Mouse(*button)),
+            Self::KeyboardHotkey {
+                ctrl,
+                alt,
+                shift,
+                win,
+                key,
+            } => {
+                let r = resolve_key_ref(key)?;
+                Some(TriggerEquivalenceKey::Keyboard(HotkeyLookupKey {
+                    vk: r.vk,
+                    ctrl: *ctrl,
+                    alt: *alt,
+                    shift: *shift,
+                    win: *win,
+                }))
+            }
+        }
+    }
+
+    pub fn is_modifier_hotkey(&self) -> bool {
+        match self {
+            Self::MouseButton { .. } => false,
+            Self::KeyboardHotkey {
+                ctrl,
+                alt,
+                shift,
+                win,
+                ..
+            } => *ctrl || *alt || *shift || *win,
+        }
+    }
+
+    pub fn default_block_original(&self) -> bool {
+        match self {
+            Self::MouseButton { button } => matches!(
+                button,
+                PhysicalMouseButton::X1 | PhysicalMouseButton::X2 | PhysicalMouseButton::Middle
+            ),
+            Self::KeyboardHotkey { .. } => self.is_modifier_hotkey(),
+        }
+    }
+
+    pub fn display_label(&self) -> String {
+        match self {
+            Self::MouseButton { button } => format!("鼠标 {}", button.label_zh()),
+            Self::KeyboardHotkey {
+                ctrl,
+                alt,
+                shift,
+                win,
+                key,
+            } => HotkeyCombo::new(key.clone(), *ctrl, *alt, *shift, *win).display_label(),
+        }
+    }
+
+    pub fn validate(&self) -> Vec<Diagnostic> {
+        let mut out = Vec::new();
+        if let Self::KeyboardHotkey {
+            ctrl,
+            alt,
+            shift,
+            win,
+            key,
+        } = self
+        {
+            match resolve_key_ref(key) {
+                Some(r) if is_letter_or_digit_vk(r.vk) && !(*ctrl || *alt || *shift || *win) => {
+                    out.push(Diagnostic::error(
+                        codes::CONFIG_SCHEMA_INVALID,
+                        "普通字母/数字作为键盘触发器必须至少包含一个修饰键（Ctrl/Alt/Shift/Win）",
+                    ));
+                }
+                None => {
+                    out.push(Diagnostic::error(
+                        codes::CONFIG_SCHEMA_INVALID,
+                        format!("键盘触发器主键 KeyRef 非法：{key:?}"),
+                    ));
+                }
+                _ => {}
+            }
+        }
+        out
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct Binding {
+    pub id: String,
+    pub trigger: TriggerSpec,
+    pub mode: PlaybackMode,
+    pub block_original: bool,
+    pub retrigger_policy: RetriggerPolicy,
+    #[serde(default = "default_repeat_interval_ms")]
+    pub repeat_interval_ms: u32,
+    #[serde(default = "default_true")]
+    pub interval_includes_body_delay: bool,
+    /// 序列化为 `null` 或字符串（与 PRD 10.2 JSON 示例一致），不加 skip_serializing_if。
+    #[serde(default)]
+    pub macro_id: Option<String>,
+    #[serde(default)]
+    pub on_press_macro_id: Option<String>,
+    #[serde(default)]
+    pub on_release_macro_id: Option<String>,
+}
+
+impl Binding {
+    pub fn new(id: impl Into<String>, trigger: TriggerSpec, mode: PlaybackMode) -> Self {
+        let block_original = trigger.default_block_original();
+        Self {
+            id: id.into(),
+            trigger,
+            mode,
+            block_original,
+            retrigger_policy: RetriggerPolicy::IgnoreIfRunning,
+            repeat_interval_ms: 10,
+            interval_includes_body_delay: true,
+            macro_id: None,
+            on_press_macro_id: None,
+            on_release_macro_id: None,
+        }
+    }
+
+    fn is_non_empty_opt(v: &Option<String>) -> bool {
+        v.as_deref().map(|s| !s.trim().is_empty()).unwrap_or(false)
+    }
+
+    pub fn required_macro_ids(&self) -> Vec<&str> {
+        let mut out = Vec::new();
+        match self.mode {
+            PlaybackMode::PressReleasePair => {
+                if let Some(id) = &self.on_press_macro_id {
+                    if !id.trim().is_empty() {
+                        out.push(id.as_str());
+                    }
+                }
+                if let Some(id) = &self.on_release_macro_id {
+                    if !id.trim().is_empty() {
+                        out.push(id.as_str());
+                    }
+                }
+            }
+            PlaybackMode::OnPress | PlaybackMode::HoldRepeat | PlaybackMode::Toggle => {
+                if let Some(id) = &self.macro_id {
+                    if !id.trim().is_empty() {
+                        out.push(id.as_str());
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    pub fn needs_left_right_confirmation(&self) -> bool {
+        self.block_original
+            && matches!(
+                self.trigger,
+                TriggerSpec::MouseButton {
+                    button: PhysicalMouseButton::Left | PhysicalMouseButton::Right
+                }
+            )
+    }
+
+    pub fn validate(&self) -> Vec<Diagnostic> {
+        let mut out = Vec::new();
+        if self.id.trim().is_empty() {
+            out.push(Diagnostic::error(
+                codes::CONFIG_SCHEMA_INVALID,
+                "绑定 id 不能为空",
+            ));
+        }
+        out.extend(self.trigger.validate());
+
+        let macro_some = self.macro_id.is_some();
+        let press_some = self.on_press_macro_id.is_some();
+        let release_some = self.on_release_macro_id.is_some();
+        let macro_ok = Self::is_non_empty_opt(&self.macro_id);
+        let press_ok = Self::is_non_empty_opt(&self.on_press_macro_id);
+        let release_ok = Self::is_non_empty_opt(&self.on_release_macro_id);
+
+        match self.mode {
+            PlaybackMode::OnPress | PlaybackMode::HoldRepeat | PlaybackMode::Toggle => {
+                if !macro_ok || press_some || release_some {
+                    out.push(Diagnostic::error(
+                        codes::CONFIG_SCHEMA_INVALID,
+                        "onPress/holdRepeat/toggle 模式必须设置非空 macroId，且 onPressMacroId、onReleaseMacroId 必须为 null",
+                    ));
+                }
+            }
+            PlaybackMode::PressReleasePair => {
+                if macro_some
+                    || (!press_ok && !release_ok)
+                    || (press_some && !press_ok)
+                    || (release_some && !release_ok)
+                {
+                    out.push(Diagnostic::error(
+                        codes::CONFIG_SCHEMA_INVALID,
+                        "pressReleasePair 模式 macroId 必须为 null，onPressMacroId 与 onReleaseMacroId 至少一个为非空字符串（不允许空字符串）",
+                    ));
+                }
+            }
+        }
+
+        if !(1..=5_000).contains(&self.repeat_interval_ms) {
+            out.push(Diagnostic::error(
+                codes::CONFIG_SCHEMA_INVALID,
+                format!(
+                    "repeatIntervalMs={} 超出合法范围 1..=5000",
+                    self.repeat_interval_ms
+                ),
+            ));
+        }
+        out
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub enum PrecisionMode {
+    #[serde(rename = "balanced")]
+    Balanced,
+    #[serde(rename = "extreme")]
+    Extreme,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct HotkeySettings {
+    pub prev_profile: HotkeyCombo,
+    pub next_profile: HotkeyCombo,
+    pub direct_profiles: Vec<Option<HotkeyCombo>>,
+    pub master_toggle: HotkeyCombo,
+    pub emergency_stop: HotkeyCombo,
+}
+
+impl Default for HotkeySettings {
+    fn default() -> Self {
+        let ctrl_alt = |name: &str| HotkeyCombo::new(KeyRef::named(name), true, true, false, false);
+        Self {
+            prev_profile: ctrl_alt("P"),
+            next_profile: ctrl_alt("N"),
+            direct_profiles: vec![
+                Some(ctrl_alt("1")),
+                Some(ctrl_alt("2")),
+                Some(ctrl_alt("3")),
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+            ],
+            // PRD 12.5 阶段 0 选定：默认 Ctrl+Alt+M，避免 ScrollLock 硬件指示灯副作用
+            master_toggle: ctrl_alt("M"),
+            emergency_stop: HotkeyCombo::new(KeyRef::named("F12"), true, true, true, false),
+        }
+    }
+}
+
+impl HotkeySettings {
+    pub fn direct_at(&self, zero_based_slot: usize) -> Option<&HotkeyCombo> {
+        self.direct_profiles
+            .get(zero_based_slot)
+            .and_then(|c| c.as_ref())
+    }
+
+    pub fn validate(&self) -> Vec<Diagnostic> {
+        let mut out = Vec::new();
+        match self.emergency_stop.lookup_key() {
+            Some(_) if !self.emergency_stop.is_bare_letter_or_digit() => {}
+            _ => out.push(Diagnostic::error(
+                codes::EMERGENCY_HOTKEY_REQUIRED,
+                "急停热键必须保留一个有效组合（且不能是无修饰裸字母/数字）",
+            )),
+        }
+
+        let entries: Vec<(&str, &HotkeyCombo)> = {
+            let mut v = vec![
+                ("上一方案热键", &self.prev_profile),
+                ("下一方案热键", &self.next_profile),
+                ("总开关热键", &self.master_toggle),
+                ("急停热键", &self.emergency_stop),
+            ];
+            for (idx, item) in self.direct_profiles.iter().enumerate() {
+                if let Some(h) = item {
+                    let label: &'static str = match idx {
+                        0 => "直达方案 1 热键",
+                        1 => "直达方案 2 热键",
+                        2 => "直达方案 3 热键",
+                        3 => "直达方案 4 热键",
+                        4 => "直达方案 5 热键",
+                        5 => "直达方案 6 热键",
+                        6 => "直达方案 7 热键",
+                        7 => "直达方案 8 热键",
+                        _ => "直达方案 9 热键",
+                    };
+                    v.push((label, h));
+                }
+            }
+            v
+        };
+
+        let mut seen: HashMap<HotkeyLookupKey, &str> = HashMap::new();
+        for (label, combo) in entries {
+            if combo.is_bare_letter_or_digit() {
+                out.push(Diagnostic::error(
+                    codes::HOTKEY_CONFLICT,
+                    format!(
+                        "{label}（{}）不能是无修饰的裸字母/数字",
+                        combo.display_label()
+                    ),
+                ));
+            }
+            if let Some(key) = combo.lookup_key() {
+                if let Some(prev_label) = seen.get(&key) {
+                    out.push(Diagnostic::error(
+                        codes::HOTKEY_CONFLICT,
+                        format!("{label}（{}）与{prev_label}冲突", combo.display_label()),
+                    ));
+                } else {
+                    seen.insert(key, label);
+                }
+            } else {
+                out.push(Diagnostic::error(
+                    codes::HOTKEY_CONFLICT,
+                    format!("{label} 的按键无法映射到有效 VK"),
+                ));
+            }
+        }
+        out
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct AppSettings {
+    pub keyboard_mode: KeyboardMode,
+    pub click_hold_ms: u32,
+    pub max_concurrent_tasks: u32,
+    pub max_input_events_per_second: u32,
+    pub ignore_third_party_injected_triggers: bool,
+    pub precision_mode: PrecisionMode,
+    pub launch_at_startup: bool,
+    pub restore_master_state_on_launch: bool,
+    pub hotkeys: HotkeySettings,
+    /// 罗技动作编号 1..=5 对应宏鼠标键（默认 `[Left, Middle, Right, X1, X2]`，高级覆盖）。
+    pub ghub_action_button_map: Vec<MacroMouseButton>,
+}
+
+impl Default for AppSettings {
+    fn default() -> Self {
+        Self {
+            keyboard_mode: KeyboardMode::VirtualKey,
+            click_hold_ms: DEFAULT_CLICK_HOLD_MS,
+            max_concurrent_tasks: 8,
+            max_input_events_per_second: 2_000,
+            ignore_third_party_injected_triggers: false,
+            precision_mode: PrecisionMode::Balanced,
+            launch_at_startup: false,
+            restore_master_state_on_launch: false,
+            hotkeys: HotkeySettings::default(),
+            ghub_action_button_map: vec![
+                MacroMouseButton::Left,
+                MacroMouseButton::Middle,
+                MacroMouseButton::Right,
+                MacroMouseButton::X1,
+                MacroMouseButton::X2,
+            ],
+        }
+    }
+}
+
+impl AppSettings {
+    pub fn validate(&self) -> Vec<Diagnostic> {
+        let mut out = Vec::new();
+        if self.click_hold_ms > 600_000 {
+            out.push(Diagnostic::error(
+                codes::CONFIG_SCHEMA_INVALID,
+                "clickHoldMs 必须在 0..=600000 范围内",
+            ));
+        }
+        if !(1..=32).contains(&self.max_concurrent_tasks) {
+            out.push(Diagnostic::error(
+                codes::CONFIG_SCHEMA_INVALID,
+                "maxConcurrentTasks 必须在 1..=32 范围内",
+            ));
+        }
+        if !(1..=100_000).contains(&self.max_input_events_per_second) {
+            out.push(Diagnostic::error(
+                codes::CONFIG_SCHEMA_INVALID,
+                "maxInputEventsPerSecond 必须在 1..=100000 范围内",
+            ));
+        }
+        if self.ghub_action_button_map.len() != 5 {
+            out.push(Diagnostic::error(
+                codes::CONFIG_SCHEMA_INVALID,
+                "ghubActionButtonMap 必须包含 5 个鼠标键（对应动作编号 1..=5）",
+            ));
+        }
+        out.extend(self.hotkeys.validate());
+        out
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct MacroDefaults {
+    #[serde(default = "default_click_hold_ms")]
+    pub click_hold_ms: u32,
+}
+
+impl Default for MacroDefaults {
+    fn default() -> Self {
+        Self {
+            click_hold_ms: DEFAULT_CLICK_HOLD_MS,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct OriginMetadata {
+    pub adapter_id: String,
+    pub adapter_version: String,
+    pub source_kind: MacroSourceKind,
+    #[serde(default)]
+    pub source_app: Option<String>,
+    #[serde(default)]
+    pub source_app_version: Option<String>,
+    pub source_hash: String,
+    pub imported_at: String,
+    #[serde(default)]
+    pub downgrade_notes: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ghub_action_map: Option<Vec<MacroMouseButton>>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct MacroDefinition {
+    pub id: String,
+    pub name: String,
+    pub notes: String,
+    pub revision: u64,
+    pub ir_version: u32,
+    pub origin: OriginMetadata,
+    #[serde(default)]
+    pub trigger_hint: Option<TriggerHint>,
+    pub defaults: MacroDefaults,
+    pub program: IrProgram,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_text: Option<String>,
+}
+
+impl MacroDefinition {
+    pub fn validate(&self, check_program: bool) -> Vec<Diagnostic> {
+        let mut out = Vec::new();
+        if self.id.trim().is_empty() {
+            out.push(Diagnostic::error(
+                codes::CONFIG_SCHEMA_INVALID,
+                "宏 id 不能为空",
+            ));
+        }
+        if self.name.trim().is_empty() {
+            out.push(Diagnostic::error(
+                codes::CONFIG_SCHEMA_INVALID,
+                format!("宏 {} 的名称不能为空", self.id),
+            ));
+        }
+        if self.ir_version != IR_VERSION {
+            out.push(Diagnostic::error(
+                codes::CONFIG_SCHEMA_INVALID,
+                format!("宏 {} 的 irVersion={} 不受支持", self.id, self.ir_version),
+            ));
+        }
+        if check_program {
+            if let Err(errs) = ProgramValidator::validate(&self.program) {
+                out.extend(errs);
+            }
+        }
+        out
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct Profile {
+    pub id: String,
+    pub name: String,
+    pub notes: String,
+    pub order: i32,
+    pub bindings: Vec<Binding>,
+    pub created_at: String,
+    pub updated_at: String,
+}
+
+impl Profile {
+    pub fn validate(&self) -> Vec<Diagnostic> {
+        let mut out = Vec::new();
+        if self.id.trim().is_empty() || self.name.trim().is_empty() {
+            out.push(Diagnostic::error(
+                codes::CONFIG_SCHEMA_INVALID,
+                "方案 id 与名称不能为空",
+            ));
+        }
+        if self.bindings.len() > MAX_BINDINGS_PER_PROFILE {
+            out.push(Diagnostic::error(
+                codes::BINDING_LIMIT_EXCEEDED,
+                format!(
+                    "方案 `{}` 绑定数 {} 超过上限 {MAX_BINDINGS_PER_PROFILE}",
+                    self.name,
+                    self.bindings.len()
+                ),
+            ));
+        }
+        let mut seen: HashSet<TriggerEquivalenceKey> = HashSet::new();
+        for b in &self.bindings {
+            out.extend(b.validate());
+            if let Some(k) = b.trigger.equivalence_key() {
+                if !seen.insert(k) {
+                    out.push(Diagnostic::error(
+                        codes::BINDING_TRIGGER_CONFLICT,
+                        format!(
+                            "方案 `{}` 中触发器 `{}` 与绑定 `{}` 重复",
+                            self.name,
+                            b.trigger.display_label(),
+                            b.id
+                        ),
+                    ));
+                }
+            }
+        }
+        out
+    }
+
+    /// 深拷贝绑定并重新生成绑定 ID；不复制宏本体（仍引用同一批 macroId）。
+    pub fn duplicated(
+        &self,
+        new_id: String,
+        new_name: String,
+        new_binding_ids: Vec<String>,
+        now_iso: &str,
+        order: i32,
+    ) -> Self {
+        let bindings: Vec<Binding> = self
+            .bindings
+            .iter()
+            .enumerate()
+            .map(|(i, b)| {
+                let mut cloned = b.clone();
+                if let Some(id) = new_binding_ids.get(i) {
+                    cloned.id = id.clone();
+                }
+                cloned
+            })
+            .collect();
+        Self {
+            id: new_id,
+            name: new_name,
+            notes: self.notes.clone(),
+            order,
+            bindings,
+            created_at: now_iso.to_string(),
+            updated_at: now_iso.to_string(),
+        }
+    }
+}
+
+/// 在现有名称集合中为 `desired` 生成不重名的名称（重名自动追加 ` (2)`、` (3)`…）。
+pub fn unique_name(existing: &[String], desired: &str, fallback_prefix: &str) -> String {
+    let base = if desired.trim().is_empty() {
+        fallback_prefix
+    } else {
+        desired.trim()
+    };
+    if !existing.iter().any(|n| n == base) {
+        return base.to_string();
+    }
+    for n in 2u32..=10_000 {
+        let candidate = format!("{base} ({n})");
+        if !existing.iter().any(|x| x == &candidate) {
+            return candidate;
+        }
+    }
+    format!("{base} ({})", now_suffix())
+}
+
+fn now_suffix() -> String {
+    let n = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis())
+        .unwrap_or(0);
+    format!("{n}")
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct MacroReference {
+    pub profile_id: String,
+    pub profile_name: String,
+    pub binding_id: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct DanglingReference {
+    pub profile_id: String,
+    pub binding_id: String,
+    pub macro_id: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct AppConfig {
+    pub schema_version: u32,
+    pub active_profile_id: String,
+    pub master_enabled: bool,
+    pub macros: BTreeMap<String, MacroDefinition>,
+    pub profiles: Vec<Profile>,
+    pub settings: AppSettings,
+}
+
+impl AppConfig {
+    pub fn new_default(now_iso: &str, default_profile_id: &str) -> Self {
+        let profile = Profile {
+            id: default_profile_id.to_string(),
+            name: "默认方案".to_string(),
+            notes: String::new(),
+            order: 0,
+            bindings: Vec::new(),
+            created_at: now_iso.to_string(),
+            updated_at: now_iso.to_string(),
+        };
+        Self {
+            schema_version: crate::CONFIG_SCHEMA_VERSION,
+            active_profile_id: default_profile_id.to_string(),
+            // PRD 12.1 持久化默认 masterEnabled=true；运行时启动是否启用由 restore_master_state_on_launch 控制
+            master_enabled: true,
+            macros: BTreeMap::new(),
+            profiles: vec![profile],
+            settings: AppSettings::default(),
+        }
+    }
+
+    pub fn active_profile(&self) -> Option<&Profile> {
+        self.profiles
+            .iter()
+            .find(|p| p.id == self.active_profile_id)
+    }
+
+    pub fn profile(&self, id: &str) -> Option<&Profile> {
+        self.profiles.iter().find(|p| p.id == id)
+    }
+
+    pub fn profile_mut(&mut self, id: &str) -> Option<&mut Profile> {
+        self.profiles.iter_mut().find(|p| p.id == id)
+    }
+
+    pub fn sorted_profiles(&self) -> Vec<&Profile> {
+        let mut list: Vec<&Profile> = self.profiles.iter().collect();
+        list.sort_by(|a, b| {
+            a.order
+                .cmp(&b.order)
+                .then_with(|| a.created_at.cmp(&b.created_at))
+                .then_with(|| a.id.cmp(&b.id))
+        });
+        list
+    }
+
+    pub fn validate(&self, check_programs: bool) -> Vec<Diagnostic> {
+        let mut out = Vec::new();
+        if self.schema_version > crate::CONFIG_SCHEMA_VERSION {
+            out.push(Diagnostic::error(
+                codes::CONFIG_VERSION_TOO_NEW,
+                format!(
+                    "配置 schemaVersion={} 高于当前软件支持的版本 {}，拒绝写入覆盖",
+                    self.schema_version,
+                    crate::CONFIG_SCHEMA_VERSION
+                ),
+            ));
+            return out;
+        }
+        if self.schema_version != crate::CONFIG_SCHEMA_VERSION {
+            out.push(Diagnostic::error(
+                codes::CONFIG_SCHEMA_INVALID,
+                format!(
+                    "配置 schemaVersion={} 非法（当前版本 {}）",
+                    self.schema_version,
+                    crate::CONFIG_SCHEMA_VERSION
+                ),
+            ));
+        }
+        if self.profiles.is_empty() {
+            out.push(Diagnostic::error(
+                codes::PROFILE_MIN_REQUIRED,
+                "至少需要保留 1 套方案",
+            ));
+        }
+        if self.profiles.len() > MAX_PROFILES {
+            out.push(Diagnostic::error(
+                codes::PROFILE_LIMIT_EXCEEDED,
+                format!("方案数量超过上限 {MAX_PROFILES}"),
+            ));
+        }
+        if self.macros.len() > MAX_MACROS {
+            out.push(Diagnostic::error(
+                codes::MACRO_LIMIT_EXCEEDED,
+                format!("宏库数量超过上限 {MAX_MACROS}"),
+            ));
+        }
+        if self.profile(&self.active_profile_id).is_none() {
+            out.push(Diagnostic::error(
+                codes::PROFILE_NOT_FOUND,
+                format!(
+                    "activeProfileId `{}` 不存在于方案列表中",
+                    self.active_profile_id
+                ),
+            ));
+        }
+
+        out.extend(self.settings.validate());
+
+        let mut pids = HashSet::new();
+        for p in &self.profiles {
+            if !pids.insert(p.id.as_str()) {
+                out.push(Diagnostic::error(
+                    codes::CONFIG_SCHEMA_INVALID,
+                    format!("方案 id 重复：{}", p.id),
+                ));
+            }
+            out.extend(p.validate());
+        }
+
+        for (key, m) in &self.macros {
+            if key != &m.id {
+                out.push(Diagnostic::error(
+                    codes::CONFIG_SCHEMA_INVALID,
+                    format!("宏 map 键 `{key}` 与宏自身 id `{}` 不一致", m.id),
+                ));
+            }
+            out.extend(m.validate(check_programs));
+        }
+        out
+    }
+
+    pub fn macro_references(&self, macro_id: &str) -> Vec<MacroReference> {
+        let mut refs = Vec::new();
+        for p in &self.profiles {
+            for b in &p.bindings {
+                if b.required_macro_ids().contains(&macro_id) {
+                    refs.push(MacroReference {
+                        profile_id: p.id.clone(),
+                        profile_name: p.name.clone(),
+                        binding_id: b.id.clone(),
+                    });
+                }
+            }
+        }
+        refs
+    }
+
+    pub fn dangling_references(&self) -> Vec<DanglingReference> {
+        let mut out = Vec::new();
+        for p in &self.profiles {
+            for b in &p.bindings {
+                for mid in b.required_macro_ids() {
+                    if !self.macros.contains_key(mid) {
+                        out.push(DanglingReference {
+                            profile_id: p.id.clone(),
+                            binding_id: b.id.clone(),
+                            macro_id: mid.to_string(),
+                        });
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    /// 删除绑定中所有引用 `macro_id` 的绑定或移除成对分支（供 `delete_macro(unbindReferences=true)` 使用）。
+    pub fn remove_macro_references(&mut self, macro_id: &str) {
+        for p in &mut self.profiles {
+            let mut kept = Vec::with_capacity(p.bindings.len());
+            for mut b in p.bindings.drain(..) {
+                let mut drop_binding = false;
+                if b.macro_id.as_deref() == Some(macro_id) {
+                    drop_binding = true;
+                }
+                if b.on_press_macro_id.as_deref() == Some(macro_id) {
+                    b.on_press_macro_id = None;
+                }
+                if b.on_release_macro_id.as_deref() == Some(macro_id) {
+                    b.on_release_macro_id = None;
+                }
+                if b.mode == PlaybackMode::PressReleasePair
+                    && b.on_press_macro_id.is_none()
+                    && b.on_release_macro_id.is_none()
+                {
+                    drop_binding = true;
+                }
+                if !drop_binding {
+                    kept.push(b);
+                }
+            }
+            p.bindings = kept;
+        }
+    }
+}
+
+/// 由 `MAX_SOURCE_UTF16_UNITS` 相关的文本长度上限检查接口（供名称长度防御使用）。
+pub const MAX_NAME_CHARS: usize = 128;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn binding_rules_and_serde_null_shape() {
+        let mut b = Binding::new(
+            "b1",
+            TriggerSpec::mouse(PhysicalMouseButton::X1),
+            PlaybackMode::OnPress,
+        );
+        b.macro_id = Some("m1".into());
+        assert!(b.validate().is_empty());
+        assert!(b.block_original);
+        assert!(b.repeat_interval_ms >= 1);
+        let v = serde_json::to_value(&b).unwrap();
+        assert_eq!(v["macroId"], "m1");
+        assert_eq!(v["onPressMacroId"], serde_json::Value::Null);
+        assert_eq!(v["onReleaseMacroId"], serde_json::Value::Null);
+
+        // PRD 10.2 JSON 直接反序列化（示例含 mode=holdRepeat, repeatIntervalMs=10）
+        let raw = json!({
+            "id": "binding-uuid",
+            "trigger": { "type": "mouse_button", "button": "X1" },
+            "mode": "holdRepeat",
+            "blockOriginal": true,
+            "retriggerPolicy": "ignoreIfRunning",
+            "repeatIntervalMs": 10,
+            "macroId": "macro-uuid",
+            "onPressMacroId": null,
+            "onReleaseMacroId": null
+        });
+        let parsed: Binding = serde_json::from_value(raw).unwrap();
+        assert!(parsed.interval_includes_body_delay);
+        assert!(parsed.validate().is_empty());
+
+        // Pair 规则
+        let mut pair = Binding::new(
+            "p1",
+            TriggerSpec::mouse(PhysicalMouseButton::X2),
+            PlaybackMode::PressReleasePair,
+        );
+        assert!(!pair.validate().is_empty()); // 两个都空 -> 非法
+        pair.on_press_macro_id = Some("mp".into());
+        assert!(pair.validate().is_empty());
+        pair.macro_id = Some("should-be-null".into());
+        assert!(!pair.validate().is_empty());
+
+        // 裸字母键盘触发器禁止
+        let bare = Binding::new(
+            "b2",
+            TriggerSpec::KeyboardHotkey {
+                ctrl: false,
+                alt: false,
+                shift: false,
+                win: false,
+                key: KeyRef::named("A"),
+            },
+            PlaybackMode::OnPress,
+        );
+        assert!(bare
+            .validate()
+            .iter()
+            .any(|d| d.code == codes::CONFIG_SCHEMA_INVALID));
+    }
+
+    #[test]
+    fn left_right_and_defaults() {
+        let left = TriggerSpec::mouse(PhysicalMouseButton::Left);
+        let b = Binding::new("x", left, PlaybackMode::OnPress);
+        assert!(!b.block_original);
+        let x1 = Binding::new(
+            "y",
+            TriggerSpec::mouse(PhysicalMouseButton::X1),
+            PlaybackMode::HoldRepeat,
+        );
+        assert!(x1.block_original);
+        let mut fk = Binding::new(
+            "fk",
+            TriggerSpec::KeyboardHotkey {
+                ctrl: false,
+                alt: false,
+                shift: false,
+                win: false,
+                key: KeyRef::named("F8"),
+            },
+            PlaybackMode::OnPress,
+        );
+        fk.macro_id = Some("m1".into());
+        assert!(fk.validate().is_empty());
+        assert!(!fk.block_original);
+    }
+
+    #[test]
+    fn settings_hotkey_conflicts_and_emergency_required() {
+        let mut s = AppSettings::default();
+        assert!(s.validate().is_empty());
+        assert_eq!(s.hotkeys.master_toggle.display_label(), "Ctrl+Alt+M");
+        assert_eq!(
+            s.hotkeys.emergency_stop.display_label(),
+            "Ctrl+Alt+Shift+F12"
+        );
+
+        // 冲突：把总开关改成和下一方案一样
+        s.hotkeys.master_toggle = s.hotkeys.next_profile.clone();
+        assert!(s
+            .hotkeys
+            .validate()
+            .iter()
+            .any(|d| d.code == codes::HOTKEY_CONFLICT));
+
+        // 急停改成裸字母 -> 拒绝
+        s.hotkeys.emergency_stop = HotkeyCombo::new(KeyRef::named("K"), false, false, false, false);
+        assert!(s
+            .hotkeys
+            .validate()
+            .iter()
+            .any(|d| d.code == codes::EMERGENCY_HOTKEY_REQUIRED));
+    }
+
+    #[test]
+    fn profile_conflict_and_config_dangling_and_refs() {
+        let mut cfg = AppConfig::new_default("2026-12-29T00:00:00Z", "p-default");
+        assert!(cfg.validate(true).is_empty());
+
+        let b1 = {
+            let mut b = Binding::new(
+                "b1",
+                TriggerSpec::mouse(PhysicalMouseButton::X1),
+                PlaybackMode::OnPress,
+            );
+            b.macro_id = Some("missing-macro".into());
+            b
+        };
+        let b2 = {
+            let mut b = Binding::new(
+                "b2",
+                TriggerSpec::mouse(PhysicalMouseButton::X1),
+                PlaybackMode::Toggle,
+            );
+            b.macro_id = Some("other".into());
+            b
+        };
+        cfg.profiles[0].bindings = vec![b1, b2];
+        let errs = cfg.validate(false);
+        assert!(errs
+            .iter()
+            .any(|d| d.code == codes::BINDING_TRIGGER_CONFLICT));
+        assert_eq!(cfg.dangling_references().len(), 2);
+
+        cfg.profiles[0].bindings.pop();
+        assert_eq!(cfg.dangling_references().len(), 1);
+        cfg.remove_macro_references("missing-macro");
+        assert!(cfg.profiles[0].bindings.is_empty());
+    }
+
+    #[test]
+    fn unique_name_appends_suffix() {
+        let existing = vec!["方案".to_string(), "方案 (2)".to_string()];
+        assert_eq!(unique_name(&existing, "方案", "未命名"), "方案 (3)");
+        assert_eq!(unique_name(&existing, "", "未命名"), "未命名");
+    }
+
+    #[test]
+    fn duplicate_single_macro_rules_rejected_cleanly() {
+        let mut b = Binding::new(
+            "b",
+            TriggerSpec::mouse(PhysicalMouseButton::X1),
+            PlaybackMode::OnPress,
+        );
+        b.macro_id = Some("m".into());
+        assert!(b.validate().is_empty());
+        b.on_press_macro_id = Some("bad".into());
+        assert_eq!(b.validate().len(), 1);
+    }
+}

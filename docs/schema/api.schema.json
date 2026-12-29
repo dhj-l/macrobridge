@@ -1,0 +1,3806 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "additionalProperties": false,
+  "definitions": {
+    "AdapterInfo": {
+      "properties": {
+        "adapterVersion": {
+          "type": "string"
+        },
+        "displayName": {
+          "type": "string"
+        },
+        "fileExtensions": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "id": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "id",
+        "displayName",
+        "adapterVersion",
+        "fileExtensions"
+      ],
+      "type": "object"
+    },
+    "ApiError": {
+      "properties": {
+        "code": {
+          "type": "string"
+        },
+        "details": true,
+        "message": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "code",
+        "message"
+      ],
+      "type": "object"
+    },
+    "AppConfig": {
+      "properties": {
+        "activeProfileId": {
+          "type": "string"
+        },
+        "macros": {
+          "additionalProperties": {
+            "$ref": "#/definitions/MacroDefinition"
+          },
+          "type": "object"
+        },
+        "masterEnabled": {
+          "type": "boolean"
+        },
+        "profiles": {
+          "items": {
+            "$ref": "#/definitions/Profile"
+          },
+          "type": "array"
+        },
+        "schemaVersion": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "settings": {
+          "$ref": "#/definitions/AppSettings"
+        }
+      },
+      "required": [
+        "schemaVersion",
+        "activeProfileId",
+        "masterEnabled",
+        "macros",
+        "profiles",
+        "settings"
+      ],
+      "type": "object"
+    },
+    "AppSettings": {
+      "properties": {
+        "clickHoldMs": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "ghubActionButtonMap": {
+          "description": "罗技动作编号 1..=5 对应宏鼠标键（默认 `[Left, Middle, Right, X1, X2]`，高级覆盖）。",
+          "items": {
+            "$ref": "#/definitions/MacroMouseButton"
+          },
+          "type": "array"
+        },
+        "hotkeys": {
+          "$ref": "#/definitions/HotkeySettings"
+        },
+        "ignoreThirdPartyInjectedTriggers": {
+          "type": "boolean"
+        },
+        "keyboardMode": {
+          "$ref": "#/definitions/KeyboardMode"
+        },
+        "launchAtStartup": {
+          "type": "boolean"
+        },
+        "maxConcurrentTasks": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "maxInputEventsPerSecond": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "precisionMode": {
+          "$ref": "#/definitions/PrecisionMode"
+        },
+        "restoreMasterStateOnLaunch": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "keyboardMode",
+        "clickHoldMs",
+        "maxConcurrentTasks",
+        "maxInputEventsPerSecond",
+        "ignoreThirdPartyInjectedTriggers",
+        "precisionMode",
+        "launchAtStartup",
+        "restoreMasterStateOnLaunch",
+        "hotkeys",
+        "ghubActionButtonMap"
+      ],
+      "type": "object"
+    },
+    "AppliedFix": {
+      "properties": {
+        "candidateKey": {
+          "description": "仅对指定 `candidate_key` 生效；为 `None` 或 `\"*\"` 时对所有匹配候选生效。",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "kind": {
+          "$ref": "#/definitions/SuggestedFixKind"
+        }
+      },
+      "required": [
+        "kind"
+      ],
+      "type": "object"
+    },
+    "ApplyMacroIrDraftArgs": {
+      "additionalProperties": false,
+      "properties": {
+        "draftIr": true,
+        "id": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "id",
+        "draftIr"
+      ],
+      "type": "object"
+    },
+    "Binding": {
+      "additionalProperties": false,
+      "properties": {
+        "blockOriginal": {
+          "type": "boolean"
+        },
+        "id": {
+          "type": "string"
+        },
+        "intervalIncludesBodyDelay": {
+          "default": true,
+          "type": "boolean"
+        },
+        "macroId": {
+          "default": null,
+          "description": "序列化为 `null` 或字符串（与 PRD 10.2 JSON 示例一致），不加 skip_serializing_if。",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "mode": {
+          "$ref": "#/definitions/PlaybackMode"
+        },
+        "onPressMacroId": {
+          "default": null,
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "onReleaseMacroId": {
+          "default": null,
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "repeatIntervalMs": {
+          "default": 10,
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "retriggerPolicy": {
+          "$ref": "#/definitions/RetriggerPolicy"
+        },
+        "trigger": {
+          "$ref": "#/definitions/TriggerSpec"
+        }
+      },
+      "required": [
+        "id",
+        "trigger",
+        "mode",
+        "blockOriginal",
+        "retriggerPolicy"
+      ],
+      "type": "object"
+    },
+    "BindingDefaults": {
+      "properties": {
+        "blockOriginal": {
+          "type": "boolean"
+        },
+        "intervalIncludesBodyDelay": {
+          "type": "boolean"
+        },
+        "mode": {
+          "$ref": "#/definitions/PlaybackMode"
+        },
+        "repeatIntervalMs": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "retriggerPolicy": {
+          "$ref": "#/definitions/RetriggerPolicy"
+        }
+      },
+      "required": [
+        "mode",
+        "blockOriginal",
+        "retriggerPolicy",
+        "repeatIntervalMs",
+        "intervalIncludesBodyDelay"
+      ],
+      "type": "object"
+    },
+    "CancelLiveTestArgs": {
+      "additionalProperties": false,
+      "properties": {
+        "sessionId": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "sessionId"
+      ],
+      "type": "object"
+    },
+    "CancelRequestArgs": {
+      "additionalProperties": false,
+      "properties": {
+        "requestId": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "requestId"
+      ],
+      "type": "object"
+    },
+    "CommandContractMap": {
+      "additionalProperties": false,
+      "properties": {
+        "apply_macro_ir_draft": {
+          "additionalProperties": false,
+          "properties": {
+            "args": {
+              "$ref": "#/definitions/ApplyMacroIrDraftArgs"
+            },
+            "result": {
+              "$ref": "#/definitions/MacroDetailDto"
+            }
+          },
+          "required": [
+            "args",
+            "result"
+          ],
+          "type": "object"
+        },
+        "cancel_live_test": {
+          "additionalProperties": false,
+          "properties": {
+            "args": {
+              "$ref": "#/definitions/CancelLiveTestArgs"
+            },
+            "result": {
+              "type": "null"
+            }
+          },
+          "required": [
+            "args",
+            "result"
+          ],
+          "type": "object"
+        },
+        "cancel_request": {
+          "additionalProperties": false,
+          "properties": {
+            "args": {
+              "$ref": "#/definitions/CancelRequestArgs"
+            },
+            "result": {
+              "type": "null"
+            }
+          },
+          "required": [
+            "args",
+            "result"
+          ],
+          "type": "object"
+        },
+        "clear_runtime_logs": {
+          "additionalProperties": false,
+          "properties": {
+            "args": {
+              "$ref": "#/definitions/NoArgs"
+            },
+            "result": {
+              "type": "null"
+            }
+          },
+          "required": [
+            "args",
+            "result"
+          ],
+          "type": "object"
+        },
+        "commit_import_bundle": {
+          "additionalProperties": false,
+          "properties": {
+            "args": {
+              "$ref": "#/definitions/CommitImportBundleArgs"
+            },
+            "result": {
+              "type": "null"
+            }
+          },
+          "required": [
+            "args",
+            "result"
+          ],
+          "type": "object"
+        },
+        "create_profile": {
+          "additionalProperties": false,
+          "properties": {
+            "args": {
+              "$ref": "#/definitions/CreateProfileArgs"
+            },
+            "result": {
+              "$ref": "#/definitions/Profile"
+            }
+          },
+          "required": [
+            "args",
+            "result"
+          ],
+          "type": "object"
+        },
+        "delete_macro": {
+          "additionalProperties": false,
+          "properties": {
+            "args": {
+              "$ref": "#/definitions/DeleteMacroArgs"
+            },
+            "result": {
+              "type": "null"
+            }
+          },
+          "required": [
+            "args",
+            "result"
+          ],
+          "type": "object"
+        },
+        "delete_profile": {
+          "additionalProperties": false,
+          "properties": {
+            "args": {
+              "$ref": "#/definitions/IdArgs"
+            },
+            "result": {
+              "$ref": "#/definitions/ProfilesStateDto"
+            }
+          },
+          "required": [
+            "args",
+            "result"
+          ],
+          "type": "object"
+        },
+        "detect_source": {
+          "additionalProperties": false,
+          "properties": {
+            "args": {
+              "$ref": "#/definitions/DetectSourceArgs"
+            },
+            "result": {
+              "items": {
+                "$ref": "#/definitions/DetectionDto"
+              },
+              "type": "array"
+            }
+          },
+          "required": [
+            "args",
+            "result"
+          ],
+          "type": "object"
+        },
+        "dry_run_macro": {
+          "additionalProperties": false,
+          "properties": {
+            "args": {
+              "$ref": "#/definitions/DryRunMacroArgs"
+            },
+            "result": {
+              "$ref": "#/definitions/DryRunTraceDto"
+            }
+          },
+          "required": [
+            "args",
+            "result"
+          ],
+          "type": "object"
+        },
+        "duplicate_macro": {
+          "additionalProperties": false,
+          "properties": {
+            "args": {
+              "$ref": "#/definitions/DuplicateMacroArgs"
+            },
+            "result": {
+              "$ref": "#/definitions/MacroDetailDto"
+            }
+          },
+          "required": [
+            "args",
+            "result"
+          ],
+          "type": "object"
+        },
+        "emergency_stop": {
+          "additionalProperties": false,
+          "properties": {
+            "args": {
+              "$ref": "#/definitions/NoArgs"
+            },
+            "result": {
+              "$ref": "#/definitions/EngineStatusDto"
+            }
+          },
+          "required": [
+            "args",
+            "result"
+          ],
+          "type": "object"
+        },
+        "export_config_bundle": {
+          "additionalProperties": false,
+          "properties": {
+            "args": {
+              "$ref": "#/definitions/PathArgs"
+            },
+            "result": {
+              "type": "null"
+            }
+          },
+          "required": [
+            "args",
+            "result"
+          ],
+          "type": "object"
+        },
+        "export_macro_xmbc": {
+          "additionalProperties": false,
+          "properties": {
+            "args": {
+              "$ref": "#/definitions/IdArgs"
+            },
+            "result": {
+              "$ref": "#/definitions/ExportXmbcDto"
+            }
+          },
+          "required": [
+            "args",
+            "result"
+          ],
+          "type": "object"
+        },
+        "get_engine_status": {
+          "additionalProperties": false,
+          "properties": {
+            "args": {
+              "$ref": "#/definitions/NoArgs"
+            },
+            "result": {
+              "$ref": "#/definitions/EngineStatusDto"
+            }
+          },
+          "required": [
+            "args",
+            "result"
+          ],
+          "type": "object"
+        },
+        "get_macro": {
+          "additionalProperties": false,
+          "properties": {
+            "args": {
+              "$ref": "#/definitions/IdArgs"
+            },
+            "result": {
+              "$ref": "#/definitions/MacroDetailDto"
+            }
+          },
+          "required": [
+            "args",
+            "result"
+          ],
+          "type": "object"
+        },
+        "get_recent_logs": {
+          "additionalProperties": false,
+          "properties": {
+            "args": {
+              "$ref": "#/definitions/GetRecentLogsArgs"
+            },
+            "result": {
+              "items": {
+                "$ref": "#/definitions/LogEntryDto"
+              },
+              "type": "array"
+            }
+          },
+          "required": [
+            "args",
+            "result"
+          ],
+          "type": "object"
+        },
+        "get_settings": {
+          "additionalProperties": false,
+          "properties": {
+            "args": {
+              "$ref": "#/definitions/NoArgs"
+            },
+            "result": {
+              "$ref": "#/definitions/AppSettings"
+            }
+          },
+          "required": [
+            "args",
+            "result"
+          ],
+          "type": "object"
+        },
+        "list_adapters": {
+          "additionalProperties": false,
+          "properties": {
+            "args": {
+              "$ref": "#/definitions/NoArgs"
+            },
+            "result": {
+              "items": {
+                "$ref": "#/definitions/AdapterInfo"
+              },
+              "type": "array"
+            }
+          },
+          "required": [
+            "args",
+            "result"
+          ],
+          "type": "object"
+        },
+        "list_macros": {
+          "additionalProperties": false,
+          "properties": {
+            "args": {
+              "$ref": "#/definitions/NoArgs"
+            },
+            "result": {
+              "items": {
+                "$ref": "#/definitions/MacroSummaryDto"
+              },
+              "type": "array"
+            }
+          },
+          "required": [
+            "args",
+            "result"
+          ],
+          "type": "object"
+        },
+        "list_profiles": {
+          "additionalProperties": false,
+          "properties": {
+            "args": {
+              "$ref": "#/definitions/NoArgs"
+            },
+            "result": {
+              "$ref": "#/definitions/ProfilesStateDto"
+            }
+          },
+          "required": [
+            "args",
+            "result"
+          ],
+          "type": "object"
+        },
+        "list_running_tasks": {
+          "additionalProperties": false,
+          "properties": {
+            "args": {
+              "$ref": "#/definitions/NoArgs"
+            },
+            "result": {
+              "items": {
+                "$ref": "#/definitions/RunningTaskDto"
+              },
+              "type": "array"
+            }
+          },
+          "required": [
+            "args",
+            "result"
+          ],
+          "type": "object"
+        },
+        "parse_source": {
+          "additionalProperties": false,
+          "properties": {
+            "args": {
+              "$ref": "#/definitions/ParseSourceArgs"
+            },
+            "result": {
+              "$ref": "#/definitions/ParseOutcome"
+            }
+          },
+          "required": [
+            "args",
+            "result"
+          ],
+          "type": "object"
+        },
+        "preview_import_bundle": {
+          "additionalProperties": false,
+          "properties": {
+            "args": {
+              "$ref": "#/definitions/PathArgs"
+            },
+            "result": {
+              "$ref": "#/definitions/ImportPreviewDto"
+            }
+          },
+          "required": [
+            "args",
+            "result"
+          ],
+          "type": "object"
+        },
+        "recompile_macro_from_xmbc": {
+          "additionalProperties": false,
+          "properties": {
+            "args": {
+              "$ref": "#/definitions/RecompileMacroFromXmbcArgs"
+            },
+            "result": {
+              "$ref": "#/definitions/MacroDetailDto"
+            }
+          },
+          "required": [
+            "args",
+            "result"
+          ],
+          "type": "object"
+        },
+        "remove_binding": {
+          "additionalProperties": false,
+          "properties": {
+            "args": {
+              "$ref": "#/definitions/RemoveBindingArgs"
+            },
+            "result": {
+              "$ref": "#/definitions/Profile"
+            }
+          },
+          "required": [
+            "args",
+            "result"
+          ],
+          "type": "object"
+        },
+        "rename_macro": {
+          "additionalProperties": false,
+          "properties": {
+            "args": {
+              "$ref": "#/definitions/RenameMacroArgs"
+            },
+            "result": {
+              "$ref": "#/definitions/MacroDetailDto"
+            }
+          },
+          "required": [
+            "args",
+            "result"
+          ],
+          "type": "object"
+        },
+        "rename_profile": {
+          "additionalProperties": false,
+          "properties": {
+            "args": {
+              "$ref": "#/definitions/RenameProfileArgs"
+            },
+            "result": {
+              "$ref": "#/definitions/Profile"
+            }
+          },
+          "required": [
+            "args",
+            "result"
+          ],
+          "type": "object"
+        },
+        "reorder_profiles": {
+          "additionalProperties": false,
+          "properties": {
+            "args": {
+              "$ref": "#/definitions/ReorderProfilesArgs"
+            },
+            "result": {
+              "$ref": "#/definitions/ProfilesStateDto"
+            }
+          },
+          "required": [
+            "args",
+            "result"
+          ],
+          "type": "object"
+        },
+        "restart_as_admin": {
+          "additionalProperties": false,
+          "properties": {
+            "args": {
+              "$ref": "#/definitions/NoArgs"
+            },
+            "result": {
+              "type": "null"
+            }
+          },
+          "required": [
+            "args",
+            "result"
+          ],
+          "type": "object"
+        },
+        "save_macro_candidate": {
+          "additionalProperties": false,
+          "properties": {
+            "args": {
+              "$ref": "#/definitions/SaveMacroCandidateArgs"
+            },
+            "result": {
+              "$ref": "#/definitions/MacroDetailDto"
+            }
+          },
+          "required": [
+            "args",
+            "result"
+          ],
+          "type": "object"
+        },
+        "save_macro_candidates": {
+          "additionalProperties": false,
+          "properties": {
+            "args": {
+              "$ref": "#/definitions/SaveMacroCandidatesArgs"
+            },
+            "result": {
+              "items": {
+                "$ref": "#/definitions/MacroDetailDto"
+              },
+              "type": "array"
+            }
+          },
+          "required": [
+            "args",
+            "result"
+          ],
+          "type": "object"
+        },
+        "set_master_enabled": {
+          "additionalProperties": false,
+          "properties": {
+            "args": {
+              "$ref": "#/definitions/SetMasterEnabledArgs"
+            },
+            "result": {
+              "$ref": "#/definitions/EngineStatusDto"
+            }
+          },
+          "required": [
+            "args",
+            "result"
+          ],
+          "type": "object"
+        },
+        "start_input_self_test": {
+          "additionalProperties": false,
+          "properties": {
+            "args": {
+              "$ref": "#/definitions/NoArgs"
+            },
+            "result": {
+              "type": "null"
+            }
+          },
+          "required": [
+            "args",
+            "result"
+          ],
+          "type": "object"
+        },
+        "stop_input_self_test": {
+          "additionalProperties": false,
+          "properties": {
+            "args": {
+              "$ref": "#/definitions/NoArgs"
+            },
+            "result": {
+              "type": "null"
+            }
+          },
+          "required": [
+            "args",
+            "result"
+          ],
+          "type": "object"
+        },
+        "stop_task": {
+          "additionalProperties": false,
+          "properties": {
+            "args": {
+              "$ref": "#/definitions/StopTaskArgs"
+            },
+            "result": {
+              "type": "null"
+            }
+          },
+          "required": [
+            "args",
+            "result"
+          ],
+          "type": "object"
+        },
+        "switch_profile": {
+          "additionalProperties": false,
+          "properties": {
+            "args": {
+              "$ref": "#/definitions/IdArgs"
+            },
+            "result": {
+              "$ref": "#/definitions/EngineStatusDto"
+            }
+          },
+          "required": [
+            "args",
+            "result"
+          ],
+          "type": "object"
+        },
+        "switch_profile_relative": {
+          "additionalProperties": false,
+          "properties": {
+            "args": {
+              "$ref": "#/definitions/SwitchProfileRelativeArgs"
+            },
+            "result": {
+              "$ref": "#/definitions/EngineStatusDto"
+            }
+          },
+          "required": [
+            "args",
+            "result"
+          ],
+          "type": "object"
+        },
+        "test_macro_live": {
+          "additionalProperties": false,
+          "properties": {
+            "args": {
+              "$ref": "#/definitions/TestMacroLiveArgs"
+            },
+            "result": {
+              "$ref": "#/definitions/TestSessionDto"
+            }
+          },
+          "required": [
+            "args",
+            "result"
+          ],
+          "type": "object"
+        },
+        "test_simulate_mouse_action": {
+          "additionalProperties": false,
+          "properties": {
+            "args": {
+              "$ref": "#/definitions/TestSimulateMouseActionArgs"
+            },
+            "result": {
+              "type": "null"
+            }
+          },
+          "required": [
+            "args",
+            "result"
+          ],
+          "type": "object"
+        },
+        "update_settings": {
+          "additionalProperties": false,
+          "properties": {
+            "args": {
+              "$ref": "#/definitions/UpdateSettingsArgs"
+            },
+            "result": {
+              "$ref": "#/definitions/AppSettings"
+            }
+          },
+          "required": [
+            "args",
+            "result"
+          ],
+          "type": "object"
+        },
+        "upsert_binding": {
+          "additionalProperties": false,
+          "properties": {
+            "args": {
+              "$ref": "#/definitions/UpsertBindingArgs"
+            },
+            "result": {
+              "$ref": "#/definitions/Profile"
+            }
+          },
+          "required": [
+            "args",
+            "result"
+          ],
+          "type": "object"
+        }
+      },
+      "required": [
+        "list_adapters",
+        "detect_source",
+        "parse_source",
+        "list_macros",
+        "get_macro",
+        "save_macro_candidate",
+        "save_macro_candidates",
+        "apply_macro_ir_draft",
+        "recompile_macro_from_xmbc",
+        "duplicate_macro",
+        "rename_macro",
+        "delete_macro",
+        "export_macro_xmbc",
+        "list_profiles",
+        "create_profile",
+        "rename_profile",
+        "delete_profile",
+        "reorder_profiles",
+        "upsert_binding",
+        "remove_binding",
+        "switch_profile",
+        "switch_profile_relative",
+        "set_master_enabled",
+        "emergency_stop",
+        "get_engine_status",
+        "list_running_tasks",
+        "stop_task",
+        "dry_run_macro",
+        "test_macro_live",
+        "cancel_live_test",
+        "get_recent_logs",
+        "clear_runtime_logs",
+        "get_settings",
+        "update_settings",
+        "restart_as_admin",
+        "export_config_bundle",
+        "preview_import_bundle",
+        "commit_import_bundle",
+        "start_input_self_test",
+        "stop_input_self_test",
+        "test_simulate_mouse_action",
+        "cancel_request"
+      ],
+      "type": "object"
+    },
+    "CommitImportBundleArgs": {
+      "additionalProperties": false,
+      "properties": {
+        "previewToken": {
+          "type": "string"
+        },
+        "resolution": {
+          "$ref": "#/definitions/ImportResolutionDto"
+        }
+      },
+      "required": [
+        "previewToken",
+        "resolution"
+      ],
+      "type": "object"
+    },
+    "CoordSpace": {
+      "enum": [
+        "gHubNormalized65535",
+        "virtualDesktopPixels"
+      ],
+      "type": "string"
+    },
+    "CreateProfileArgs": {
+      "additionalProperties": false,
+      "properties": {
+        "copyFromId": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "name": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "name"
+      ],
+      "type": "object"
+    },
+    "DeleteMacroArgs": {
+      "additionalProperties": false,
+      "properties": {
+        "id": {
+          "type": "string"
+        },
+        "unbindReferences": {
+          "default": false,
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "id"
+      ],
+      "type": "object"
+    },
+    "DetectSourceArgs": {
+      "additionalProperties": false,
+      "properties": {
+        "input": {
+          "$ref": "#/definitions/SourceInput"
+        }
+      },
+      "required": [
+        "input"
+      ],
+      "type": "object"
+    },
+    "DetectionDto": {
+      "properties": {
+        "adapterId": {
+          "type": "string"
+        },
+        "confidence": {
+          "format": "uint8",
+          "maximum": 255,
+          "minimum": 0,
+          "type": "integer"
+        },
+        "displayName": {
+          "type": "string"
+        },
+        "evidence": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "recommended": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "adapterId",
+        "displayName",
+        "confidence",
+        "evidence",
+        "recommended"
+      ],
+      "type": "object"
+    },
+    "Diagnostic": {
+      "properties": {
+        "code": {
+          "type": "string"
+        },
+        "message": {
+          "type": "string"
+        },
+        "nodePath": {
+          "description": "IR 节点路径（形如 `0.2` 或 `root`），用于步骤编辑器定位与导出错误定位。",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "severity": {
+          "$ref": "#/definitions/Severity"
+        },
+        "sourceExcerpt": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "span": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/SourceSpan"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "suggestedFix": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/SuggestedFix"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "suggestion": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "severity",
+        "code",
+        "message"
+      ],
+      "type": "object"
+    },
+    "DryRunActionDto": {
+      "properties": {
+        "action": {
+          "$ref": "#/definitions/InputAction"
+        },
+        "sequence": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "summary": {
+          "type": "string"
+        },
+        "timeMs": {
+          "description": "展示用时间轴毫秒：skipDelays=true 时为压缩等待后的时间；否则等于 virtual_time_ms。",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "virtualTimeMs": {
+          "description": "包含原始 Delay 的虚拟时间轴毫秒。",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "sequence",
+        "timeMs",
+        "virtualTimeMs",
+        "summary",
+        "action"
+      ],
+      "type": "object"
+    },
+    "DryRunMacroArgs": {
+      "additionalProperties": false,
+      "properties": {
+        "id": {
+          "type": "string"
+        },
+        "skipDelays": {
+          "default": true,
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "id"
+      ],
+      "type": "object"
+    },
+    "DryRunTraceDto": {
+      "properties": {
+        "actionCount": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "actions": {
+          "items": {
+            "$ref": "#/definitions/DryRunActionDto"
+          },
+          "type": "array"
+        },
+        "completed": {
+          "type": "boolean"
+        },
+        "displayDurationMs": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "elapsedWallMicros": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "macroId": {
+          "type": "string"
+        },
+        "notes": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "skipDelays": {
+          "type": "boolean"
+        },
+        "truncated": {
+          "type": "boolean"
+        },
+        "virtualDurationMs": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "macroId",
+        "skipDelays",
+        "completed",
+        "truncated",
+        "virtualDurationMs",
+        "displayDurationMs",
+        "elapsedWallMicros",
+        "actionCount",
+        "actions",
+        "notes"
+      ],
+      "type": "object"
+    },
+    "DuplicateMacroArgs": {
+      "additionalProperties": false,
+      "properties": {
+        "id": {
+          "type": "string"
+        },
+        "newName": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "id"
+      ],
+      "type": "object"
+    },
+    "EngineRunState": {
+      "enum": [
+        "running",
+        "paused",
+        "emergencyStopped",
+        "rateLimited",
+        "faulted"
+      ],
+      "type": "string"
+    },
+    "EngineStatusDto": {
+      "properties": {
+        "activeProfileId": {
+          "type": "string"
+        },
+        "activeProfileName": {
+          "type": "string"
+        },
+        "activeTaskCount": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "activeTestSession": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/TestSessionDto"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "effectiveEnabled": {
+          "type": "boolean"
+        },
+        "emergencyStopped": {
+          "type": "boolean"
+        },
+        "hookStatus": {
+          "$ref": "#/definitions/HookStatus"
+        },
+        "isAdmin": {
+          "type": "boolean"
+        },
+        "masterEnabled": {
+          "type": "boolean"
+        },
+        "maxConcurrentTasks": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "profileGeneration": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "rateLimitedCount": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "runState": {
+          "$ref": "#/definitions/EngineRunState"
+        },
+        "selfInjectedFilteredCount": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "statusMessage": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "todayTriggerCount": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "masterEnabled",
+        "emergencyStopped",
+        "effectiveEnabled",
+        "runState",
+        "activeProfileId",
+        "activeProfileName",
+        "profileGeneration",
+        "hookStatus",
+        "isAdmin",
+        "activeTaskCount",
+        "maxConcurrentTasks",
+        "todayTriggerCount",
+        "rateLimitedCount",
+        "selfInjectedFilteredCount"
+      ],
+      "type": "object"
+    },
+    "EventContractMap": {
+      "additionalProperties": false,
+      "properties": {
+        "engine://logs": {
+          "$ref": "#/definitions/LogsBatchEvent"
+        },
+        "engine://profile-changed": {
+          "$ref": "#/definitions/ProfileChangedEvent"
+        },
+        "engine://self-test": {
+          "$ref": "#/definitions/SelfTestEvent"
+        },
+        "engine://status": {
+          "$ref": "#/definitions/EngineStatusDto"
+        },
+        "engine://tasks-changed": {
+          "$ref": "#/definitions/TasksChangedEvent"
+        }
+      },
+      "required": [
+        "engine://logs",
+        "engine://profile-changed",
+        "engine://self-test",
+        "engine://status",
+        "engine://tasks-changed"
+      ],
+      "type": "object"
+    },
+    "ExportPreviewStatus": {
+      "properties": {
+        "diagnostics": {
+          "items": {
+            "$ref": "#/definitions/Diagnostic"
+          },
+          "type": "array"
+        },
+        "exportable": {
+          "type": "boolean"
+        },
+        "message": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "previewText": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "exportable",
+        "diagnostics"
+      ],
+      "type": "object"
+    },
+    "ExportXmbcDto": {
+      "properties": {
+        "byteLength": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "diagnostics": {
+          "items": {
+            "$ref": "#/definitions/Diagnostic"
+          },
+          "type": "array"
+        },
+        "macroId": {
+          "type": "string"
+        },
+        "message": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "ok": {
+          "type": "boolean"
+        },
+        "text": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "macroId",
+        "ok",
+        "byteLength",
+        "diagnostics"
+      ],
+      "type": "object"
+    },
+    "GetRecentLogsArgs": {
+      "additionalProperties": false,
+      "properties": {
+        "limit": {
+          "default": 100,
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "type": "object"
+    },
+    "HookEvent": {
+      "additionalProperties": false,
+      "properties": {
+        "code": {
+          "description": "键盘为 Windows VK 码；鼠标按键事件为对应 VK_LBUTTON/VK_RBUTTON/VK_MBUTTON/VK_XBUTTON1/VK_XBUTTON2。",
+          "format": "uint16",
+          "maximum": 65535,
+          "minimum": 0,
+          "type": "integer"
+        },
+        "extraData": {
+          "format": "int32",
+          "type": "integer"
+        },
+        "flags": {
+          "format": "uint8",
+          "maximum": 255,
+          "minimum": 0,
+          "type": "integer"
+        },
+        "kind": {
+          "$ref": "#/definitions/HookEventKind"
+        },
+        "scanCode": {
+          "format": "uint16",
+          "maximum": 65535,
+          "minimum": 0,
+          "type": "integer"
+        },
+        "timestampMicros": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "timestampMicros",
+        "code",
+        "scanCode",
+        "kind",
+        "flags",
+        "extraData"
+      ],
+      "type": "object"
+    },
+    "HookEventKind": {
+      "enum": [
+        "mouseDown",
+        "mouseUp",
+        "keyDown",
+        "keyUp",
+        "wheel"
+      ],
+      "type": "string"
+    },
+    "HookStatus": {
+      "enum": [
+        "normal",
+        "permissionLimited",
+        "reconnecting",
+        "failed"
+      ],
+      "type": "string"
+    },
+    "HotkeyCombo": {
+      "additionalProperties": false,
+      "properties": {
+        "alt": {
+          "type": "boolean"
+        },
+        "ctrl": {
+          "type": "boolean"
+        },
+        "key": {
+          "$ref": "#/definitions/KeyRef"
+        },
+        "shift": {
+          "type": "boolean"
+        },
+        "win": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "ctrl",
+        "alt",
+        "shift",
+        "win",
+        "key"
+      ],
+      "type": "object"
+    },
+    "HotkeySettings": {
+      "properties": {
+        "directProfiles": {
+          "items": {
+            "anyOf": [
+              {
+                "$ref": "#/definitions/HotkeyCombo"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "type": "array"
+        },
+        "emergencyStop": {
+          "$ref": "#/definitions/HotkeyCombo"
+        },
+        "masterToggle": {
+          "$ref": "#/definitions/HotkeyCombo"
+        },
+        "nextProfile": {
+          "$ref": "#/definitions/HotkeyCombo"
+        },
+        "prevProfile": {
+          "$ref": "#/definitions/HotkeyCombo"
+        }
+      },
+      "required": [
+        "prevProfile",
+        "nextProfile",
+        "directProfiles",
+        "masterToggle",
+        "emergencyStop"
+      ],
+      "type": "object"
+    },
+    "IdArgs": {
+      "additionalProperties": false,
+      "description": "只含 `id: string` 的通用入参（`get_macro` / `delete_macro` 以外的纯 id 命令共用，避免重复类型）。",
+      "properties": {
+        "id": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "id"
+      ],
+      "type": "object"
+    },
+    "ImportPreviewDto": {
+      "properties": {
+        "bindingCount": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "diagnostics": {
+          "items": {
+            "$ref": "#/definitions/Diagnostic"
+          },
+          "type": "array"
+        },
+        "duplicateMacroCount": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "exportedAt": {
+          "type": "string"
+        },
+        "macroCount": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "macroNames": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "missingMacroRefs": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "previewToken": {
+          "type": "string"
+        },
+        "profileCount": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "profiles": {
+          "items": {
+            "$ref": "#/definitions/ImportPreviewProfileDto"
+          },
+          "type": "array"
+        },
+        "resolvableExternalMacroRefs": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "previewToken",
+        "exportedAt",
+        "macroCount",
+        "profileCount",
+        "bindingCount",
+        "duplicateMacroCount",
+        "profiles",
+        "macroNames",
+        "missingMacroRefs",
+        "resolvableExternalMacroRefs",
+        "diagnostics"
+      ],
+      "type": "object"
+    },
+    "ImportPreviewProfileDto": {
+      "properties": {
+        "bindingCount": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "id": {
+          "type": "string"
+        },
+        "name": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "id",
+        "name",
+        "bindingCount"
+      ],
+      "type": "object"
+    },
+    "ImportResolutionDto": {
+      "properties": {
+        "includeReferencedMacros": {
+          "default": false,
+          "description": "是否连带导入/关联包内引用的外部宏（默认 `false`）。",
+          "type": "boolean"
+        },
+        "regenerateIds": {
+          "default": true,
+          "description": "默认 `true`：为导入宏与方案生成新 ID 合并（绝不覆盖现有同名方案）。",
+          "type": "boolean"
+        },
+        "switchToImportedProfile": {
+          "default": false,
+          "description": "导入完成后是否切换激活到首个导入方案（PRD 13.3：默认 `false`，不自动切换）。",
+          "type": "boolean"
+        }
+      },
+      "type": "object"
+    },
+    "InputAction": {
+      "description": "引擎发往 `InputSink` 的原子输入动作（PRD 7.2：`key_tap`/`mouse_click` 由引擎展开为可中断子步骤；\n滚轮 `clicks` 单位是滚轮格数，后端乘 `WHEEL_DELTA=120`；`type_text` 按 Unicode 字符拆为 `TypeChar`）。",
+      "oneOf": [
+        {
+          "additionalProperties": false,
+          "properties": {
+            "key": {
+              "$ref": "#/definitions/KeyRef"
+            },
+            "type": {
+              "const": "key_down",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "key"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "key": {
+              "$ref": "#/definitions/KeyRef"
+            },
+            "type": {
+              "const": "key_up",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "key"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "button": {
+              "$ref": "#/definitions/MacroMouseButton"
+            },
+            "type": {
+              "const": "mouse_down",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "button"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "button": {
+              "$ref": "#/definitions/MacroMouseButton"
+            },
+            "type": {
+              "const": "mouse_up",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "button"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "dx": {
+              "format": "int32",
+              "type": "integer"
+            },
+            "dy": {
+              "format": "int32",
+              "type": "integer"
+            },
+            "type": {
+              "const": "mouse_move_relative",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "dx",
+            "dy"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "space": {
+              "$ref": "#/definitions/CoordSpace"
+            },
+            "type": {
+              "const": "mouse_move_absolute",
+              "type": "string"
+            },
+            "x": {
+              "format": "double",
+              "type": "number"
+            },
+            "y": {
+              "format": "double",
+              "type": "number"
+            }
+          },
+          "required": [
+            "type",
+            "x",
+            "y",
+            "space"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "clicks": {
+              "format": "int32",
+              "type": "integer"
+            },
+            "type": {
+              "const": "mouse_wheel_vertical",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "clicks"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "clicks": {
+              "format": "int32",
+              "type": "integer"
+            },
+            "type": {
+              "const": "mouse_wheel_horizontal",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "clicks"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "ch": {
+              "maxLength": 1,
+              "minLength": 1,
+              "type": "string"
+            },
+            "type": {
+              "const": "type_char",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "ch"
+          ],
+          "type": "object"
+        }
+      ]
+    },
+    "IrNode": {
+      "oneOf": [
+        {
+          "additionalProperties": false,
+          "properties": {
+            "steps": {
+              "items": {
+                "$ref": "#/definitions/IrNode"
+              },
+              "type": "array"
+            },
+            "type": {
+              "const": "sequence",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "steps"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "key": {
+              "$ref": "#/definitions/KeyRef"
+            },
+            "type": {
+              "const": "key_down",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "key"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "key": {
+              "$ref": "#/definitions/KeyRef"
+            },
+            "type": {
+              "const": "key_up",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "key"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "holdMs": {
+              "format": "uint32",
+              "minimum": 0,
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
+            "key": {
+              "$ref": "#/definitions/KeyRef"
+            },
+            "type": {
+              "const": "key_tap",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "key"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "text": {
+              "type": "string"
+            },
+            "type": {
+              "const": "type_text",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "text"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "button": {
+              "$ref": "#/definitions/MacroMouseButton"
+            },
+            "type": {
+              "const": "mouse_down",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "button"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "button": {
+              "$ref": "#/definitions/MacroMouseButton"
+            },
+            "type": {
+              "const": "mouse_up",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "button"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "button": {
+              "$ref": "#/definitions/MacroMouseButton"
+            },
+            "holdMs": {
+              "format": "uint32",
+              "minimum": 0,
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
+            "type": {
+              "const": "mouse_click",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "button"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "dx": {
+              "format": "int32",
+              "type": "integer"
+            },
+            "dy": {
+              "format": "int32",
+              "type": "integer"
+            },
+            "type": {
+              "const": "mouse_move_relative",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "dx",
+            "dy"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "space": {
+              "$ref": "#/definitions/CoordSpace"
+            },
+            "type": {
+              "const": "mouse_move_absolute",
+              "type": "string"
+            },
+            "x": {
+              "format": "double",
+              "type": "number"
+            },
+            "y": {
+              "format": "double",
+              "type": "number"
+            }
+          },
+          "required": [
+            "type",
+            "x",
+            "y",
+            "space"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "clicks": {
+              "format": "int32",
+              "type": "integer"
+            },
+            "type": {
+              "const": "mouse_wheel_vertical",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "clicks"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "clicks": {
+              "format": "int32",
+              "type": "integer"
+            },
+            "type": {
+              "const": "mouse_wheel_horizontal",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "clicks"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "ms": {
+              "format": "uint32",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "type": {
+              "const": "delay_ms",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "ms"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "maxMs": {
+              "format": "uint32",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "minMs": {
+              "format": "uint32",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "type": {
+              "const": "random_delay_ms",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "minMs",
+            "maxMs"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "count": {
+              "format": "uint32",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "steps": {
+              "items": {
+                "$ref": "#/definitions/IrNode"
+              },
+              "type": "array"
+            },
+            "type": {
+              "const": "repeat_times",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "count",
+            "steps"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "type": {
+              "const": "release_modifiers",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type"
+          ],
+          "type": "object"
+        }
+      ]
+    },
+    "IrProgram": {
+      "additionalProperties": false,
+      "properties": {
+        "irVersion": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "root": {
+          "$ref": "#/definitions/IrNode"
+        }
+      },
+      "required": [
+        "irVersion",
+        "root"
+      ],
+      "type": "object"
+    },
+    "KeyRef": {
+      "oneOf": [
+        {
+          "additionalProperties": false,
+          "properties": {
+            "kind": {
+              "const": "named",
+              "type": "string"
+            },
+            "name": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "name"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "code": {
+              "format": "uint16",
+              "maximum": 65535,
+              "minimum": 0,
+              "type": "integer"
+            },
+            "kind": {
+              "const": "virtualKey",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "code"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "code": {
+              "format": "uint16",
+              "maximum": 65535,
+              "minimum": 0,
+              "type": "integer"
+            },
+            "extended": {
+              "type": "boolean"
+            },
+            "kind": {
+              "const": "scanCode",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "code",
+            "extended"
+          ],
+          "type": "object"
+        }
+      ]
+    },
+    "KeyboardMode": {
+      "enum": [
+        "virtualKey",
+        "scanCode"
+      ],
+      "type": "string"
+    },
+    "LogEntryDto": {
+      "properties": {
+        "code": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "level": {
+          "$ref": "#/definitions/LogLevel"
+        },
+        "message": {
+          "type": "string"
+        },
+        "seq": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "timestamp": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "seq",
+        "timestamp",
+        "level",
+        "message"
+      ],
+      "type": "object"
+    },
+    "LogLevel": {
+      "enum": [
+        "error",
+        "warning",
+        "info",
+        "debug"
+      ],
+      "type": "string"
+    },
+    "LogsBatchEvent": {
+      "description": "`engine://logs` 负载：最多每 200ms 或累计 50 条推送一批。",
+      "properties": {
+        "entries": {
+          "items": {
+            "$ref": "#/definitions/LogEntryDto"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "entries"
+      ],
+      "type": "object"
+    },
+    "MacroDefaults": {
+      "properties": {
+        "clickHoldMs": {
+          "default": 10,
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "type": "object"
+    },
+    "MacroDefinition": {
+      "properties": {
+        "defaults": {
+          "$ref": "#/definitions/MacroDefaults"
+        },
+        "id": {
+          "type": "string"
+        },
+        "irVersion": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "name": {
+          "type": "string"
+        },
+        "notes": {
+          "type": "string"
+        },
+        "origin": {
+          "$ref": "#/definitions/OriginMetadata"
+        },
+        "program": {
+          "$ref": "#/definitions/IrProgram"
+        },
+        "revision": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "sourceText": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "triggerHint": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/TriggerHint"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        }
+      },
+      "required": [
+        "id",
+        "name",
+        "notes",
+        "revision",
+        "irVersion",
+        "origin",
+        "defaults",
+        "program"
+      ],
+      "type": "object"
+    },
+    "MacroDetailDto": {
+      "properties": {
+        "defaults": {
+          "$ref": "#/definitions/MacroDefaults"
+        },
+        "id": {
+          "type": "string"
+        },
+        "irVersion": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "name": {
+          "type": "string"
+        },
+        "nodeCount": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "notes": {
+          "type": "string"
+        },
+        "origin": {
+          "$ref": "#/definitions/OriginMetadata"
+        },
+        "program": {
+          "$ref": "#/definitions/IrProgram"
+        },
+        "referenceCount": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "referencingProfileNames": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "revision": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "sourceText": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "triggerHint": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/TriggerHint"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "required": [
+        "id",
+        "name",
+        "notes",
+        "revision",
+        "irVersion",
+        "origin",
+        "defaults",
+        "program",
+        "referenceCount",
+        "referencingProfileNames",
+        "nodeCount"
+      ],
+      "type": "object"
+    },
+    "MacroMouseButton": {
+      "enum": [
+        "Left",
+        "Middle",
+        "Right",
+        "X1",
+        "X2"
+      ],
+      "type": "string"
+    },
+    "MacroSourceKind": {
+      "enum": [
+        "xmbc",
+        "ghubLua",
+        "manual"
+      ],
+      "type": "string"
+    },
+    "MacroSummaryDto": {
+      "properties": {
+        "adapterId": {
+          "type": "string"
+        },
+        "id": {
+          "type": "string"
+        },
+        "irVersion": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "name": {
+          "type": "string"
+        },
+        "nodeCount": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "notes": {
+          "type": "string"
+        },
+        "referenceCount": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "revision": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "sourceKind": {
+          "$ref": "#/definitions/MacroSourceKind"
+        },
+        "triggerHint": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/TriggerHint"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "required": [
+        "id",
+        "name",
+        "notes",
+        "revision",
+        "irVersion",
+        "sourceKind",
+        "adapterId",
+        "nodeCount",
+        "referenceCount"
+      ],
+      "type": "object"
+    },
+    "NoArgs": {
+      "additionalProperties": false,
+      "description": "无参数命令的入参（JSON `{}`）。",
+      "type": "object"
+    },
+    "OriginMetadata": {
+      "properties": {
+        "adapterId": {
+          "type": "string"
+        },
+        "adapterVersion": {
+          "type": "string"
+        },
+        "downgradeNotes": {
+          "default": [],
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "ghubActionMap": {
+          "items": {
+            "$ref": "#/definitions/MacroMouseButton"
+          },
+          "type": [
+            "array",
+            "null"
+          ]
+        },
+        "importedAt": {
+          "type": "string"
+        },
+        "sourceApp": {
+          "default": null,
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "sourceAppVersion": {
+          "default": null,
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "sourceHash": {
+          "type": "string"
+        },
+        "sourceKind": {
+          "$ref": "#/definitions/MacroSourceKind"
+        }
+      },
+      "required": [
+        "adapterId",
+        "adapterVersion",
+        "sourceKind",
+        "sourceHash",
+        "importedAt"
+      ],
+      "type": "object"
+    },
+    "ParseOptions": {
+      "additionalProperties": false,
+      "properties": {
+        "appliedFixes": {
+          "default": [],
+          "description": "用户在预览报告上主动点击 SuggestedFix 后重新解析时传入（PRD 15.3 Tab A）。",
+          "items": {
+            "$ref": "#/definitions/AppliedFix"
+          },
+          "type": "array"
+        },
+        "clickHoldMs": {
+          "default": 10,
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "ghubActionButtonMap": {
+          "description": "罗技动作按钮编号 1..=5 映射覆盖（默认 `None` 使用官方动作表，PRD 9.2）。",
+          "items": {
+            "$ref": "#/definitions/MacroMouseButton"
+          },
+          "type": [
+            "array",
+            "null"
+          ]
+        },
+        "ignorePeripheralEffects": {
+          "default": false,
+          "description": "用户显式勾选“忽略灯效/LCD 指令并继续”（PRD 9.7，默认 `false`）。",
+          "type": "boolean"
+        },
+        "requestId": {
+          "description": "长耗时取消请求 ID（PRD 16.1）。",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "trimWhitespace": {
+          "default": false,
+          "description": "“去除首尾空白”复选框（PRD 8.1，默认 `false`；默认仅忽略首尾 `\\r`/`\\n` 换行，普通空格保留）。",
+          "type": "boolean"
+        }
+      },
+      "type": "object"
+    },
+    "ParseOutcome": {
+      "properties": {
+        "adapterId": {
+          "type": "string"
+        },
+        "adapterVersion": {
+          "type": "string"
+        },
+        "candidates": {
+          "items": {
+            "$ref": "#/definitions/ParsedMacroCandidate"
+          },
+          "type": "array"
+        },
+        "diagnostics": {
+          "items": {
+            "$ref": "#/definitions/Diagnostic"
+          },
+          "type": "array"
+        },
+        "enablePrimaryMouseButtonEvents": {
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "skippedBranches": {
+          "default": [],
+          "items": {
+            "$ref": "#/definitions/SkippedBranch"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "adapterId",
+        "adapterVersion",
+        "candidates",
+        "diagnostics"
+      ],
+      "type": "object"
+    },
+    "ParseSourceArgs": {
+      "additionalProperties": false,
+      "properties": {
+        "adapterId": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "input": {
+          "$ref": "#/definitions/SourceInput"
+        },
+        "options": {
+          "$ref": "#/definitions/ParseOptions"
+        }
+      },
+      "required": [
+        "input",
+        "options"
+      ],
+      "type": "object"
+    },
+    "ParsedMacroCandidate": {
+      "properties": {
+        "candidateKey": {
+          "type": "string"
+        },
+        "defaultBindingSuggestion": {
+          "$ref": "#/definitions/BindingDefaults"
+        },
+        "diagnostics": {
+          "items": {
+            "$ref": "#/definitions/Diagnostic"
+          },
+          "type": "array"
+        },
+        "downgradeNotes": {
+          "default": [],
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "estimatedLeafActions": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "previewSteps": {
+          "items": {
+            "$ref": "#/definitions/StepSummary"
+          },
+          "type": "array"
+        },
+        "program": {
+          "$ref": "#/definitions/IrProgram"
+        },
+        "suggestBlockOriginal": {
+          "default": false,
+          "description": "Lua `CancelDefaultEvent()` 解析结果（PRD 5.1 / 9.7）。",
+          "type": "boolean"
+        },
+        "suggestedName": {
+          "type": "string"
+        },
+        "triggerHint": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/TriggerHint"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "xmbcPreview": {
+          "$ref": "#/definitions/ExportPreviewStatus"
+        }
+      },
+      "required": [
+        "candidateKey",
+        "suggestedName",
+        "defaultBindingSuggestion",
+        "program",
+        "previewSteps",
+        "estimatedLeafActions",
+        "xmbcPreview",
+        "diagnostics"
+      ],
+      "type": "object"
+    },
+    "PathArgs": {
+      "additionalProperties": false,
+      "properties": {
+        "path": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "path"
+      ],
+      "type": "object"
+    },
+    "PhysicalMouseButton": {
+      "description": "物理鼠标键（用于触发器、钩子事件），与动作鼠标键 `MacroMouseButton` 类型分离。",
+      "enum": [
+        "Left",
+        "Middle",
+        "Right",
+        "X1",
+        "X2"
+      ],
+      "type": "string"
+    },
+    "PlaybackMode": {
+      "enum": [
+        "onPress",
+        "holdRepeat",
+        "toggle",
+        "pressReleasePair"
+      ],
+      "type": "string"
+    },
+    "PrecisionMode": {
+      "enum": [
+        "balanced",
+        "extreme"
+      ],
+      "type": "string"
+    },
+    "Profile": {
+      "properties": {
+        "bindings": {
+          "items": {
+            "$ref": "#/definitions/Binding"
+          },
+          "type": "array"
+        },
+        "createdAt": {
+          "type": "string"
+        },
+        "id": {
+          "type": "string"
+        },
+        "name": {
+          "type": "string"
+        },
+        "notes": {
+          "type": "string"
+        },
+        "order": {
+          "format": "int32",
+          "type": "integer"
+        },
+        "updatedAt": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "id",
+        "name",
+        "notes",
+        "order",
+        "bindings",
+        "createdAt",
+        "updatedAt"
+      ],
+      "type": "object"
+    },
+    "ProfileChangedEvent": {
+      "description": "`engine://profile-changed` 负载：PRD 16.3 `{ profileId, name, generation, source }`。",
+      "properties": {
+        "generation": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "name": {
+          "type": "string"
+        },
+        "profileId": {
+          "type": "string"
+        },
+        "source": {
+          "$ref": "#/definitions/ProfileSwitchSource"
+        }
+      },
+      "required": [
+        "profileId",
+        "name",
+        "generation",
+        "source"
+      ],
+      "type": "object"
+    },
+    "ProfileSwitchSource": {
+      "enum": [
+        "hotkey",
+        "tray",
+        "ui",
+        "startup"
+      ],
+      "type": "string"
+    },
+    "ProfilesStateDto": {
+      "properties": {
+        "activeProfileId": {
+          "type": "string"
+        },
+        "masterEnabled": {
+          "type": "boolean"
+        },
+        "profiles": {
+          "items": {
+            "$ref": "#/definitions/Profile"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "profiles",
+        "activeProfileId",
+        "masterEnabled"
+      ],
+      "type": "object"
+    },
+    "RecompileMacroFromXmbcArgs": {
+      "additionalProperties": false,
+      "properties": {
+        "id": {
+          "type": "string"
+        },
+        "source": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "id",
+        "source"
+      ],
+      "type": "object"
+    },
+    "RemoveBindingArgs": {
+      "additionalProperties": false,
+      "properties": {
+        "bindingId": {
+          "type": "string"
+        },
+        "profileId": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "profileId",
+        "bindingId"
+      ],
+      "type": "object"
+    },
+    "RenameMacroArgs": {
+      "additionalProperties": false,
+      "properties": {
+        "id": {
+          "type": "string"
+        },
+        "name": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "id",
+        "name"
+      ],
+      "type": "object"
+    },
+    "RenameProfileArgs": {
+      "additionalProperties": false,
+      "properties": {
+        "id": {
+          "type": "string"
+        },
+        "name": {
+          "type": "string"
+        },
+        "notes": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "id",
+        "name",
+        "notes"
+      ],
+      "type": "object"
+    },
+    "ReorderProfilesArgs": {
+      "additionalProperties": false,
+      "properties": {
+        "orderedIds": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "orderedIds"
+      ],
+      "type": "object"
+    },
+    "RetriggerPolicy": {
+      "enum": [
+        "ignoreIfRunning",
+        "restart"
+      ],
+      "type": "string"
+    },
+    "RunningTaskDto": {
+      "properties": {
+        "elapsedMs": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "isLiveTest": {
+          "type": "boolean"
+        },
+        "macroId": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "macroName": {
+          "type": "string"
+        },
+        "mode": {
+          "$ref": "#/definitions/PlaybackMode"
+        },
+        "profileId": {
+          "type": "string"
+        },
+        "profileName": {
+          "type": "string"
+        },
+        "roundCount": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "state": {
+          "$ref": "#/definitions/TaskRunState"
+        },
+        "stepCount": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "taskId": {
+          "type": "string"
+        },
+        "trigger": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/TriggerSpec"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "required": [
+        "taskId",
+        "macroName",
+        "profileId",
+        "profileName",
+        "mode",
+        "elapsedMs",
+        "roundCount",
+        "stepCount",
+        "state",
+        "isLiveTest"
+      ],
+      "type": "object"
+    },
+    "SaveCandidateItem": {
+      "properties": {
+        "candidateKey": {
+          "type": "string"
+        },
+        "name": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "candidateKey"
+      ],
+      "type": "object"
+    },
+    "SaveCandidateRequest": {
+      "description": "PRD 16.2 单条候选事务性导入（与 `-> MacroDetailDto` 签名对应）。",
+      "properties": {
+        "adapterId": {
+          "type": "string"
+        },
+        "input": {
+          "$ref": "#/definitions/SourceInput"
+        },
+        "item": {
+          "$ref": "#/definitions/SaveCandidateItem"
+        },
+        "options": {
+          "$ref": "#/definitions/ParseOptions"
+        }
+      },
+      "required": [
+        "input",
+        "adapterId",
+        "options",
+        "item"
+      ],
+      "type": "object"
+    },
+    "SaveCandidatesRequest": {
+      "description": "PRD 16.2 注释所述“批量勾选候选一次传多条事务性导入”的补充请求（见 ADR 0002），返回 `Vec<MacroDetailDto>`。",
+      "properties": {
+        "adapterId": {
+          "type": "string"
+        },
+        "input": {
+          "$ref": "#/definitions/SourceInput"
+        },
+        "items": {
+          "items": {
+            "$ref": "#/definitions/SaveCandidateItem"
+          },
+          "type": "array"
+        },
+        "options": {
+          "$ref": "#/definitions/ParseOptions"
+        }
+      },
+      "required": [
+        "input",
+        "adapterId",
+        "options",
+        "items"
+      ],
+      "type": "object"
+    },
+    "SaveMacroCandidateArgs": {
+      "additionalProperties": false,
+      "properties": {
+        "req": {
+          "$ref": "#/definitions/SaveCandidateRequest"
+        }
+      },
+      "required": [
+        "req"
+      ],
+      "type": "object"
+    },
+    "SaveMacroCandidatesArgs": {
+      "additionalProperties": false,
+      "properties": {
+        "req": {
+          "$ref": "#/definitions/SaveCandidatesRequest"
+        }
+      },
+      "required": [
+        "req"
+      ],
+      "type": "object"
+    },
+    "SelfTestEvent": {
+      "description": "`engine://self-test` 负载：仅自检会话开启期间推送离散事件（绝不含鼠标移动）。",
+      "properties": {
+        "button": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/PhysicalMouseButton"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "isInjected": {
+          "type": "boolean"
+        },
+        "isSelfInjected": {
+          "type": "boolean"
+        },
+        "key": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/KeyRef"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "kind": {
+          "$ref": "#/definitions/SelfTestEventKind"
+        },
+        "summary": {
+          "type": "string"
+        },
+        "timestampMicros": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "vk": {
+          "format": "uint16",
+          "maximum": 65535,
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "wouldTrigger": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "timestampMicros",
+        "kind",
+        "isInjected",
+        "isSelfInjected",
+        "wouldTrigger",
+        "summary"
+      ],
+      "type": "object"
+    },
+    "SelfTestEventKind": {
+      "enum": [
+        "mouseDown",
+        "mouseUp",
+        "keyDown",
+        "keyUp"
+      ],
+      "type": "string"
+    },
+    "SetMasterEnabledArgs": {
+      "additionalProperties": false,
+      "properties": {
+        "enabled": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "enabled"
+      ],
+      "type": "object"
+    },
+    "Severity": {
+      "enum": [
+        "error",
+        "warning",
+        "info"
+      ],
+      "type": "string"
+    },
+    "SkippedBranch": {
+      "properties": {
+        "candidateKey": {
+          "type": "string"
+        },
+        "reason": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "candidateKey",
+        "reason"
+      ],
+      "type": "object"
+    },
+    "SourceInput": {
+      "properties": {
+        "declaredSourceApp": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "declaredSourceVersion": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "fileName": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "text": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "text"
+      ],
+      "type": "object"
+    },
+    "SourceSpan": {
+      "description": "源码区间：`start_byte`/`end_byte` 为 0-based UTF-8 字节半开区间 `[start, end)`；\n`start_line`/`end_line` 与 `start_column`/`end_column` 为 1-based 行号与字符列号。",
+      "properties": {
+        "endByte": {
+          "format": "uint",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "endColumn": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "endLine": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "startByte": {
+          "format": "uint",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "startColumn": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "startLine": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "startByte",
+        "endByte",
+        "startLine",
+        "startColumn",
+        "endLine",
+        "endColumn"
+      ],
+      "type": "object"
+    },
+    "StepSummary": {
+      "properties": {
+        "depth": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "label": {
+          "type": "string"
+        },
+        "nodeKind": {
+          "type": "string"
+        },
+        "path": {
+          "type": "string"
+        },
+        "sourceLine": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "path",
+        "depth",
+        "label",
+        "nodeKind"
+      ],
+      "type": "object"
+    },
+    "StopTaskArgs": {
+      "additionalProperties": false,
+      "properties": {
+        "taskId": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "taskId"
+      ],
+      "type": "object"
+    },
+    "SuggestedFix": {
+      "properties": {
+        "kind": {
+          "$ref": "#/definitions/SuggestedFixKind"
+        },
+        "payload": true
+      },
+      "required": [
+        "kind",
+        "payload"
+      ],
+      "type": "object"
+    },
+    "SuggestedFixKind": {
+      "oneOf": [
+        {
+          "const": "extract_loop_body_as_hold_repeat",
+          "description": "提取循环体并设为 `holdRepeat` 播放模式（PRD 9.6）。",
+          "type": "string"
+        },
+        {
+          "const": "ignore_peripheral_effects",
+          "description": "忽略外设灯效/LCD 指令并继续编译（PRD 9.7）。",
+          "type": "string"
+        }
+      ]
+    },
+    "SwitchProfileRelativeArgs": {
+      "additionalProperties": false,
+      "properties": {
+        "delta": {
+          "format": "int32",
+          "type": "integer"
+        }
+      },
+      "required": [
+        "delta"
+      ],
+      "type": "object"
+    },
+    "TaskRunState": {
+      "enum": [
+        "running",
+        "stopping"
+      ],
+      "type": "string"
+    },
+    "TasksChangedEvent": {
+      "description": "`engine://tasks-changed` 负载：合并后以最多 10Hz 推送一次的聚合快照。",
+      "properties": {
+        "activeCount": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "maxConcurrentTasks": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "tasks": {
+          "items": {
+            "$ref": "#/definitions/RunningTaskDto"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "tasks",
+        "activeCount",
+        "maxConcurrentTasks"
+      ],
+      "type": "object"
+    },
+    "TestMacroLiveArgs": {
+      "additionalProperties": false,
+      "properties": {
+        "countdownMs": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "id": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "id",
+        "countdownMs"
+      ],
+      "type": "object"
+    },
+    "TestSessionDto": {
+      "properties": {
+        "countdownMs": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "macroId": {
+          "type": "string"
+        },
+        "message": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "sessionId": {
+          "type": "string"
+        },
+        "status": {
+          "$ref": "#/definitions/TestSessionStatus"
+        }
+      },
+      "required": [
+        "sessionId",
+        "macroId",
+        "countdownMs",
+        "status"
+      ],
+      "type": "object"
+    },
+    "TestSessionStatus": {
+      "enum": [
+        "countingDown",
+        "running",
+        "completed",
+        "cancelled",
+        "failed"
+      ],
+      "type": "string"
+    },
+    "TestSimulateMouseActionArgs": {
+      "additionalProperties": false,
+      "properties": {
+        "buttonNumber": {
+          "format": "uint8",
+          "maximum": 255,
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "buttonNumber"
+      ],
+      "type": "object"
+    },
+    "TriggerEventKind": {
+      "enum": [
+        "pressed",
+        "released"
+      ],
+      "type": "string"
+    },
+    "TriggerHint": {
+      "properties": {
+        "event": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/TriggerEventKind"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "mouseButton": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/PhysicalMouseButton"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "playbackMode": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/PlaybackMode"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "type": "object"
+    },
+    "TriggerSpec": {
+      "oneOf": [
+        {
+          "additionalProperties": false,
+          "properties": {
+            "button": {
+              "$ref": "#/definitions/PhysicalMouseButton"
+            },
+            "type": {
+              "const": "mouse_button",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "button"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "alt": {
+              "type": "boolean"
+            },
+            "ctrl": {
+              "type": "boolean"
+            },
+            "key": {
+              "$ref": "#/definitions/KeyRef"
+            },
+            "shift": {
+              "type": "boolean"
+            },
+            "type": {
+              "const": "keyboard_hotkey",
+              "type": "string"
+            },
+            "win": {
+              "type": "boolean"
+            }
+          },
+          "required": [
+            "type",
+            "ctrl",
+            "alt",
+            "shift",
+            "win",
+            "key"
+          ],
+          "type": "object"
+        }
+      ]
+    },
+    "UpdateSettingsArgs": {
+      "additionalProperties": false,
+      "properties": {
+        "patch": {
+          "$ref": "#/definitions/AppSettings"
+        }
+      },
+      "required": [
+        "patch"
+      ],
+      "type": "object"
+    },
+    "UpsertBindingArgs": {
+      "additionalProperties": false,
+      "properties": {
+        "binding": {
+          "$ref": "#/definitions/Binding"
+        },
+        "profileId": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "profileId",
+        "binding"
+      ],
+      "type": "object"
+    }
+  },
+  "properties": {
+    "commandContractMap": {
+      "$ref": "#/definitions/CommandContractMap"
+    },
+    "eventContractMap": {
+      "$ref": "#/definitions/EventContractMap"
+    }
+  },
+  "required": [
+    "commandContractMap",
+    "eventContractMap"
+  ],
+  "title": "MacroBridgeTypesIndex",
+  "type": "object"
+}

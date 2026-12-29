@@ -1,0 +1,16 @@
+[package]
+name = "source-ghub-lua"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+core-types = { path = "../core-types" }
+# 根 [workspace.dependencies] 已关闭 lua52/lua53/lua54/luau 默认特性，解析入口另用 LuaVersion::lua51() 双重锁定 Lua 5.1。
+full_moon.workspace = true
+
+# 阶段 1 Agent B 补充测试依赖时从根 [workspace.dependencies] 引入 proptest、serde_json。
