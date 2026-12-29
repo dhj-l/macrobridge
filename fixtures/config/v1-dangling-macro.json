@@ -1,0 +1,113 @@
+{
+  "schemaVersion": 1,
+  "activeProfileId": "p-default",
+  "masterEnabled": false,
+  "macros": {
+    "m-ok": {
+      "id": "m-ok",
+      "name": "存在的宏",
+      "notes": "",
+      "revision": 1,
+      "irVersion": 1,
+      "origin": {
+        "adapterId": "xmbc.simkeys",
+        "adapterVersion": "1.0.0",
+        "sourceKind": "xmbc",
+        "sourceApp": null,
+        "sourceAppVersion": null,
+        "sourceHash": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        "importedAt": "2026-12-29T08:00:00Z",
+        "downgradeNotes": []
+      },
+      "triggerHint": null,
+      "defaults": { "clickHoldMs": 10 },
+      "program": {
+        "irVersion": 1,
+        "root": { "type": "key_tap", "key": { "kind": "named", "name": "A" }, "holdMs": 10 }
+      }
+    }
+  },
+  "profiles": [
+    {
+      "id": "p-default",
+      "name": "默认方案",
+      "notes": "",
+      "order": 0,
+      "bindings": [
+        {
+          "id": "b-nonpair-dangling",
+          "trigger": { "type": "mouse_button", "button": "X1" },
+          "mode": "onPress",
+          "blockOriginal": true,
+          "retriggerPolicy": "ignoreIfRunning",
+          "repeatIntervalMs": 10,
+          "intervalIncludesBodyDelay": true,
+          "macroId": "missing-nonpair",
+          "onPressMacroId": null,
+          "onReleaseMacroId": null
+        },
+        {
+          "id": "b-pair-one-dangling",
+          "trigger": { "type": "mouse_button", "button": "X2" },
+          "mode": "pressReleasePair",
+          "blockOriginal": true,
+          "retriggerPolicy": "ignoreIfRunning",
+          "repeatIntervalMs": 10,
+          "intervalIncludesBodyDelay": true,
+          "macroId": null,
+          "onPressMacroId": "missing-pair-press",
+          "onReleaseMacroId": "m-ok"
+        },
+        {
+          "id": "b-pair-both-dangling",
+          "trigger": { "type": "mouse_button", "button": "Middle" },
+          "mode": "pressReleasePair",
+          "blockOriginal": true,
+          "retriggerPolicy": "ignoreIfRunning",
+          "repeatIntervalMs": 10,
+          "intervalIncludesBodyDelay": true,
+          "macroId": null,
+          "onPressMacroId": "missing-pair-a",
+          "onReleaseMacroId": "missing-pair-b"
+        },
+        {
+          "id": "b-valid-keep",
+          "trigger": { "type": "mouse_button", "button": "Left" },
+          "mode": "onPress",
+          "blockOriginal": false,
+          "retriggerPolicy": "ignoreIfRunning",
+          "repeatIntervalMs": 10,
+          "intervalIncludesBodyDelay": true,
+          "macroId": "m-ok",
+          "onPressMacroId": null,
+          "onReleaseMacroId": null
+        }
+      ],
+      "createdAt": "2026-12-29T08:00:00Z",
+      "updatedAt": "2026-12-29T08:00:00Z"
+    }
+  ],
+  "settings": {
+    "keyboardMode": "virtualKey",
+    "clickHoldMs": 10,
+    "maxConcurrentTasks": 8,
+    "maxInputEventsPerSecond": 2000,
+    "ignoreThirdPartyInjectedTriggers": false,
+    "precisionMode": "balanced",
+    "launchAtStartup": false,
+    "restoreMasterStateOnLaunch": false,
+    "hotkeys": {
+      "prevProfile": { "ctrl": true, "alt": true, "shift": false, "win": false, "key": { "kind": "named", "name": "P" } },
+      "nextProfile": { "ctrl": true, "alt": true, "shift": false, "win": false, "key": { "kind": "named", "name": "N" } },
+      "directProfiles": [
+        { "ctrl": true, "alt": true, "shift": false, "win": false, "key": { "kind": "named", "name": "1" } },
+        { "ctrl": true, "alt": true, "shift": false, "win": false, "key": { "kind": "named", "name": "2" } },
+        { "ctrl": true, "alt": true, "shift": false, "win": false, "key": { "kind": "named", "name": "3" } },
+        null, null, null, null, null, null
+      ],
+      "masterToggle": { "ctrl": true, "alt": true, "shift": false, "win": false, "key": { "kind": "named", "name": "M" } },
+      "emergencyStop": { "ctrl": true, "alt": true, "shift": true, "win": false, "key": { "kind": "named", "name": "F12" } }
+    },
+    "ghubActionButtonMap": [ "Left", "Middle", "Right", "X1", "X2" ]
+  }
+}

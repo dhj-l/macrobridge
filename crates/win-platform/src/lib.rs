@@ -11,9 +11,21 @@
 #![deny(unsafe_op_in_unsafe_fn)]
 
 pub mod channels;
+pub mod clock;
 pub mod coord;
+pub mod dpi;
+pub mod hook;
+pub mod hotkey;
+pub mod permissions;
 pub mod routing;
+pub mod send_input_backend;
+pub mod single_instance;
+pub mod suppression;
+pub mod timer;
 pub mod win32_info;
+
+mod win32;
+mod win_str;
 
 pub const EXTRA_INFO_MAGIC: u64 = core_types::SELF_INJECT_EXTRA_INFO_MAGIC;
 pub const WHEEL_DELTA: i32 = 120;

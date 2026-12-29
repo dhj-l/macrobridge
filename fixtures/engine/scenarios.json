@@ -12,7 +12,10 @@
           "bindings": [
             {
               "id": "b1",
-              "trigger": { "type": "mouse_button", "button": "X1" },
+              "trigger": {
+                "type": "mouse_button",
+                "button": "X1"
+              },
               "mode": "onPress",
               "blockOriginal": true,
               "retriggerPolicy": "ignoreIfRunning",
@@ -36,9 +39,18 @@
             "root": {
               "type": "sequence",
               "steps": [
-                { "type": "mouse_down", "button": "Left" },
-                { "type": "delay_ms", "ms": 10 },
-                { "type": "mouse_up", "button": "Left" }
+                {
+                  "type": "mouse_down",
+                  "button": "Left"
+                },
+                {
+                  "type": "delay_ms",
+                  "ms": 10
+                },
+                {
+                  "type": "mouse_up",
+                  "button": "Left"
+                }
               ]
             }
           }
@@ -49,25 +61,50 @@
       "startTimeMs": 0
     },
     "steps": [
-      { "op": "hook", "event": { "kind": "mouseDown", "mouseButton": "X1" } },
       {
-        "op": "assert",
-        "expect": {
-          "actionsSinceLastAssert": [
-            { "type": "mouse_down", "button": "Left" }
-          ],
-          "activeTaskCount": 1,
-          "heldMouseButtons": [ "Left" ]
+        "op": "hook",
+        "event": {
+          "kind": "mouseDown",
+          "mouseButton": "X1"
         }
       },
-      { "op": "advanceMs", "ms": 5 },
-      { "op": "assert", "expect": { "actionsSinceLastAssert": [] } },
-      { "op": "advanceMs", "ms": 5 },
       {
         "op": "assert",
         "expect": {
           "actionsSinceLastAssert": [
-            { "type": "mouse_up", "button": "Left" }
+            {
+              "type": "mouse_down",
+              "button": "Left"
+            }
+          ],
+          "activeTaskCount": 1,
+          "heldMouseButtons": [
+            "Left"
+          ]
+        }
+      },
+      {
+        "op": "advanceMs",
+        "ms": 5
+      },
+      {
+        "op": "assert",
+        "expect": {
+          "actionsSinceLastAssert": []
+        }
+      },
+      {
+        "op": "advanceMs",
+        "ms": 5
+      },
+      {
+        "op": "assert",
+        "expect": {
+          "actionsSinceLastAssert": [
+            {
+              "type": "mouse_up",
+              "button": "Left"
+            }
           ],
           "activeTaskCount": 0,
           "heldMouseButtons": [],
@@ -89,7 +126,10 @@
           "bindings": [
             {
               "id": "b1",
-              "trigger": { "type": "mouse_button", "button": "X1" },
+              "trigger": {
+                "type": "mouse_button",
+                "button": "X1"
+              },
               "mode": "holdRepeat",
               "blockOriginal": true,
               "retriggerPolicy": "ignoreIfRunning",
@@ -113,9 +153,18 @@
             "root": {
               "type": "sequence",
               "steps": [
-                { "type": "mouse_down", "button": "Left" },
-                { "type": "delay_ms", "ms": 2000 },
-                { "type": "mouse_up", "button": "Left" }
+                {
+                  "type": "mouse_down",
+                  "button": "Left"
+                },
+                {
+                  "type": "delay_ms",
+                  "ms": 2000
+                },
+                {
+                  "type": "mouse_up",
+                  "button": "Left"
+                }
               ]
             }
           }
@@ -126,27 +175,3004 @@
       "startTimeMs": 0
     },
     "steps": [
-      { "op": "hook", "event": { "kind": "mouseDown", "mouseButton": "X1" } },
+      {
+        "op": "hook",
+        "event": {
+          "kind": "mouseDown",
+          "mouseButton": "X1"
+        }
+      },
       {
         "op": "assert",
         "expect": {
           "actionsSinceLastAssert": [
-            { "type": "mouse_down", "button": "Left" }
+            {
+              "type": "mouse_down",
+              "button": "Left"
+            }
           ],
           "activeTaskCount": 1
         }
       },
-      { "op": "advanceMs", "ms": 1000 },
-      { "op": "assert", "expect": { "actionsSinceLastAssert": [] } },
-      { "op": "hook", "event": { "kind": "mouseUp", "mouseButton": "X1" } },
+      {
+        "op": "advanceMs",
+        "ms": 1000
+      },
+      {
+        "op": "assert",
+        "expect": {
+          "actionsSinceLastAssert": []
+        }
+      },
+      {
+        "op": "hook",
+        "event": {
+          "kind": "mouseUp",
+          "mouseButton": "X1"
+        }
+      },
       {
         "op": "assert",
         "expect": {
           "actionsSinceLastAssert": [
-            { "type": "mouse_up", "button": "Left" }
+            {
+              "type": "mouse_up",
+              "button": "Left"
+            }
           ],
           "activeTaskCount": 0,
           "heldMouseButtons": []
+        }
+      }
+    ]
+  },
+  {
+    "id": "engine-onpress-auto-release-unclosed-on-finish",
+    "description": "onPress 自然结束时释放 mouse_up 并逆序兜底释放未闭合 LCTRL",
+    "setup": {
+      "profiles": [
+        {
+          "id": "p1",
+          "name": "默认方案",
+          "notes": "",
+          "order": 0,
+          "bindings": [
+            {
+              "id": "b1",
+              "trigger": {
+                "type": "mouse_button",
+                "button": "X1"
+              },
+              "mode": "onPress",
+              "blockOriginal": true,
+              "retriggerPolicy": "ignoreIfRunning",
+              "repeatIntervalMs": 10,
+              "intervalIncludesBodyDelay": true,
+              "macroId": "m1",
+              "onPressMacroId": null,
+              "onReleaseMacroId": null
+            }
+          ],
+          "createdAt": "2026-12-29T00:00:00Z",
+          "updatedAt": "2026-12-29T00:00:00Z"
+        }
+      ],
+      "activeProfileId": "p1",
+      "macros": [
+        {
+          "id": "m1",
+          "ir": {
+            "irVersion": 1,
+            "root": {
+              "type": "sequence",
+              "steps": [
+                {
+                  "type": "key_down",
+                  "key": {
+                    "kind": "named",
+                    "name": "LCTRL"
+                  }
+                },
+                {
+                  "type": "mouse_click",
+                  "button": "Left",
+                  "holdMs": 10
+                }
+              ]
+            }
+          }
+        }
+      ],
+      "masterEnabled": true,
+      "rngSeed": 1,
+      "startTimeMs": 0
+    },
+    "steps": [
+      {
+        "op": "hook",
+        "event": {
+          "kind": "mouseDown",
+          "mouseButton": "X1"
+        }
+      },
+      {
+        "op": "assert",
+        "expect": {
+          "actionsSinceLastAssert": [
+            {
+              "type": "key_down",
+              "key": {
+                "kind": "named",
+                "name": "LCTRL"
+              }
+            },
+            {
+              "type": "mouse_down",
+              "button": "Left"
+            }
+          ],
+          "heldKeys": [
+            "LCTRL"
+          ],
+          "heldMouseButtons": [
+            "Left"
+          ],
+          "activeTaskCount": 1
+        }
+      },
+      {
+        "op": "advanceMs",
+        "ms": 10
+      },
+      {
+        "op": "assert",
+        "expect": {
+          "actionsSinceLastAssert": [
+            {
+              "type": "mouse_up",
+              "button": "Left"
+            },
+            {
+              "type": "key_up",
+              "key": {
+                "kind": "named",
+                "name": "LCTRL"
+              }
+            }
+          ],
+          "heldKeys": [],
+          "heldMouseButtons": [],
+          "activeTaskCount": 0
+        }
+      }
+    ]
+  },
+  {
+    "id": "engine-onpress-ignore-if-running",
+    "description": "onPress IgnoreIfRunning：运行中再次按下被忽略",
+    "setup": {
+      "profiles": [
+        {
+          "id": "p1",
+          "name": "默认方案",
+          "notes": "",
+          "order": 0,
+          "bindings": [
+            {
+              "id": "b1",
+              "trigger": {
+                "type": "mouse_button",
+                "button": "X1"
+              },
+              "mode": "onPress",
+              "blockOriginal": true,
+              "retriggerPolicy": "ignoreIfRunning",
+              "repeatIntervalMs": 10,
+              "intervalIncludesBodyDelay": true,
+              "macroId": "m1",
+              "onPressMacroId": null,
+              "onReleaseMacroId": null
+            }
+          ],
+          "createdAt": "2026-12-29T00:00:00Z",
+          "updatedAt": "2026-12-29T00:00:00Z"
+        }
+      ],
+      "activeProfileId": "p1",
+      "macros": [
+        {
+          "id": "m1",
+          "ir": {
+            "irVersion": 1,
+            "root": {
+              "type": "sequence",
+              "steps": [
+                {
+                  "type": "mouse_down",
+                  "button": "Left"
+                },
+                {
+                  "type": "delay_ms",
+                  "ms": 50
+                },
+                {
+                  "type": "mouse_up",
+                  "button": "Left"
+                }
+              ]
+            }
+          }
+        }
+      ],
+      "masterEnabled": true,
+      "rngSeed": 1,
+      "startTimeMs": 0
+    },
+    "steps": [
+      {
+        "op": "hook",
+        "event": {
+          "kind": "mouseDown",
+          "mouseButton": "X1"
+        }
+      },
+      {
+        "op": "assert",
+        "expect": {
+          "actionsSinceLastAssert": [
+            {
+              "type": "mouse_down",
+              "button": "Left"
+            }
+          ],
+          "activeTaskCount": 1
+        }
+      },
+      {
+        "op": "hook",
+        "event": {
+          "kind": "mouseUp",
+          "mouseButton": "X1"
+        }
+      },
+      {
+        "op": "assert",
+        "expect": {
+          "actionsSinceLastAssert": [],
+          "activeTaskCount": 1
+        }
+      },
+      {
+        "op": "hook",
+        "event": {
+          "kind": "mouseDown",
+          "mouseButton": "X1"
+        }
+      },
+      {
+        "op": "assert",
+        "expect": {
+          "actionsSinceLastAssert": [],
+          "activeTaskCount": 1
+        }
+      },
+      {
+        "op": "advanceMs",
+        "ms": 50
+      },
+      {
+        "op": "assert",
+        "expect": {
+          "actionsSinceLastAssert": [
+            {
+              "type": "mouse_up",
+              "button": "Left"
+            }
+          ],
+          "activeTaskCount": 0
+        }
+      }
+    ]
+  },
+  {
+    "id": "engine-holdrepeat-cross-round-ledger-hold-and-dedup",
+    "description": "holdRepeat 跨轮账本保持：多轮 mouse_down 轮间不释放，松开触发键只释放一次",
+    "setup": {
+      "profiles": [
+        {
+          "id": "p1",
+          "name": "默认方案",
+          "notes": "",
+          "order": 0,
+          "bindings": [
+            {
+              "id": "b1",
+              "trigger": {
+                "type": "mouse_button",
+                "button": "X1"
+              },
+              "mode": "holdRepeat",
+              "blockOriginal": true,
+              "retriggerPolicy": "ignoreIfRunning",
+              "repeatIntervalMs": 10,
+              "intervalIncludesBodyDelay": true,
+              "macroId": "m1",
+              "onPressMacroId": null,
+              "onReleaseMacroId": null
+            }
+          ],
+          "createdAt": "2026-12-29T00:00:00Z",
+          "updatedAt": "2026-12-29T00:00:00Z"
+        }
+      ],
+      "activeProfileId": "p1",
+      "macros": [
+        {
+          "id": "m1",
+          "ir": {
+            "irVersion": 1,
+            "root": {
+              "type": "sequence",
+              "steps": [
+                {
+                  "type": "mouse_down",
+                  "button": "Left"
+                }
+              ]
+            }
+          }
+        }
+      ],
+      "masterEnabled": true,
+      "rngSeed": 1,
+      "startTimeMs": 0
+    },
+    "steps": [
+      {
+        "op": "hook",
+        "event": {
+          "kind": "mouseDown",
+          "mouseButton": "X1"
+        }
+      },
+      {
+        "op": "assert",
+        "expect": {
+          "actionsSinceLastAssert": [
+            {
+              "type": "mouse_down",
+              "button": "Left"
+            }
+          ],
+          "heldMouseButtons": [
+            "Left"
+          ],
+          "activeTaskCount": 1
+        }
+      },
+      {
+        "op": "advanceMs",
+        "ms": 10
+      },
+      {
+        "op": "assert",
+        "expect": {
+          "actionsSinceLastAssert": [
+            {
+              "type": "mouse_down",
+              "button": "Left"
+            }
+          ],
+          "heldMouseButtons": [
+            "Left"
+          ],
+          "activeTaskCount": 1
+        }
+      },
+      {
+        "op": "hook",
+        "event": {
+          "kind": "mouseUp",
+          "mouseButton": "X1"
+        }
+      },
+      {
+        "op": "assert",
+        "expect": {
+          "actionsSinceLastAssert": [
+            {
+              "type": "mouse_up",
+              "button": "Left"
+            }
+          ],
+          "heldMouseButtons": [],
+          "activeTaskCount": 0
+        }
+      }
+    ]
+  },
+  {
+    "id": "engine-holdrepeat-interval-excludes-body-delay",
+    "description": "holdRepeat intervalIncludesBodyDelay=false：本轮结束后额外等待 repeatIntervalMs",
+    "setup": {
+      "profiles": [
+        {
+          "id": "p1",
+          "name": "默认方案",
+          "notes": "",
+          "order": 0,
+          "bindings": [
+            {
+              "id": "b1",
+              "trigger": {
+                "type": "mouse_button",
+                "button": "X1"
+              },
+              "mode": "holdRepeat",
+              "blockOriginal": true,
+              "retriggerPolicy": "ignoreIfRunning",
+              "repeatIntervalMs": 20,
+              "intervalIncludesBodyDelay": false,
+              "macroId": "m1",
+              "onPressMacroId": null,
+              "onReleaseMacroId": null
+            }
+          ],
+          "createdAt": "2026-12-29T00:00:00Z",
+          "updatedAt": "2026-12-29T00:00:00Z"
+        }
+      ],
+      "activeProfileId": "p1",
+      "macros": [
+        {
+          "id": "m1",
+          "ir": {
+            "irVersion": 1,
+            "root": {
+              "type": "sequence",
+              "steps": [
+                {
+                  "type": "mouse_down",
+                  "button": "Left"
+                },
+                {
+                  "type": "delay_ms",
+                  "ms": 5
+                },
+                {
+                  "type": "mouse_up",
+                  "button": "Left"
+                }
+              ]
+            }
+          }
+        }
+      ],
+      "masterEnabled": true,
+      "rngSeed": 1,
+      "startTimeMs": 0
+    },
+    "steps": [
+      {
+        "op": "hook",
+        "event": {
+          "kind": "mouseDown",
+          "mouseButton": "X1"
+        }
+      },
+      {
+        "op": "assert",
+        "expect": {
+          "actionsSinceLastAssert": [
+            {
+              "type": "mouse_down",
+              "button": "Left"
+            }
+          ]
+        }
+      },
+      {
+        "op": "advanceMs",
+        "ms": 20
+      },
+      {
+        "op": "assert",
+        "expect": {
+          "actionsSinceLastAssert": [
+            {
+              "type": "mouse_up",
+              "button": "Left"
+            }
+          ],
+          "heldMouseButtons": [],
+          "activeTaskCount": 1
+        }
+      },
+      {
+        "op": "advanceMs",
+        "ms": 5
+      },
+      {
+        "op": "assert",
+        "expect": {
+          "actionsSinceLastAssert": [
+            {
+              "type": "mouse_down",
+              "button": "Left"
+            }
+          ],
+          "heldMouseButtons": [
+            "Left"
+          ]
+        }
+      },
+      {
+        "op": "hook",
+        "event": {
+          "kind": "mouseUp",
+          "mouseButton": "X1"
+        }
+      },
+      {
+        "op": "assert",
+        "expect": {
+          "actionsSinceLastAssert": [
+            {
+              "type": "mouse_up",
+              "button": "Left"
+            }
+          ],
+          "heldMouseButtons": [],
+          "activeTaskCount": 0
+        }
+      }
+    ]
+  },
+  {
+    "id": "engine-toggle-ignore-repeat-and-release-stop-on-second-press",
+    "description": "toggle：忽略自动重复与首次松开，第二次独立按下停止并释放",
+    "setup": {
+      "profiles": [
+        {
+          "id": "p1",
+          "name": "默认方案",
+          "notes": "",
+          "order": 0,
+          "bindings": [
+            {
+              "id": "b1",
+              "trigger": {
+                "type": "keyboard_hotkey",
+                "ctrl": false,
+                "alt": false,
+                "shift": false,
+                "win": false,
+                "key": {
+                  "kind": "named",
+                  "name": "F6"
+                }
+              },
+              "mode": "toggle",
+              "blockOriginal": false,
+              "retriggerPolicy": "ignoreIfRunning",
+              "repeatIntervalMs": 10,
+              "intervalIncludesBodyDelay": true,
+              "macroId": "m1",
+              "onPressMacroId": null,
+              "onReleaseMacroId": null
+            }
+          ],
+          "createdAt": "2026-12-29T00:00:00Z",
+          "updatedAt": "2026-12-29T00:00:00Z"
+        }
+      ],
+      "activeProfileId": "p1",
+      "macros": [
+        {
+          "id": "m1",
+          "ir": {
+            "irVersion": 1,
+            "root": {
+              "type": "sequence",
+              "steps": [
+                {
+                  "type": "key_down",
+                  "key": {
+                    "kind": "named",
+                    "name": "LALT"
+                  }
+                },
+                {
+                  "type": "delay_ms",
+                  "ms": 30
+                }
+              ]
+            }
+          }
+        }
+      ],
+      "masterEnabled": true,
+      "rngSeed": 1,
+      "startTimeMs": 0
+    },
+    "steps": [
+      {
+        "op": "hook",
+        "event": {
+          "kind": "keyDown",
+          "vk": 117
+        }
+      },
+      {
+        "op": "assert",
+        "expect": {
+          "actionsSinceLastAssert": [
+            {
+              "type": "key_down",
+              "key": {
+                "kind": "named",
+                "name": "LALT"
+              }
+            }
+          ],
+          "heldKeys": [
+            "LALT"
+          ],
+          "activeTaskCount": 1
+        }
+      },
+      {
+        "op": "hook",
+        "event": {
+          "kind": "keyDown",
+          "vk": 117
+        }
+      },
+      {
+        "op": "assert",
+        "expect": {
+          "actionsSinceLastAssert": [],
+          "activeTaskCount": 1
+        }
+      },
+      {
+        "op": "hook",
+        "event": {
+          "kind": "keyUp",
+          "vk": 117
+        }
+      },
+      {
+        "op": "assert",
+        "expect": {
+          "actionsSinceLastAssert": [],
+          "heldKeys": [
+            "LALT"
+          ],
+          "activeTaskCount": 1
+        }
+      },
+      {
+        "op": "hook",
+        "event": {
+          "kind": "keyDown",
+          "vk": 117
+        }
+      },
+      {
+        "op": "assert",
+        "expect": {
+          "actionsSinceLastAssert": [
+            {
+              "type": "key_up",
+              "key": {
+                "kind": "named",
+                "name": "LALT"
+              }
+            }
+          ],
+          "heldKeys": [],
+          "activeTaskCount": 0
+        }
+      }
+    ]
+  },
+  {
+    "id": "engine-pair-ledger-handover-and-fallback-release",
+    "description": "pressReleasePair：按下账本移交会话保持，松开宏后兜底逆序释放",
+    "setup": {
+      "profiles": [
+        {
+          "id": "p1",
+          "name": "默认方案",
+          "notes": "",
+          "order": 0,
+          "bindings": [
+            {
+              "id": "b1",
+              "trigger": {
+                "type": "mouse_button",
+                "button": "X1"
+              },
+              "mode": "pressReleasePair",
+              "blockOriginal": true,
+              "retriggerPolicy": "ignoreIfRunning",
+              "repeatIntervalMs": 10,
+              "intervalIncludesBodyDelay": true,
+              "macroId": null,
+              "onPressMacroId": "mp",
+              "onReleaseMacroId": "mr"
+            }
+          ],
+          "createdAt": "2026-12-29T00:00:00Z",
+          "updatedAt": "2026-12-29T00:00:00Z"
+        }
+      ],
+      "activeProfileId": "p1",
+      "macros": [
+        {
+          "id": "mp",
+          "ir": {
+            "irVersion": 1,
+            "root": {
+              "type": "sequence",
+              "steps": [
+                {
+                  "type": "key_down",
+                  "key": {
+                    "kind": "named",
+                    "name": "LCTRL"
+                  }
+                }
+              ]
+            }
+          }
+        },
+        {
+          "id": "mr",
+          "ir": {
+            "irVersion": 1,
+            "root": {
+              "type": "key_tap",
+              "key": {
+                "kind": "named",
+                "name": "C"
+              },
+              "holdMs": 5
+            }
+          }
+        }
+      ],
+      "masterEnabled": true,
+      "rngSeed": 1,
+      "startTimeMs": 0
+    },
+    "steps": [
+      {
+        "op": "hook",
+        "event": {
+          "kind": "mouseDown",
+          "mouseButton": "X1"
+        }
+      },
+      {
+        "op": "assert",
+        "expect": {
+          "actionsSinceLastAssert": [
+            {
+              "type": "key_down",
+              "key": {
+                "kind": "named",
+                "name": "LCTRL"
+              }
+            }
+          ],
+          "heldKeys": [
+            "LCTRL"
+          ],
+          "activeTaskCount": 1
+        }
+      },
+      {
+        "op": "advanceMs",
+        "ms": 50
+      },
+      {
+        "op": "assert",
+        "expect": {
+          "actionsSinceLastAssert": [],
+          "heldKeys": [
+            "LCTRL"
+          ],
+          "activeTaskCount": 1
+        }
+      },
+      {
+        "op": "hook",
+        "event": {
+          "kind": "mouseUp",
+          "mouseButton": "X1"
+        }
+      },
+      {
+        "op": "assert",
+        "expect": {
+          "actionsSinceLastAssert": [
+            {
+              "type": "key_down",
+              "key": {
+                "kind": "named",
+                "name": "C"
+              }
+            }
+          ],
+          "heldKeys": [
+            "C",
+            "LCTRL"
+          ],
+          "activeTaskCount": 1
+        }
+      },
+      {
+        "op": "advanceMs",
+        "ms": 5
+      },
+      {
+        "op": "assert",
+        "expect": {
+          "actionsSinceLastAssert": [
+            {
+              "type": "key_up",
+              "key": {
+                "kind": "named",
+                "name": "C"
+              }
+            },
+            {
+              "type": "key_up",
+              "key": {
+                "kind": "named",
+                "name": "LCTRL"
+              }
+            }
+          ],
+          "heldKeys": [],
+          "activeTaskCount": 0
+        }
+      }
+    ]
+  },
+  {
+    "id": "engine-pair-release-cancels-press-sleep-tail",
+    "description": "pressReleasePair：物理松开取消按下宏 Sleep 后续步骤并跑完松开宏",
+    "setup": {
+      "profiles": [
+        {
+          "id": "p1",
+          "name": "默认方案",
+          "notes": "",
+          "order": 0,
+          "bindings": [
+            {
+              "id": "b1",
+              "trigger": {
+                "type": "mouse_button",
+                "button": "X1"
+              },
+              "mode": "pressReleasePair",
+              "blockOriginal": true,
+              "retriggerPolicy": "ignoreIfRunning",
+              "repeatIntervalMs": 10,
+              "intervalIncludesBodyDelay": true,
+              "macroId": null,
+              "onPressMacroId": "mp",
+              "onReleaseMacroId": "mr"
+            }
+          ],
+          "createdAt": "2026-12-29T00:00:00Z",
+          "updatedAt": "2026-12-29T00:00:00Z"
+        }
+      ],
+      "activeProfileId": "p1",
+      "macros": [
+        {
+          "id": "mp",
+          "ir": {
+            "irVersion": 1,
+            "root": {
+              "type": "sequence",
+              "steps": [
+                {
+                  "type": "key_down",
+                  "key": {
+                    "kind": "named",
+                    "name": "LCTRL"
+                  }
+                },
+                {
+                  "type": "delay_ms",
+                  "ms": 2000
+                },
+                {
+                  "type": "key_down",
+                  "key": {
+                    "kind": "named",
+                    "name": "A"
+                  }
+                }
+              ]
+            }
+          }
+        },
+        {
+          "id": "mr",
+          "ir": {
+            "irVersion": 1,
+            "root": {
+              "type": "sequence",
+              "steps": [
+                {
+                  "type": "key_down",
+                  "key": {
+                    "kind": "named",
+                    "name": "D"
+                  }
+                },
+                {
+                  "type": "delay_ms",
+                  "ms": 10
+                },
+                {
+                  "type": "key_up",
+                  "key": {
+                    "kind": "named",
+                    "name": "D"
+                  }
+                }
+              ]
+            }
+          }
+        }
+      ],
+      "masterEnabled": true,
+      "rngSeed": 1,
+      "startTimeMs": 0
+    },
+    "steps": [
+      {
+        "op": "hook",
+        "event": {
+          "kind": "mouseDown",
+          "mouseButton": "X1"
+        }
+      },
+      {
+        "op": "assert",
+        "expect": {
+          "actionsSinceLastAssert": [
+            {
+              "type": "key_down",
+              "key": {
+                "kind": "named",
+                "name": "LCTRL"
+              }
+            }
+          ]
+        }
+      },
+      {
+        "op": "advanceMs",
+        "ms": 100
+      },
+      {
+        "op": "assert",
+        "expect": {
+          "actionsSinceLastAssert": [],
+          "heldKeys": [
+            "LCTRL"
+          ]
+        }
+      },
+      {
+        "op": "hook",
+        "event": {
+          "kind": "mouseUp",
+          "mouseButton": "X1"
+        }
+      },
+      {
+        "op": "assert",
+        "expect": {
+          "actionsSinceLastAssert": [
+            {
+              "type": "key_down",
+              "key": {
+                "kind": "named",
+                "name": "D"
+              }
+            }
+          ],
+          "heldKeys": [
+            "D",
+            "LCTRL"
+          ],
+          "activeTaskCount": 1
+        }
+      },
+      {
+        "op": "advanceMs",
+        "ms": 10
+      },
+      {
+        "op": "assert",
+        "expect": {
+          "actionsSinceLastAssert": [
+            {
+              "type": "key_up",
+              "key": {
+                "kind": "named",
+                "name": "D"
+              }
+            },
+            {
+              "type": "key_up",
+              "key": {
+                "kind": "named",
+                "name": "LCTRL"
+              }
+            }
+          ],
+          "heldKeys": [],
+          "activeTaskCount": 0
+        }
+      },
+      {
+        "op": "advanceMs",
+        "ms": 2500
+      },
+      {
+        "op": "assert",
+        "expect": {
+          "actionsSinceLastAssert": [],
+          "activeTaskCount": 0
+        }
+      }
+    ]
+  },
+  {
+    "id": "engine-profile-switch-generation-barrier-and-release",
+    "description": "切方案：旧任务释放 LCTRL、新方案生效、鼠标屏障拦余键直到物理松开",
+    "setup": {
+      "profiles": [
+        {
+          "id": "p1",
+          "name": "办公方案",
+          "notes": "",
+          "order": 0,
+          "bindings": [
+            {
+              "id": "b1",
+              "trigger": {
+                "type": "mouse_button",
+                "button": "X1"
+              },
+              "mode": "holdRepeat",
+              "blockOriginal": true,
+              "retriggerPolicy": "ignoreIfRunning",
+              "repeatIntervalMs": 10,
+              "intervalIncludesBodyDelay": true,
+              "macroId": "m1",
+              "onPressMacroId": null,
+              "onReleaseMacroId": null
+            }
+          ],
+          "createdAt": "2026-12-29T00:00:00Z",
+          "updatedAt": "2026-12-29T00:00:00Z"
+        },
+        {
+          "id": "p2",
+          "name": "单机方案",
+          "notes": "",
+          "order": 1,
+          "bindings": [
+            {
+              "id": "b2",
+              "trigger": {
+                "type": "mouse_button",
+                "button": "X1"
+              },
+              "mode": "onPress",
+              "blockOriginal": true,
+              "retriggerPolicy": "ignoreIfRunning",
+              "repeatIntervalMs": 10,
+              "intervalIncludesBodyDelay": true,
+              "macroId": "m2",
+              "onPressMacroId": null,
+              "onReleaseMacroId": null
+            }
+          ],
+          "createdAt": "2026-12-29T00:00:00Z",
+          "updatedAt": "2026-12-29T00:00:00Z"
+        }
+      ],
+      "activeProfileId": "p1",
+      "macros": [
+        {
+          "id": "m1",
+          "ir": {
+            "irVersion": 1,
+            "root": {
+              "type": "sequence",
+              "steps": [
+                {
+                  "type": "key_down",
+                  "key": {
+                    "kind": "named",
+                    "name": "LCTRL"
+                  }
+                },
+                {
+                  "type": "delay_ms",
+                  "ms": 1000
+                }
+              ]
+            }
+          }
+        },
+        {
+          "id": "m2",
+          "ir": {
+            "irVersion": 1,
+            "root": {
+              "type": "sequence",
+              "steps": [
+                {
+                  "type": "key_down",
+                  "key": {
+                    "kind": "named",
+                    "name": "B"
+                  }
+                },
+                {
+                  "type": "delay_ms",
+                  "ms": 10
+                },
+                {
+                  "type": "key_up",
+                  "key": {
+                    "kind": "named",
+                    "name": "B"
+                  }
+                }
+              ]
+            }
+          }
+        }
+      ],
+      "masterEnabled": true,
+      "rngSeed": 1,
+      "startTimeMs": 0
+    },
+    "steps": [
+      {
+        "op": "hook",
+        "event": {
+          "kind": "mouseDown",
+          "mouseButton": "X1"
+        }
+      },
+      {
+        "op": "assert",
+        "expect": {
+          "actionsSinceLastAssert": [
+            {
+              "type": "key_down",
+              "key": {
+                "kind": "named",
+                "name": "LCTRL"
+              }
+            }
+          ],
+          "activeProfileId": "p1"
+        }
+      },
+      {
+        "op": "control",
+        "command": {
+          "type": "switchProfile",
+          "profileId": "p2"
+        }
+      },
+      {
+        "op": "assert",
+        "expect": {
+          "actionsSinceLastAssert": [
+            {
+              "type": "key_up",
+              "key": {
+                "kind": "named",
+                "name": "LCTRL"
+              }
+            }
+          ],
+          "heldKeys": [],
+          "activeTaskCount": 0,
+          "activeProfileId": "p2",
+          "releaseBarrierMouse": [
+            "X1"
+          ]
+        }
+      },
+      {
+        "op": "hook",
+        "event": {
+          "kind": "mouseDown",
+          "mouseButton": "X1"
+        }
+      },
+      {
+        "op": "assert",
+        "expect": {
+          "actionsSinceLastAssert": [],
+          "activeTaskCount": 0,
+          "releaseBarrierMouse": [
+            "X1"
+          ]
+        }
+      },
+      {
+        "op": "hook",
+        "event": {
+          "kind": "mouseUp",
+          "mouseButton": "X1"
+        }
+      },
+      {
+        "op": "assert",
+        "expect": {
+          "actionsSinceLastAssert": [],
+          "releaseBarrierMouse": []
+        }
+      },
+      {
+        "op": "hook",
+        "event": {
+          "kind": "mouseDown",
+          "mouseButton": "X1"
+        }
+      },
+      {
+        "op": "assert",
+        "expect": {
+          "actionsSinceLastAssert": [
+            {
+              "type": "key_down",
+              "key": {
+                "kind": "named",
+                "name": "B"
+              }
+            }
+          ],
+          "activeTaskCount": 1,
+          "activeProfileId": "p2"
+        }
+      },
+      {
+        "op": "advanceMs",
+        "ms": 10
+      },
+      {
+        "op": "assert",
+        "expect": {
+          "actionsSinceLastAssert": [
+            {
+              "type": "key_up",
+              "key": {
+                "kind": "named",
+                "name": "B"
+              }
+            }
+          ],
+          "activeTaskCount": 0
+        }
+      }
+    ]
+  },
+  {
+    "id": "engine-master-disable-enable-release-barrier",
+    "description": "总开关关闭停止触发，重开对按住键建立 Release Barrier",
+    "setup": {
+      "profiles": [
+        {
+          "id": "p1",
+          "name": "默认方案",
+          "notes": "",
+          "order": 0,
+          "bindings": [
+            {
+              "id": "b1",
+              "trigger": {
+                "type": "mouse_button",
+                "button": "X1"
+              },
+              "mode": "onPress",
+              "blockOriginal": true,
+              "retriggerPolicy": "ignoreIfRunning",
+              "repeatIntervalMs": 10,
+              "intervalIncludesBodyDelay": true,
+              "macroId": "m1",
+              "onPressMacroId": null,
+              "onReleaseMacroId": null
+            }
+          ],
+          "createdAt": "2026-12-29T00:00:00Z",
+          "updatedAt": "2026-12-29T00:00:00Z"
+        }
+      ],
+      "activeProfileId": "p1",
+      "macros": [
+        {
+          "id": "m1",
+          "ir": {
+            "irVersion": 1,
+            "root": {
+              "type": "sequence",
+              "steps": [
+                {
+                  "type": "mouse_down",
+                  "button": "Left"
+                },
+                {
+                  "type": "delay_ms",
+                  "ms": 20
+                },
+                {
+                  "type": "mouse_up",
+                  "button": "Left"
+                }
+              ]
+            }
+          }
+        }
+      ],
+      "masterEnabled": true,
+      "rngSeed": 1,
+      "startTimeMs": 0
+    },
+    "steps": [
+      {
+        "op": "control",
+        "command": {
+          "type": "setMasterEnabled",
+          "enabled": false
+        }
+      },
+      {
+        "op": "assert",
+        "expect": {
+          "masterEnabled": false,
+          "activeTaskCount": 0
+        }
+      },
+      {
+        "op": "hook",
+        "event": {
+          "kind": "mouseDown",
+          "mouseButton": "X1"
+        }
+      },
+      {
+        "op": "assert",
+        "expect": {
+          "actionsSinceLastAssert": [],
+          "activeTaskCount": 0
+        }
+      },
+      {
+        "op": "control",
+        "command": {
+          "type": "setMasterEnabled",
+          "enabled": true
+        }
+      },
+      {
+        "op": "assert",
+        "expect": {
+          "masterEnabled": true,
+          "releaseBarrierMouse": [
+            "X1"
+          ],
+          "actionsSinceLastAssert": []
+        }
+      },
+      {
+        "op": "hook",
+        "event": {
+          "kind": "mouseUp",
+          "mouseButton": "X1"
+        }
+      },
+      {
+        "op": "assert",
+        "expect": {
+          "releaseBarrierMouse": []
+        }
+      },
+      {
+        "op": "hook",
+        "event": {
+          "kind": "mouseDown",
+          "mouseButton": "X1"
+        }
+      },
+      {
+        "op": "assert",
+        "expect": {
+          "actionsSinceLastAssert": [
+            {
+              "type": "mouse_down",
+              "button": "Left"
+            }
+          ],
+          "activeTaskCount": 1
+        }
+      },
+      {
+        "op": "advanceMs",
+        "ms": 20
+      },
+      {
+        "op": "assert",
+        "expect": {
+          "actionsSinceLastAssert": [
+            {
+              "type": "mouse_up",
+              "button": "Left"
+            }
+          ],
+          "activeTaskCount": 0
+        }
+      }
+    ]
+  },
+  {
+    "id": "engine-emergency-stop-fail-closed-and-manual-recovery",
+    "description": "急停 Fail-Closed 持久保持，手动开启后需过 Release Barrier",
+    "setup": {
+      "profiles": [
+        {
+          "id": "p1",
+          "name": "默认方案",
+          "notes": "",
+          "order": 0,
+          "bindings": [
+            {
+              "id": "b1",
+              "trigger": {
+                "type": "mouse_button",
+                "button": "X1"
+              },
+              "mode": "onPress",
+              "blockOriginal": true,
+              "retriggerPolicy": "ignoreIfRunning",
+              "repeatIntervalMs": 10,
+              "intervalIncludesBodyDelay": true,
+              "macroId": "m1",
+              "onPressMacroId": null,
+              "onReleaseMacroId": null
+            }
+          ],
+          "createdAt": "2026-12-29T00:00:00Z",
+          "updatedAt": "2026-12-29T00:00:00Z"
+        }
+      ],
+      "activeProfileId": "p1",
+      "macros": [
+        {
+          "id": "m1",
+          "ir": {
+            "irVersion": 1,
+            "root": {
+              "type": "sequence",
+              "steps": [
+                {
+                  "type": "key_down",
+                  "key": {
+                    "kind": "named",
+                    "name": "LCTRL"
+                  }
+                },
+                {
+                  "type": "delay_ms",
+                  "ms": 100
+                }
+              ]
+            }
+          }
+        }
+      ],
+      "masterEnabled": true,
+      "rngSeed": 1,
+      "startTimeMs": 0
+    },
+    "steps": [
+      {
+        "op": "hook",
+        "event": {
+          "kind": "mouseDown",
+          "mouseButton": "X1"
+        }
+      },
+      {
+        "op": "assert",
+        "expect": {
+          "actionsSinceLastAssert": [
+            {
+              "type": "key_down",
+              "key": {
+                "kind": "named",
+                "name": "LCTRL"
+              }
+            }
+          ],
+          "activeTaskCount": 1
+        }
+      },
+      {
+        "op": "control",
+        "command": {
+          "type": "emergencyStop"
+        }
+      },
+      {
+        "op": "assert",
+        "expect": {
+          "actionsSinceLastAssert": [
+            {
+              "type": "key_up",
+              "key": {
+                "kind": "named",
+                "name": "LCTRL"
+              }
+            }
+          ],
+          "heldKeys": [],
+          "activeTaskCount": 0,
+          "emergencyStopped": true,
+          "masterEnabled": false
+        }
+      },
+      {
+        "op": "hook",
+        "event": {
+          "kind": "mouseUp",
+          "mouseButton": "X1"
+        }
+      },
+      {
+        "op": "hook",
+        "event": {
+          "kind": "mouseDown",
+          "mouseButton": "X1"
+        }
+      },
+      {
+        "op": "assert",
+        "expect": {
+          "actionsSinceLastAssert": [],
+          "activeTaskCount": 0,
+          "emergencyStopped": true
+        }
+      },
+      {
+        "op": "control",
+        "command": {
+          "type": "setMasterEnabled",
+          "enabled": true
+        }
+      },
+      {
+        "op": "assert",
+        "expect": {
+          "emergencyStopped": false,
+          "masterEnabled": true,
+          "releaseBarrierMouse": [
+            "X1"
+          ]
+        }
+      },
+      {
+        "op": "hook",
+        "event": {
+          "kind": "mouseUp",
+          "mouseButton": "X1"
+        }
+      },
+      {
+        "op": "hook",
+        "event": {
+          "kind": "mouseDown",
+          "mouseButton": "X1"
+        }
+      },
+      {
+        "op": "assert",
+        "expect": {
+          "actionsSinceLastAssert": [
+            {
+              "type": "key_down",
+              "key": {
+                "kind": "named",
+                "name": "LCTRL"
+              }
+            }
+          ],
+          "activeTaskCount": 1,
+          "releaseBarrierMouse": [],
+          "emergencyStopped": false
+        }
+      }
+    ]
+  },
+  {
+    "id": "engine-stop-task-command-idempotent",
+    "description": "stopTask 取消指定任务并释放账本，重复停止幂等",
+    "setup": {
+      "profiles": [
+        {
+          "id": "p1",
+          "name": "默认方案",
+          "notes": "",
+          "order": 0,
+          "bindings": [
+            {
+              "id": "b1",
+              "trigger": {
+                "type": "mouse_button",
+                "button": "X1"
+              },
+              "mode": "holdRepeat",
+              "blockOriginal": true,
+              "retriggerPolicy": "ignoreIfRunning",
+              "repeatIntervalMs": 10,
+              "intervalIncludesBodyDelay": true,
+              "macroId": "m1",
+              "onPressMacroId": null,
+              "onReleaseMacroId": null
+            }
+          ],
+          "createdAt": "2026-12-29T00:00:00Z",
+          "updatedAt": "2026-12-29T00:00:00Z"
+        }
+      ],
+      "activeProfileId": "p1",
+      "macros": [
+        {
+          "id": "m1",
+          "ir": {
+            "irVersion": 1,
+            "root": {
+              "type": "sequence",
+              "steps": [
+                {
+                  "type": "mouse_down",
+                  "button": "Left"
+                },
+                {
+                  "type": "delay_ms",
+                  "ms": 1000
+                }
+              ]
+            }
+          }
+        }
+      ],
+      "masterEnabled": true,
+      "rngSeed": 1,
+      "startTimeMs": 0
+    },
+    "steps": [
+      {
+        "op": "hook",
+        "event": {
+          "kind": "mouseDown",
+          "mouseButton": "X1"
+        }
+      },
+      {
+        "op": "assert",
+        "expect": {
+          "activeTaskCount": 1,
+          "heldMouseButtons": [
+            "Left"
+          ]
+        }
+      },
+      {
+        "op": "control",
+        "command": {
+          "type": "stopTask",
+          "taskId": "b1"
+        }
+      },
+      {
+        "op": "assert",
+        "expect": {
+          "actionsSinceLastAssert": [
+            {
+              "type": "mouse_up",
+              "button": "Left"
+            }
+          ],
+          "activeTaskCount": 0,
+          "heldMouseButtons": []
+        }
+      },
+      {
+        "op": "control",
+        "command": {
+          "type": "stopTask",
+          "taskId": "b1"
+        }
+      },
+      {
+        "op": "control",
+        "command": {
+          "type": "stopTask",
+          "taskId": "nonexistent"
+        }
+      },
+      {
+        "op": "assert",
+        "expect": {
+          "actionsSinceLastAssert": [],
+          "activeTaskCount": 0
+        }
+      }
+    ]
+  },
+  {
+    "id": "engine-update-macro-old-arc-snapshot-new-trigger-new-arc",
+    "description": "updateMacro + ReloadRouting：旧任务跑旧 Arc 快照，新触发跑新快照",
+    "setup": {
+      "profiles": [
+        {
+          "id": "p1",
+          "name": "默认方案",
+          "notes": "",
+          "order": 0,
+          "bindings": [
+            {
+              "id": "b1",
+              "trigger": {
+                "type": "mouse_button",
+                "button": "X1"
+              },
+              "mode": "onPress",
+              "blockOriginal": true,
+              "retriggerPolicy": "ignoreIfRunning",
+              "repeatIntervalMs": 10,
+              "intervalIncludesBodyDelay": true,
+              "macroId": "m1",
+              "onPressMacroId": null,
+              "onReleaseMacroId": null
+            },
+            {
+              "id": "b2",
+              "trigger": {
+                "type": "mouse_button",
+                "button": "X2"
+              },
+              "mode": "onPress",
+              "blockOriginal": true,
+              "retriggerPolicy": "ignoreIfRunning",
+              "repeatIntervalMs": 10,
+              "intervalIncludesBodyDelay": true,
+              "macroId": "m1",
+              "onPressMacroId": null,
+              "onReleaseMacroId": null
+            }
+          ],
+          "createdAt": "2026-12-29T00:00:00Z",
+          "updatedAt": "2026-12-29T00:00:00Z"
+        }
+      ],
+      "activeProfileId": "p1",
+      "macros": [
+        {
+          "id": "m1",
+          "ir": {
+            "irVersion": 1,
+            "root": {
+              "type": "sequence",
+              "steps": [
+                {
+                  "type": "mouse_down",
+                  "button": "Left"
+                },
+                {
+                  "type": "delay_ms",
+                  "ms": 40
+                },
+                {
+                  "type": "mouse_up",
+                  "button": "Left"
+                }
+              ]
+            }
+          }
+        }
+      ],
+      "masterEnabled": true,
+      "rngSeed": 1,
+      "startTimeMs": 0
+    },
+    "steps": [
+      {
+        "op": "hook",
+        "event": {
+          "kind": "mouseDown",
+          "mouseButton": "X1"
+        }
+      },
+      {
+        "op": "assert",
+        "expect": {
+          "actionsSinceLastAssert": [
+            {
+              "type": "mouse_down",
+              "button": "Left"
+            }
+          ],
+          "heldMouseButtons": [
+            "Left"
+          ],
+          "activeTaskCount": 1
+        }
+      },
+      {
+        "op": "updateMacro",
+        "id": "m1",
+        "ir": {
+          "irVersion": 1,
+          "root": {
+            "type": "sequence",
+            "steps": [
+              {
+                "type": "mouse_down",
+                "button": "Right"
+              },
+              {
+                "type": "delay_ms",
+                "ms": 10
+              },
+              {
+                "type": "mouse_up",
+                "button": "Right"
+              }
+            ]
+          }
+        }
+      },
+      {
+        "op": "assert",
+        "expect": {
+          "actionsSinceLastAssert": [],
+          "heldMouseButtons": [
+            "Left"
+          ],
+          "activeTaskCount": 1
+        }
+      },
+      {
+        "op": "hook",
+        "event": {
+          "kind": "mouseDown",
+          "mouseButton": "X2"
+        }
+      },
+      {
+        "op": "assert",
+        "expect": {
+          "actionsSinceLastAssert": [
+            {
+              "type": "mouse_down",
+              "button": "Right"
+            }
+          ],
+          "heldMouseButtons": [
+            "Left",
+            "Right"
+          ],
+          "activeTaskCount": 2
+        }
+      },
+      {
+        "op": "advanceMs",
+        "ms": 10
+      },
+      {
+        "op": "assert",
+        "expect": {
+          "actionsSinceLastAssert": [
+            {
+              "type": "mouse_up",
+              "button": "Right"
+            }
+          ],
+          "heldMouseButtons": [
+            "Left"
+          ],
+          "activeTaskCount": 1
+        }
+      },
+      {
+        "op": "advanceMs",
+        "ms": 30
+      },
+      {
+        "op": "assert",
+        "expect": {
+          "actionsSinceLastAssert": [
+            {
+              "type": "mouse_up",
+              "button": "Left"
+            }
+          ],
+          "heldMouseButtons": [],
+          "activeTaskCount": 0
+        }
+      }
+    ]
+  },
+  {
+    "id": "engine-self-injected-hook-filtered",
+    "description": "自有注入钩子事件只计数不触发任何宏",
+    "setup": {
+      "profiles": [
+        {
+          "id": "p1",
+          "name": "默认方案",
+          "notes": "",
+          "order": 0,
+          "bindings": [
+            {
+              "id": "b1",
+              "trigger": {
+                "type": "mouse_button",
+                "button": "X1"
+              },
+              "mode": "onPress",
+              "blockOriginal": true,
+              "retriggerPolicy": "ignoreIfRunning",
+              "repeatIntervalMs": 10,
+              "intervalIncludesBodyDelay": true,
+              "macroId": "m1",
+              "onPressMacroId": null,
+              "onReleaseMacroId": null
+            }
+          ],
+          "createdAt": "2026-12-29T00:00:00Z",
+          "updatedAt": "2026-12-29T00:00:00Z"
+        }
+      ],
+      "activeProfileId": "p1",
+      "macros": [
+        {
+          "id": "m1",
+          "ir": {
+            "irVersion": 1,
+            "root": {
+              "type": "mouse_click",
+              "button": "Left",
+              "holdMs": 5
+            }
+          }
+        }
+      ],
+      "masterEnabled": true,
+      "rngSeed": 1,
+      "startTimeMs": 0
+    },
+    "steps": [
+      {
+        "op": "hook",
+        "event": {
+          "kind": "mouseDown",
+          "mouseButton": "X1",
+          "isInjected": true,
+          "isSelfInjected": true
+        }
+      },
+      {
+        "op": "assert",
+        "expect": {
+          "actionsSinceLastAssert": [],
+          "activeTaskCount": 0,
+          "heldMouseButtons": []
+        }
+      },
+      {
+        "op": "hook",
+        "event": {
+          "kind": "mouseUp",
+          "mouseButton": "X1",
+          "isInjected": true,
+          "isSelfInjected": true
+        }
+      },
+      {
+        "op": "assert",
+        "expect": {
+          "actionsSinceLastAssert": [],
+          "activeTaskCount": 0
+        }
+      }
+    ]
+  },
+  {
+    "id": "engine-third-party-injected-keyboard-combo-triggers",
+    "description": "第三方注入键盘组合默认允许触发",
+    "setup": {
+      "profiles": [
+        {
+          "id": "p1",
+          "name": "默认方案",
+          "notes": "",
+          "order": 0,
+          "bindings": [
+            {
+              "id": "b1",
+              "trigger": {
+                "type": "keyboard_hotkey",
+                "ctrl": true,
+                "alt": false,
+                "shift": false,
+                "win": false,
+                "key": {
+                  "kind": "named",
+                  "name": "F8"
+                }
+              },
+              "mode": "onPress",
+              "blockOriginal": false,
+              "retriggerPolicy": "ignoreIfRunning",
+              "repeatIntervalMs": 10,
+              "intervalIncludesBodyDelay": true,
+              "macroId": "m1",
+              "onPressMacroId": null,
+              "onReleaseMacroId": null
+            }
+          ],
+          "createdAt": "2026-12-29T00:00:00Z",
+          "updatedAt": "2026-12-29T00:00:00Z"
+        }
+      ],
+      "activeProfileId": "p1",
+      "macros": [
+        {
+          "id": "m1",
+          "ir": {
+            "irVersion": 1,
+            "root": {
+              "type": "key_tap",
+              "key": {
+                "kind": "named",
+                "name": "A"
+              },
+              "holdMs": 5
+            }
+          }
+        }
+      ],
+      "masterEnabled": true,
+      "rngSeed": 1,
+      "startTimeMs": 0
+    },
+    "steps": [
+      {
+        "op": "hook",
+        "event": {
+          "kind": "keyDown",
+          "vk": 162
+        }
+      },
+      {
+        "op": "assert",
+        "expect": {
+          "activeTaskCount": 0
+        }
+      },
+      {
+        "op": "hook",
+        "event": {
+          "kind": "keyDown",
+          "vk": 119,
+          "isInjected": true
+        }
+      },
+      {
+        "op": "assert",
+        "expect": {
+          "actionsSinceLastAssert": [
+            {
+              "type": "key_down",
+              "key": {
+                "kind": "named",
+                "name": "A"
+              }
+            }
+          ],
+          "heldKeys": [
+            "A"
+          ],
+          "activeTaskCount": 1
+        }
+      },
+      {
+        "op": "advanceMs",
+        "ms": 5
+      },
+      {
+        "op": "assert",
+        "expect": {
+          "actionsSinceLastAssert": [
+            {
+              "type": "key_up",
+              "key": {
+                "kind": "named",
+                "name": "A"
+              }
+            }
+          ],
+          "heldKeys": [],
+          "activeTaskCount": 0
+        }
+      }
+    ]
+  },
+  {
+    "id": "engine-random-delay-run-until-idle-completes",
+    "description": "random_delay_ms 固定种子抽取并在 runUntilIdle 内完成释放",
+    "setup": {
+      "profiles": [
+        {
+          "id": "p1",
+          "name": "默认方案",
+          "notes": "",
+          "order": 0,
+          "bindings": [
+            {
+              "id": "b1",
+              "trigger": {
+                "type": "mouse_button",
+                "button": "X1"
+              },
+              "mode": "onPress",
+              "blockOriginal": true,
+              "retriggerPolicy": "ignoreIfRunning",
+              "repeatIntervalMs": 10,
+              "intervalIncludesBodyDelay": true,
+              "macroId": "m1",
+              "onPressMacroId": null,
+              "onReleaseMacroId": null
+            }
+          ],
+          "createdAt": "2026-12-29T00:00:00Z",
+          "updatedAt": "2026-12-29T00:00:00Z"
+        }
+      ],
+      "activeProfileId": "p1",
+      "macros": [
+        {
+          "id": "m1",
+          "ir": {
+            "irVersion": 1,
+            "root": {
+              "type": "sequence",
+              "steps": [
+                {
+                  "type": "mouse_down",
+                  "button": "Left"
+                },
+                {
+                  "type": "random_delay_ms",
+                  "minMs": 20,
+                  "maxMs": 50
+                },
+                {
+                  "type": "mouse_up",
+                  "button": "Left"
+                }
+              ]
+            }
+          }
+        }
+      ],
+      "masterEnabled": true,
+      "rngSeed": 7,
+      "startTimeMs": 0
+    },
+    "steps": [
+      {
+        "op": "hook",
+        "event": {
+          "kind": "mouseDown",
+          "mouseButton": "X1"
+        }
+      },
+      {
+        "op": "assert",
+        "expect": {
+          "actionsSinceLastAssert": [
+            {
+              "type": "mouse_down",
+              "button": "Left"
+            }
+          ],
+          "activeTaskCount": 1
+        }
+      },
+      {
+        "op": "runUntilIdle",
+        "maxVirtualMs": 200
+      },
+      {
+        "op": "assert",
+        "expect": {
+          "actionsSinceLastAssert": [
+            {
+              "type": "mouse_up",
+              "button": "Left"
+            }
+          ],
+          "heldMouseButtons": [],
+          "activeTaskCount": 0
+        }
+      }
+    ]
+  },
+  {
+    "id": "engine-type-text-emits-unicode-char-actions",
+    "description": "type_text 逐 Unicode 字符拆分为 TypeChar 发出",
+    "setup": {
+      "profiles": [
+        {
+          "id": "p1",
+          "name": "默认方案",
+          "notes": "",
+          "order": 0,
+          "bindings": [
+            {
+              "id": "b1",
+              "trigger": {
+                "type": "mouse_button",
+                "button": "X1"
+              },
+              "mode": "onPress",
+              "blockOriginal": true,
+              "retriggerPolicy": "ignoreIfRunning",
+              "repeatIntervalMs": 10,
+              "intervalIncludesBodyDelay": true,
+              "macroId": "m1",
+              "onPressMacroId": null,
+              "onReleaseMacroId": null
+            }
+          ],
+          "createdAt": "2026-12-29T00:00:00Z",
+          "updatedAt": "2026-12-29T00:00:00Z"
+        }
+      ],
+      "activeProfileId": "p1",
+      "macros": [
+        {
+          "id": "m1",
+          "ir": {
+            "irVersion": 1,
+            "root": {
+              "type": "type_text",
+              "text": "A你"
+            }
+          }
+        }
+      ],
+      "masterEnabled": true,
+      "rngSeed": 1,
+      "startTimeMs": 0
+    },
+    "steps": [
+      {
+        "op": "hook",
+        "event": {
+          "kind": "mouseDown",
+          "mouseButton": "X1"
+        }
+      },
+      {
+        "op": "assert",
+        "expect": {
+          "actionsSinceLastAssert": [
+            {
+              "type": "type_char",
+              "ch": "A"
+            },
+            {
+              "type": "type_char",
+              "ch": "你"
+            }
+          ],
+          "activeTaskCount": 0,
+          "heldKeys": []
+        }
+      }
+    ]
+  },
+  {
+    "id": "engine-release-modifiers-node-releases-held-ctrl",
+    "description": "release_modifiers 释放本任务持有的修饰键，普通键保持",
+    "setup": {
+      "profiles": [
+        {
+          "id": "p1",
+          "name": "默认方案",
+          "notes": "",
+          "order": 0,
+          "bindings": [
+            {
+              "id": "b1",
+              "trigger": {
+                "type": "mouse_button",
+                "button": "X1"
+              },
+              "mode": "onPress",
+              "blockOriginal": true,
+              "retriggerPolicy": "ignoreIfRunning",
+              "repeatIntervalMs": 10,
+              "intervalIncludesBodyDelay": true,
+              "macroId": "m1",
+              "onPressMacroId": null,
+              "onReleaseMacroId": null
+            }
+          ],
+          "createdAt": "2026-12-29T00:00:00Z",
+          "updatedAt": "2026-12-29T00:00:00Z"
+        }
+      ],
+      "activeProfileId": "p1",
+      "macros": [
+        {
+          "id": "m1",
+          "ir": {
+            "irVersion": 1,
+            "root": {
+              "type": "sequence",
+              "steps": [
+                {
+                  "type": "key_down",
+                  "key": {
+                    "kind": "named",
+                    "name": "LCTRL"
+                  }
+                },
+                {
+                  "type": "key_down",
+                  "key": {
+                    "kind": "named",
+                    "name": "A"
+                  }
+                },
+                {
+                  "type": "release_modifiers"
+                },
+                {
+                  "type": "delay_ms",
+                  "ms": 50
+                }
+              ]
+            }
+          }
+        }
+      ],
+      "masterEnabled": true,
+      "rngSeed": 1,
+      "startTimeMs": 0
+    },
+    "steps": [
+      {
+        "op": "hook",
+        "event": {
+          "kind": "mouseDown",
+          "mouseButton": "X1"
+        }
+      },
+      {
+        "op": "assert",
+        "expect": {
+          "actionsSinceLastAssert": [
+            {
+              "type": "key_down",
+              "key": {
+                "kind": "named",
+                "name": "LCTRL"
+              }
+            },
+            {
+              "type": "key_down",
+              "key": {
+                "kind": "named",
+                "name": "A"
+              }
+            },
+            {
+              "type": "key_up",
+              "key": {
+                "kind": "named",
+                "name": "LCTRL"
+              }
+            }
+          ],
+          "heldKeys": [
+            "A"
+          ],
+          "activeTaskCount": 1
+        }
+      }
+    ]
+  },
+  {
+    "id": "engine-key-tap-hold-cancelled-by-emergency-stop",
+    "description": "key_tap hold 期间急停释放已按下的键",
+    "setup": {
+      "profiles": [
+        {
+          "id": "p1",
+          "name": "默认方案",
+          "notes": "",
+          "order": 0,
+          "bindings": [
+            {
+              "id": "b1",
+              "trigger": {
+                "type": "mouse_button",
+                "button": "X1"
+              },
+              "mode": "onPress",
+              "blockOriginal": true,
+              "retriggerPolicy": "ignoreIfRunning",
+              "repeatIntervalMs": 10,
+              "intervalIncludesBodyDelay": true,
+              "macroId": "m1",
+              "onPressMacroId": null,
+              "onReleaseMacroId": null
+            }
+          ],
+          "createdAt": "2026-12-29T00:00:00Z",
+          "updatedAt": "2026-12-29T00:00:00Z"
+        }
+      ],
+      "activeProfileId": "p1",
+      "macros": [
+        {
+          "id": "m1",
+          "ir": {
+            "irVersion": 1,
+            "root": {
+              "type": "key_tap",
+              "key": {
+                "kind": "named",
+                "name": "C"
+              },
+              "holdMs": 500
+            }
+          }
+        }
+      ],
+      "masterEnabled": true,
+      "rngSeed": 1,
+      "startTimeMs": 0
+    },
+    "steps": [
+      {
+        "op": "hook",
+        "event": {
+          "kind": "mouseDown",
+          "mouseButton": "X1"
+        }
+      },
+      {
+        "op": "assert",
+        "expect": {
+          "actionsSinceLastAssert": [
+            {
+              "type": "key_down",
+              "key": {
+                "kind": "named",
+                "name": "C"
+              }
+            }
+          ],
+          "heldKeys": [
+            "C"
+          ],
+          "activeTaskCount": 1
+        }
+      },
+      {
+        "op": "advanceMs",
+        "ms": 50
+      },
+      {
+        "op": "control",
+        "command": {
+          "type": "emergencyStop"
+        }
+      },
+      {
+        "op": "assert",
+        "expect": {
+          "actionsSinceLastAssert": [
+            {
+              "type": "key_up",
+              "key": {
+                "kind": "named",
+                "name": "C"
+              }
+            }
+          ],
+          "heldKeys": [],
+          "activeTaskCount": 0,
+          "emergencyStopped": true
+        }
+      },
+      {
+        "op": "advanceMs",
+        "ms": 1000
+      },
+      {
+        "op": "assert",
+        "expect": {
+          "actionsSinceLastAssert": [],
+          "activeTaskCount": 0
+        }
+      }
+    ]
+  },
+  {
+    "id": "engine-nested-repeat-times-run-until-idle",
+    "description": "嵌套 repeat_times 计数帧执行精确次数且无账本残留",
+    "setup": {
+      "profiles": [
+        {
+          "id": "p1",
+          "name": "默认方案",
+          "notes": "",
+          "order": 0,
+          "bindings": [
+            {
+              "id": "b1",
+              "trigger": {
+                "type": "mouse_button",
+                "button": "X1"
+              },
+              "mode": "onPress",
+              "blockOriginal": true,
+              "retriggerPolicy": "ignoreIfRunning",
+              "repeatIntervalMs": 10,
+              "intervalIncludesBodyDelay": true,
+              "macroId": "m1",
+              "onPressMacroId": null,
+              "onReleaseMacroId": null
+            }
+          ],
+          "createdAt": "2026-12-29T00:00:00Z",
+          "updatedAt": "2026-12-29T00:00:00Z"
+        }
+      ],
+      "activeProfileId": "p1",
+      "macros": [
+        {
+          "id": "m1",
+          "ir": {
+            "irVersion": 1,
+            "root": {
+              "type": "repeat_times",
+              "count": 5,
+              "steps": [
+                {
+                  "type": "repeat_times",
+                  "count": 4,
+                  "steps": [
+                    {
+                      "type": "mouse_click",
+                      "button": "Middle",
+                      "holdMs": 2
+                    }
+                  ]
+                }
+              ]
+            }
+          }
+        }
+      ],
+      "masterEnabled": true,
+      "rngSeed": 1,
+      "startTimeMs": 0
+    },
+    "steps": [
+      {
+        "op": "hook",
+        "event": {
+          "kind": "mouseDown",
+          "mouseButton": "X1"
+        }
+      },
+      {
+        "op": "assert",
+        "expect": {
+          "activeTaskCount": 1
+        }
+      },
+      {
+        "op": "runUntilIdle",
+        "maxVirtualMs": 500
+      },
+      {
+        "op": "assert",
+        "expect": {
+          "activeTaskCount": 0,
+          "heldMouseButtons": [],
+          "heldKeys": []
+        }
+      }
+    ]
+  },
+  {
+    "id": "engine-explicit-scancode-keyref-passthrough",
+    "description": "显式 ScanCode KeyRef 原样透传且 display_key 为 SC(code)",
+    "setup": {
+      "profiles": [
+        {
+          "id": "p1",
+          "name": "默认方案",
+          "notes": "",
+          "order": 0,
+          "bindings": [
+            {
+              "id": "b1",
+              "trigger": {
+                "type": "mouse_button",
+                "button": "X1"
+              },
+              "mode": "onPress",
+              "blockOriginal": true,
+              "retriggerPolicy": "ignoreIfRunning",
+              "repeatIntervalMs": 10,
+              "intervalIncludesBodyDelay": true,
+              "macroId": "m1",
+              "onPressMacroId": null,
+              "onReleaseMacroId": null
+            }
+          ],
+          "createdAt": "2026-12-29T00:00:00Z",
+          "updatedAt": "2026-12-29T00:00:00Z"
+        }
+      ],
+      "activeProfileId": "p1",
+      "macros": [
+        {
+          "id": "m1",
+          "ir": {
+            "irVersion": 1,
+            "root": {
+              "type": "sequence",
+              "steps": [
+                {
+                  "type": "key_down",
+                  "key": {
+                    "kind": "scanCode",
+                    "code": 222,
+                    "extended": false
+                  }
+                },
+                {
+                  "type": "delay_ms",
+                  "ms": 10
+                },
+                {
+                  "type": "key_up",
+                  "key": {
+                    "kind": "scanCode",
+                    "code": 222,
+                    "extended": false
+                  }
+                }
+              ]
+            }
+          }
+        }
+      ],
+      "masterEnabled": true,
+      "rngSeed": 1,
+      "startTimeMs": 0
+    },
+    "steps": [
+      {
+        "op": "hook",
+        "event": {
+          "kind": "mouseDown",
+          "mouseButton": "X1"
+        }
+      },
+      {
+        "op": "assert",
+        "expect": {
+          "actionsSinceLastAssert": [
+            {
+              "type": "key_down",
+              "key": {
+                "kind": "scanCode",
+                "code": 222,
+                "extended": false
+              }
+            }
+          ],
+          "heldKeys": [
+            "SC(222)"
+          ],
+          "activeTaskCount": 1
+        }
+      },
+      {
+        "op": "advanceMs",
+        "ms": 10
+      },
+      {
+        "op": "assert",
+        "expect": {
+          "actionsSinceLastAssert": [
+            {
+              "type": "key_up",
+              "key": {
+                "kind": "scanCode",
+                "code": 222,
+                "extended": false
+              }
+            }
+          ],
+          "heldKeys": [],
+          "activeTaskCount": 0
+        }
+      }
+    ]
+  },
+  {
+    "id": "engine-pair-null-release-program-fallback-release",
+    "description": "pressReleasePair 无松开宏时物理松开立即释放会话账本",
+    "setup": {
+      "profiles": [
+        {
+          "id": "p1",
+          "name": "默认方案",
+          "notes": "",
+          "order": 0,
+          "bindings": [
+            {
+              "id": "b1",
+              "trigger": {
+                "type": "mouse_button",
+                "button": "X1"
+              },
+              "mode": "pressReleasePair",
+              "blockOriginal": true,
+              "retriggerPolicy": "ignoreIfRunning",
+              "repeatIntervalMs": 10,
+              "intervalIncludesBodyDelay": true,
+              "macroId": null,
+              "onPressMacroId": "mp",
+              "onReleaseMacroId": null
+            }
+          ],
+          "createdAt": "2026-12-29T00:00:00Z",
+          "updatedAt": "2026-12-29T00:00:00Z"
+        }
+      ],
+      "activeProfileId": "p1",
+      "macros": [
+        {
+          "id": "mp",
+          "ir": {
+            "irVersion": 1,
+            "root": {
+              "type": "sequence",
+              "steps": [
+                {
+                  "type": "key_down",
+                  "key": {
+                    "kind": "named",
+                    "name": "LSHIFT"
+                  }
+                },
+                {
+                  "type": "delay_ms",
+                  "ms": 500
+                }
+              ]
+            }
+          }
+        }
+      ],
+      "masterEnabled": true,
+      "rngSeed": 1,
+      "startTimeMs": 0
+    },
+    "steps": [
+      {
+        "op": "hook",
+        "event": {
+          "kind": "mouseDown",
+          "mouseButton": "X1"
+        }
+      },
+      {
+        "op": "assert",
+        "expect": {
+          "actionsSinceLastAssert": [
+            {
+              "type": "key_down",
+              "key": {
+                "kind": "named",
+                "name": "LSHIFT"
+              }
+            }
+          ],
+          "heldKeys": [
+            "LSHIFT"
+          ],
+          "activeTaskCount": 1
+        }
+      },
+      {
+        "op": "hook",
+        "event": {
+          "kind": "mouseUp",
+          "mouseButton": "X1"
+        }
+      },
+      {
+        "op": "assert",
+        "expect": {
+          "actionsSinceLastAssert": [
+            {
+              "type": "key_up",
+              "key": {
+                "kind": "named",
+                "name": "LSHIFT"
+              }
+            }
+          ],
+          "heldKeys": [],
+          "activeTaskCount": 0
+        }
+      },
+      {
+        "op": "advanceMs",
+        "ms": 1000
+      },
+      {
+        "op": "assert",
+        "expect": {
+          "actionsSinceLastAssert": [],
+          "activeTaskCount": 0
+        }
+      }
+    ]
+  },
+  {
+    "id": "engine-reload-routing-unchanged-keeps-running-task",
+    "description": "reloadRouting 控制命令：绑定未变时运行中的任务继续运行",
+    "setup": {
+      "profiles": [
+        {
+          "id": "p1",
+          "name": "默认方案",
+          "notes": "",
+          "order": 0,
+          "bindings": [
+            {
+              "id": "b1",
+              "trigger": {
+                "type": "mouse_button",
+                "button": "X1"
+              },
+              "mode": "holdRepeat",
+              "blockOriginal": true,
+              "retriggerPolicy": "ignoreIfRunning",
+              "repeatIntervalMs": 50,
+              "intervalIncludesBodyDelay": true,
+              "macroId": "m1",
+              "onPressMacroId": null,
+              "onReleaseMacroId": null
+            }
+          ],
+          "createdAt": "2026-12-29T00:00:00Z",
+          "updatedAt": "2026-12-29T00:00:00Z"
+        }
+      ],
+      "activeProfileId": "p1",
+      "macros": [
+        {
+          "id": "m1",
+          "ir": {
+            "irVersion": 1,
+            "root": {
+              "type": "mouse_click",
+              "button": "Left",
+              "holdMs": 5
+            }
+          }
+        }
+      ],
+      "masterEnabled": true,
+      "rngSeed": 1,
+      "startTimeMs": 0
+    },
+    "steps": [
+      {
+        "op": "hook",
+        "event": {
+          "kind": "mouseDown",
+          "mouseButton": "X1"
+        }
+      },
+      {
+        "op": "assert",
+        "expect": {
+          "activeTaskCount": 1,
+          "heldMouseButtons": [
+            "Left"
+          ],
+          "actionsSinceLastAssert": [
+            {
+              "type": "mouse_down",
+              "button": "Left"
+            }
+          ]
+        }
+      },
+      {
+        "op": "control",
+        "command": {
+          "type": "reloadRouting"
+        }
+      },
+      {
+        "op": "assert",
+        "expect": {
+          "activeTaskCount": 1,
+          "heldMouseButtons": [
+            "Left"
+          ],
+          "actionsSinceLastAssert": []
+        }
+      },
+      {
+        "op": "hook",
+        "event": {
+          "kind": "mouseUp",
+          "mouseButton": "X1"
+        }
+      },
+      {
+        "op": "assert",
+        "expect": {
+          "activeTaskCount": 0,
+          "heldMouseButtons": [],
+          "actionsSinceLastAssert": [
+            {
+              "type": "mouse_up",
+              "button": "Left"
+            }
+          ]
         }
       }
     ]

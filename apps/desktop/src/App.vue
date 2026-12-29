@@ -1,10 +1,35 @@
 <script setup lang="ts">
-// 阶段 0 最小骨架：阶段 1 由前端 Agent 按 PRD 第 15 节实现 4 个完整页面与常驻顶栏。
+import {
+  NConfigProvider,
+  NDialogProvider,
+  NMessageProvider,
+  dateZhCN,
+  zhCN,
+  type GlobalThemeOverrides,
+} from "naive-ui";
+import AppShell from "./components/AppShell.vue";
+
+const themeOverrides: GlobalThemeOverrides = {
+  common: {
+    primaryColor: "#2563eb",
+    primaryColorHover: "#3b82f6",
+    primaryColorPressed: "#1d4ed8",
+    primaryColorSuppl: "#2563eb",
+    borderRadius: "6px",
+  },
+};
 </script>
 
 <template>
-  <main class="stage0-shell">
-    <h1>MacroBridge</h1>
-    <p>阶段 0 契约已冻结，前端页面由阶段 1 并行开发实现。</p>
-  </main>
+  <NConfigProvider
+    :locale="zhCN"
+    :date-locale="dateZhCN"
+    :theme-overrides="themeOverrides"
+  >
+    <NMessageProvider>
+      <NDialogProvider>
+        <AppShell />
+      </NDialogProvider>
+    </NMessageProvider>
+  </NConfigProvider>
 </template>

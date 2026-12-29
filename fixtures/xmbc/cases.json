@@ -173,5 +173,753 @@
       "errorCode": "XMBC_UNKNOWN_TAG",
       "warningsContain": []
     }
+  },
+  {
+    "id": "xmbc-modifier-8key-fixed-order",
+    "input": "{LWIN}{SHIFT}{ALT}{CTRL}K",
+    "expect": {
+      "ok": true,
+      "irSnapshot": {
+        "type": "sequence",
+        "steps": [
+          { "type": "key_down", "key": { "kind": "named", "name": "LCTRL" } },
+          { "type": "key_down", "key": { "kind": "named", "name": "LALT" } },
+          { "type": "key_down", "key": { "kind": "named", "name": "LSHIFT" } },
+          { "type": "key_down", "key": { "kind": "named", "name": "LWIN" } },
+          { "type": "key_tap", "key": { "kind": "named", "name": "K" }, "holdMs": 10 },
+          { "type": "key_up", "key": { "kind": "named", "name": "LWIN" } },
+          { "type": "key_up", "key": { "kind": "named", "name": "LSHIFT" } },
+          { "type": "key_up", "key": { "kind": "named", "name": "LALT" } },
+          { "type": "key_up", "key": { "kind": "named", "name": "LCTRL" } }
+        ]
+      },
+      "warningsContain": [],
+      "exportOk": false
+    }
+  },
+  {
+    "id": "xmbc-right-modifiers-order",
+    "input": "{RCTRL}{RALT}{RSHIFT}{RWIN}X",
+    "expect": {
+      "ok": true,
+      "irSnapshot": {
+        "type": "sequence",
+        "steps": [
+          { "type": "key_down", "key": { "kind": "named", "name": "RCTRL" } },
+          { "type": "key_down", "key": { "kind": "named", "name": "RALT" } },
+          { "type": "key_down", "key": { "kind": "named", "name": "RSHIFT" } },
+          { "type": "key_down", "key": { "kind": "named", "name": "RWIN" } },
+          { "type": "key_tap", "key": { "kind": "named", "name": "X" }, "holdMs": 10 },
+          { "type": "key_up", "key": { "kind": "named", "name": "RWIN" } },
+          { "type": "key_up", "key": { "kind": "named", "name": "RSHIFT" } },
+          { "type": "key_up", "key": { "kind": "named", "name": "RALT" } },
+          { "type": "key_up", "key": { "kind": "named", "name": "RCTRL" } }
+        ]
+      },
+      "warningsContain": [],
+      "exportOk": false
+    }
+  },
+  {
+    "id": "xmbc-tag-case-insensitive-lowercase-letter",
+    "input": "{cTrL}{sHiFt}a",
+    "expect": {
+      "ok": true,
+      "irSnapshot": {
+        "type": "sequence",
+        "steps": [
+          { "type": "key_down", "key": { "kind": "named", "name": "LCTRL" } },
+          { "type": "key_down", "key": { "kind": "named", "name": "LSHIFT" } },
+          { "type": "key_tap", "key": { "kind": "named", "name": "A" }, "holdMs": 10 },
+          { "type": "key_up", "key": { "kind": "named", "name": "LSHIFT" } },
+          { "type": "key_up", "key": { "kind": "named", "name": "LCTRL" } }
+        ]
+      },
+      "warningsContain": [],
+      "exportOk": false
+    }
+  },
+  {
+    "id": "xmbc-modifier-with-colon-param-rejected",
+    "input": "{CTRL:1}A",
+    "expect": {
+      "ok": false,
+      "errorCode": "XMBC_BAD_PARAM",
+      "warningsContain": []
+    }
+  },
+  {
+    "id": "xmbc-lctrl-alias-not-official",
+    "input": "{LCTRL}A",
+    "expect": {
+      "ok": false,
+      "errorCode": "XMBC_UNKNOWN_TAG",
+      "warningsContain": []
+    }
+  },
+  {
+    "id": "xmbc-esc-alias-not-official",
+    "input": "{ESC}",
+    "expect": {
+      "ok": false,
+      "errorCode": "XMBC_UNKNOWN_TAG",
+      "warningsContain": []
+    }
+  },
+  {
+    "id": "xmbc-clear-at-end-no-dangling-empty-steps",
+    "input": "{CTRL}{CLEAR}",
+    "expect": {
+      "ok": true,
+      "irSnapshot": { "type": "sequence", "steps": [] },
+      "warningsContain": [],
+      "exportText": "",
+      "exportOk": true
+    }
+  },
+  {
+    "id": "xmbc-clear-keeps-pending-hold-ms",
+    "input": "{HOLDMS:45}{CTRL}{CLEAR}B",
+    "expect": {
+      "ok": true,
+      "irSnapshot": {
+        "type": "sequence",
+        "steps": [
+          { "type": "key_tap", "key": { "kind": "named", "name": "B" }, "holdMs": 45 }
+        ]
+      },
+      "warningsContain": [],
+      "exportText": "{HOLDMS:45}B",
+      "exportOk": true
+    }
+  },
+  {
+    "id": "xmbc-apps-is-clickable-not-modifier",
+    "input": "{APPS}A",
+    "expect": {
+      "ok": true,
+      "irSnapshot": {
+        "type": "sequence",
+        "steps": [
+          { "type": "key_tap", "key": { "kind": "named", "name": "APPS" }, "holdMs": 10 },
+          { "type": "key_tap", "key": { "kind": "named", "name": "A" }, "holdMs": 10 }
+        ]
+      },
+      "warningsContain": [],
+      "exportText": "{HOLDMS:10}{APPS}{HOLDMS:10}A",
+      "exportOk": true
+    }
+  },
+  {
+    "id": "xmbc-navigation-edit-tags",
+    "input": "{DEL}{INS}{PGUP}{PGDN}{HOME}{END}{RETURN}{ESCAPE}{BACKSPACE}{TAB}{SPACE}",
+    "expect": {
+      "ok": true,
+      "exportText": "{HOLDMS:10}{DEL}{HOLDMS:10}{INS}{HOLDMS:10}{PGUP}{HOLDMS:10}{PGDN}{HOLDMS:10}{HOME}{HOLDMS:10}{END}{HOLDMS:10}{RETURN}{HOLDMS:10}{ESCAPE}{HOLDMS:10}{BACKSPACE}{HOLDMS:10}{TAB}{HOLDMS:10}{SPACE}",
+      "exportOk": true,
+      "warningsContain": []
+    }
+  },
+  {
+    "id": "xmbc-lock-system-prtscn-pause-tags",
+    "input": "{CAPSLOCK}{NUMLOCK}{SCROLLLOCK}{BREAK}{CTRLBREAK}{PRTSCN}{PAUSE}",
+    "expect": {
+      "ok": true,
+      "exportText": "{HOLDMS:10}{CAPSLOCK}{HOLDMS:10}{NUMLOCK}{HOLDMS:10}{SCROLLLOCK}{HOLDMS:10}{BREAK}{HOLDMS:10}{CTRLBREAK}{HOLDMS:10}{PRTSCN}{HOLDMS:10}{PAUSE}",
+      "exportOk": true,
+      "warningsContain": []
+    }
+  },
+  {
+    "id": "xmbc-function-keys-f1-f13-f24",
+    "input": "{F1}{F13}{F24}",
+    "expect": {
+      "ok": true,
+      "irSnapshot": {
+        "type": "sequence",
+        "steps": [
+          { "type": "key_tap", "key": { "kind": "named", "name": "F1" }, "holdMs": 10 },
+          { "type": "key_tap", "key": { "kind": "named", "name": "F13" }, "holdMs": 10 },
+          { "type": "key_tap", "key": { "kind": "named", "name": "F24" }, "holdMs": 10 }
+        ]
+      },
+      "exportText": "{HOLDMS:10}{F1}{HOLDMS:10}{F13}{HOLDMS:10}{F24}",
+      "exportOk": true,
+      "warningsContain": []
+    }
+  },
+  {
+    "id": "xmbc-f25-out-of-range-unknown",
+    "input": "{F25}",
+    "expect": { "ok": false, "errorCode": "XMBC_UNKNOWN_TAG", "warningsContain": [] }
+  },
+  {
+    "id": "xmbc-f01-leading-zero-unknown",
+    "input": "{F01}",
+    "expect": { "ok": false, "errorCode": "XMBC_UNKNOWN_TAG", "warningsContain": [] }
+  },
+  {
+    "id": "xmbc-numpad-operators-mapping",
+    "input": "{NUM0}{NUM+}{NUM-}{NUM*}{NUM.}{NUMENTER}",
+    "expect": {
+      "ok": true,
+      "irSnapshot": {
+        "type": "sequence",
+        "steps": [
+          { "type": "key_tap", "key": { "kind": "named", "name": "NUM0" }, "holdMs": 10 },
+          { "type": "key_tap", "key": { "kind": "named", "name": "NUMADD" }, "holdMs": 10 },
+          { "type": "key_tap", "key": { "kind": "named", "name": "NUMSUB" }, "holdMs": 10 },
+          { "type": "key_tap", "key": { "kind": "named", "name": "NUMMUL" }, "holdMs": 10 },
+          { "type": "key_tap", "key": { "kind": "named", "name": "NUMDEC" }, "holdMs": 10 },
+          { "type": "key_tap", "key": { "kind": "named", "name": "NUMENTER" }, "holdMs": 10 }
+        ]
+      },
+      "exportOk": true,
+      "warningsContain": []
+    }
+  },
+  {
+    "id": "xmbc-vkc-65-virtual-key",
+    "input": "{VKC:65}",
+    "expect": {
+      "ok": true,
+      "irSnapshot": {
+        "type": "sequence",
+        "steps": [
+          { "type": "key_tap", "key": { "kind": "virtualKey", "code": 65 }, "holdMs": 10 }
+        ]
+      },
+      "exportText": "{HOLDMS:10}{VKC:65}",
+      "exportOk": true,
+      "warningsContain": []
+    }
+  },
+  {
+    "id": "xmbc-ext-37-maps-virtual-key",
+    "input": "{EXT:37}",
+    "expect": {
+      "ok": true,
+      "irSnapshot": {
+        "type": "sequence",
+        "steps": [
+          { "type": "key_tap", "key": { "kind": "virtualKey", "code": 37 }, "holdMs": 10 }
+        ]
+      },
+      "exportText": "{HOLDMS:10}{VKC:37}",
+      "exportOk": true,
+      "warningsContain": []
+    }
+  },
+  {
+    "id": "xmbc-vkc-0-out-of-range",
+    "input": "{VKC:0}",
+    "expect": { "ok": false, "errorCode": "XMBC_BAD_PARAM", "warningsContain": [] }
+  },
+  {
+    "id": "xmbc-vkc-255-out-of-range-whereas-sc-allows",
+    "input": "{VKC:255}",
+    "expect": { "ok": false, "errorCode": "XMBC_BAD_PARAM", "warningsContain": [] }
+  },
+  {
+    "id": "xmbc-sc-1-and-255-boundaries",
+    "input": "{SC:1}{SC:255}",
+    "expect": {
+      "ok": true,
+      "irSnapshot": {
+        "type": "sequence",
+        "steps": [
+          { "type": "key_tap", "key": { "kind": "scanCode", "code": 1, "extended": false }, "holdMs": 10 },
+          { "type": "key_tap", "key": { "kind": "scanCode", "code": 255, "extended": false }, "holdMs": 10 }
+        ]
+      },
+      "exportText": "{HOLDMS:10}{SC:1}{HOLDMS:10}{SC:255}",
+      "exportOk": true,
+      "warningsContain": []
+    }
+  },
+  {
+    "id": "xmbc-sce-256-out-of-range",
+    "input": "{SCE:256}",
+    "expect": { "ok": false, "errorCode": "XMBC_BAD_PARAM", "warningsContain": [] }
+  },
+  {
+    "id": "xmbc-sc-missing-colon-bad-param",
+    "input": "{SC}",
+    "expect": { "ok": false, "errorCode": "XMBC_BAD_PARAM", "warningsContain": [] }
+  },
+  {
+    "id": "xmbc-wait-seconds-to-ms",
+    "input": "{WAIT:2}",
+    "expect": {
+      "ok": true,
+      "irSnapshot": {
+        "type": "sequence",
+        "steps": [ { "type": "delay_ms", "ms": 2000 } ]
+      },
+      "exportText": "{WAITMS:2000}",
+      "exportOk": true,
+      "warningsContain": []
+    }
+  },
+  {
+    "id": "xmbc-wait-601-seconds-over-limit",
+    "input": "{WAIT:601}",
+    "expect": { "ok": false, "errorCode": "XMBC_BAD_PARAM", "warningsContain": [] }
+  },
+  {
+    "id": "xmbc-wait-decimal-rejected",
+    "input": "{WAIT:1.5}",
+    "expect": { "ok": false, "errorCode": "XMBC_BAD_PARAM", "warningsContain": [] }
+  },
+  {
+    "id": "xmbc-waitms-zero-and-random",
+    "input": "{WAITMS:0}{WAITMS:50-150}",
+    "expect": {
+      "ok": true,
+      "irSnapshot": {
+        "type": "sequence",
+        "steps": [
+          { "type": "delay_ms", "ms": 0 },
+          { "type": "random_delay_ms", "minMs": 50, "maxMs": 150 }
+        ]
+      },
+      "exportText": "{WAITMS:0}{WAITMS:50-150}",
+      "exportOk": true,
+      "warningsContain": []
+    }
+  },
+  {
+    "id": "xmbc-waitms-random-equal-bounds",
+    "input": "{WAITMS:100-100}",
+    "expect": {
+      "ok": true,
+      "irSnapshot": {
+        "type": "sequence",
+        "steps": [ { "type": "random_delay_ms", "minMs": 100, "maxMs": 100 } ]
+      },
+      "exportText": "{WAITMS:100-100}",
+      "exportOk": true,
+      "warningsContain": []
+    }
+  },
+  {
+    "id": "xmbc-waitms-random-inverted-bounds",
+    "input": "{WAITMS:200-100}",
+    "expect": { "ok": false, "errorCode": "XMBC_BAD_PARAM", "warningsContain": [] }
+  },
+  {
+    "id": "xmbc-waitms-negative-value",
+    "input": "{WAITMS:-5}",
+    "expect": { "ok": false, "errorCode": "XMBC_BAD_PARAM", "warningsContain": [] }
+  },
+  {
+    "id": "xmbc-waitms-double-dash-invalid",
+    "input": "{WAITMS:10-20-30}",
+    "expect": { "ok": false, "errorCode": "XMBC_BAD_PARAM", "warningsContain": [] }
+  },
+  {
+    "id": "xmbc-waitms-no-colon-bad-param",
+    "input": "{WAITMS}",
+    "expect": { "ok": false, "errorCode": "XMBC_BAD_PARAM", "warningsContain": [] }
+  },
+  {
+    "id": "xmbc-waitms100-no-colon-unknown-typo",
+    "input": "{WAITMS100}",
+    "expect": { "ok": false, "errorCode": "XMBC_UNKNOWN_TAG", "warningsContain": [] }
+  },
+  {
+    "id": "xmbc-hold-applies-only-next-key",
+    "input": "{HOLD:1}AB",
+    "expect": {
+      "ok": true,
+      "irSnapshot": {
+        "type": "sequence",
+        "steps": [
+          { "type": "key_tap", "key": { "kind": "named", "name": "A" }, "holdMs": 1000 },
+          { "type": "key_tap", "key": { "kind": "named", "name": "B" }, "holdMs": 10 }
+        ]
+      },
+      "exportText": "{HOLDMS:1000}A{HOLDMS:10}B",
+      "exportOk": true,
+      "warningsContain": []
+    }
+  },
+  {
+    "id": "xmbc-holdms-overwritten-by-newer-hold",
+    "input": "{HOLDMS:200}{HOLDMS:35}{LMB}",
+    "expect": {
+      "ok": true,
+      "irSnapshot": {
+        "type": "sequence",
+        "steps": [
+          { "type": "mouse_click", "button": "Left", "holdMs": 35 }
+        ]
+      },
+      "exportText": "{HOLDMS:35}{LMB}",
+      "exportOk": true,
+      "warningsContain": []
+    }
+  },
+  {
+    "id": "xmbc-holdms-unconsumed-at-end-dropped-silently",
+    "input": "A{HOLDMS:999}",
+    "expect": {
+      "ok": true,
+      "irSnapshot": {
+        "type": "sequence",
+        "steps": [
+          { "type": "key_tap", "key": { "kind": "named", "name": "A" }, "holdMs": 10 }
+        ]
+      },
+      "warningsContain": [],
+      "exportOk": true
+    }
+  },
+  {
+    "id": "xmbc-mouse-clicks-five-buttons",
+    "input": "{LMB}{RMB}{MMB}{MB4}{MB5}",
+    "expect": {
+      "ok": true,
+      "irSnapshot": {
+        "type": "sequence",
+        "steps": [
+          { "type": "mouse_click", "button": "Left", "holdMs": 10 },
+          { "type": "mouse_click", "button": "Right", "holdMs": 10 },
+          { "type": "mouse_click", "button": "Middle", "holdMs": 10 },
+          { "type": "mouse_click", "button": "X1", "holdMs": 10 },
+          { "type": "mouse_click", "button": "X2", "holdMs": 10 }
+        ]
+      },
+      "exportText": "{HOLDMS:10}{LMB}{HOLDMS:10}{RMB}{HOLDMS:10}{MMB}{HOLDMS:10}{MB4}{HOLDMS:10}{MB5}",
+      "exportOk": true,
+      "warningsContain": []
+    }
+  },
+  {
+    "id": "xmbc-mouse-down-up-right-middle-side-buttons",
+    "input": "{RMBD}{RMBU}{MMBD}{MMBU}{MB4D}{MB4U}{MB5D}{MB5U}",
+    "expect": {
+      "ok": true,
+      "irSnapshot": {
+        "type": "sequence",
+        "steps": [
+          { "type": "mouse_down", "button": "Right" },
+          { "type": "mouse_up", "button": "Right" },
+          { "type": "mouse_down", "button": "Middle" },
+          { "type": "mouse_up", "button": "Middle" },
+          { "type": "mouse_down", "button": "X1" },
+          { "type": "mouse_up", "button": "X1" },
+          { "type": "mouse_down", "button": "X2" },
+          { "type": "mouse_up", "button": "X2" }
+        ]
+      },
+      "exportText": "{RMBD}{RMBU}{MMBD}{MMBU}{MB4D}{MB4U}{MB5D}{MB5U}",
+      "exportOk": true,
+      "warningsContain": []
+    }
+  },
+  {
+    "id": "xmbc-mouse-click-keeps-pending-modifier-for-next-key",
+    "input": "{CTRL}{LMB}C",
+    "expect": {
+      "ok": true,
+      "irSnapshot": {
+        "type": "sequence",
+        "steps": [
+          { "type": "mouse_click", "button": "Left", "holdMs": 10 },
+          { "type": "key_down", "key": { "kind": "named", "name": "LCTRL" } },
+          { "type": "key_tap", "key": { "kind": "named", "name": "C" }, "holdMs": 10 },
+          { "type": "key_up", "key": { "kind": "named", "name": "LCTRL" } }
+        ]
+      },
+      "exportText": "{HOLDMS:10}{LMB}{CTRL}{HOLDMS:10}C",
+      "exportOk": true,
+      "warningsContain": []
+    }
+  },
+  {
+    "id": "xmbc-ctrl-lmb-then-end-dangling",
+    "input": "{CTRL}{LMB}",
+    "expect": { "ok": false, "errorCode": "XMBC_DANGLING_MODIFIER", "warningsContain": [] }
+  },
+  {
+    "id": "xmbc-mouse-down-does-not-consume-holdms",
+    "input": "{HOLDMS:70}{LMBD}{LMBU}{LMB}",
+    "expect": {
+      "ok": true,
+      "irSnapshot": {
+        "type": "sequence",
+        "steps": [
+          { "type": "mouse_down", "button": "Left" },
+          { "type": "mouse_up", "button": "Left" },
+          { "type": "mouse_click", "button": "Left", "holdMs": 70 }
+        ]
+      },
+      "exportOk": true,
+      "warningsContain": []
+    }
+  },
+  {
+    "id": "xmbc-compat-aliases-xmb1-xmb2-family",
+    "input": "{XMB1}{XMB2}{XMB1D}{XMB1U}{XMB2D}{XMB2U}",
+    "expect": {
+      "ok": true,
+      "irSnapshot": {
+        "type": "sequence",
+        "steps": [
+          { "type": "mouse_click", "button": "X1", "holdMs": 10 },
+          { "type": "mouse_click", "button": "X2", "holdMs": 10 },
+          { "type": "mouse_down", "button": "X1" },
+          { "type": "mouse_up", "button": "X1" },
+          { "type": "mouse_down", "button": "X2" },
+          { "type": "mouse_up", "button": "X2" }
+        ]
+      },
+      "exportText": "{HOLDMS:10}{MB4}{HOLDMS:10}{MB5}{MB4D}{MB4U}{MB5D}{MB5U}",
+      "exportOk": true,
+      "warningsContain": []
+    }
+  },
+  {
+    "id": "xmbc-wheel-four-tags",
+    "input": "{MWUP}{MWDN}{TILTL}{TILTR}",
+    "expect": {
+      "ok": true,
+      "irSnapshot": {
+        "type": "sequence",
+        "steps": [
+          { "type": "mouse_wheel_vertical", "clicks": 1 },
+          { "type": "mouse_wheel_vertical", "clicks": -1 },
+          { "type": "mouse_wheel_horizontal", "clicks": -1 },
+          { "type": "mouse_wheel_horizontal", "clicks": 1 }
+        ]
+      },
+      "exportText": "{MWUP}{MWDN}{TILTL}{TILTR}",
+      "exportOk": true,
+      "warningsContain": []
+    }
+  },
+  {
+    "id": "xmbc-madd-extreme-valid-bounds",
+    "input": "{MADD:-1000000,1000000}",
+    "expect": {
+      "ok": true,
+      "irSnapshot": {
+        "type": "sequence",
+        "steps": [ { "type": "mouse_move_relative", "dx": -1000000, "dy": 1000000 } ]
+      },
+      "exportText": "{MADD:-1000000,1000000}",
+      "exportOk": true,
+      "warningsContain": []
+    }
+  },
+  {
+    "id": "xmbc-madd-axis-over-limit",
+    "input": "{MADD:1000001,0}",
+    "expect": { "ok": false, "errorCode": "XMBC_BAD_PARAM", "warningsContain": [] }
+  },
+  {
+    "id": "xmbc-mxadd-unsupported-not-silent",
+    "input": "{MXADD:15}",
+    "expect": { "ok": false, "errorCode": "XMBC_UNSUPPORTED_TAG", "warningsContain": [] }
+  },
+  {
+    "id": "xmbc-vol-plus-unsupported",
+    "input": "{VOL+}",
+    "expect": { "ok": false, "errorCode": "XMBC_UNSUPPORTED_TAG", "warningsContain": [] }
+  },
+  {
+    "id": "xmbc-cb-clipboard-unsupported",
+    "input": "{CB:hello}",
+    "expect": { "ok": false, "errorCode": "XMBC_UNSUPPORTED_TAG", "warningsContain": [] }
+  },
+  {
+    "id": "xmbc-run-without-colon-still-disabled",
+    "input": "{RUN}",
+    "expect": { "ok": false, "errorCode": "XMBC_RUN_DISABLED", "warningsContain": [] }
+  },
+  {
+    "id": "xmbc-press-with-param-unverified",
+    "input": "{PRESS:abc}",
+    "expect": { "ok": false, "errorCode": "XMBC_UNVERIFIED_TAG", "warningsContain": [] }
+  },
+  {
+    "id": "xmbc-malformed-nested-open-brace",
+    "input": "{{CTRL}}",
+    "expect": { "ok": false, "errorCode": "XMBC_MALFORMED_BRACE", "warningsContain": [] }
+  },
+  {
+    "id": "xmbc-malformed-unclosed-brace",
+    "input": "{CTRL",
+    "expect": { "ok": false, "errorCode": "XMBC_MALFORMED_BRACE", "warningsContain": [] }
+  },
+  {
+    "id": "xmbc-malformed-stray-closing-brace",
+    "input": "A}B",
+    "expect": { "ok": false, "errorCode": "XMBC_MALFORMED_BRACE", "warningsContain": [] }
+  },
+  {
+    "id": "xmbc-bare-lowercase-letters-no-shift",
+    "input": "abcz",
+    "expect": {
+      "ok": true,
+      "irSnapshot": {
+        "type": "sequence",
+        "steps": [
+          { "type": "key_tap", "key": { "kind": "named", "name": "A" }, "holdMs": 10 },
+          { "type": "key_tap", "key": { "kind": "named", "name": "B" }, "holdMs": 10 },
+          { "type": "key_tap", "key": { "kind": "named", "name": "C" }, "holdMs": 10 },
+          { "type": "key_tap", "key": { "kind": "named", "name": "Z" }, "holdMs": 10 }
+        ]
+      },
+      "exportText": "{HOLDMS:10}A{HOLDMS:10}B{HOLDMS:10}C{HOLDMS:10}Z",
+      "exportOk": true,
+      "warningsContain": []
+    }
+  },
+  {
+    "id": "xmbc-bare-exclaim-wraps-lshift-peephole-roundtrip",
+    "input": "!",
+    "expect": {
+      "ok": true,
+      "irSnapshot": {
+        "type": "sequence",
+        "steps": [
+          { "type": "key_down", "key": { "kind": "named", "name": "LSHIFT" } },
+          { "type": "key_tap", "key": { "kind": "named", "name": "1" }, "holdMs": 10 },
+          { "type": "key_up", "key": { "kind": "named", "name": "LSHIFT" } }
+        ]
+      },
+      "exportText": "{SHIFT}{HOLDMS:10}1",
+      "exportOk": true,
+      "warningsContain": []
+    }
+  },
+  {
+    "id": "xmbc-non-ascii-chinese-type-text",
+    "input": "你好世界",
+    "expect": {
+      "ok": true,
+      "irSnapshot": {
+        "type": "sequence",
+        "steps": [ { "type": "type_text", "text": "你好世界" } ]
+      },
+      "exportText": "你好世界",
+      "exportOk": true,
+      "warningsContain": []
+    }
+  },
+  {
+    "id": "xmbc-non-ascii-mixed-with-ascii-key",
+    "input": "中A文",
+    "expect": {
+      "ok": true,
+      "irSnapshot": {
+        "type": "sequence",
+        "steps": [
+          { "type": "type_text", "text": "中" },
+          { "type": "key_tap", "key": { "kind": "named", "name": "A" }, "holdMs": 10 },
+          { "type": "type_text", "text": "文" }
+        ]
+      },
+      "exportText": "中{HOLDMS:10}A文",
+      "exportOk": true,
+      "warningsContain": []
+    }
+  },
+  {
+    "id": "xmbc-crlf-ignored-in-middle-and-edges",
+    "input": "\r\nA\r\nB\n",
+    "expect": {
+      "ok": true,
+      "irSnapshot": {
+        "type": "sequence",
+        "steps": [
+          { "type": "key_tap", "key": { "kind": "named", "name": "A" }, "holdMs": 10 },
+          { "type": "key_tap", "key": { "kind": "named", "name": "B" }, "holdMs": 10 }
+        ]
+      },
+      "exportOk": true,
+      "warningsContain": []
+    }
+  },
+  {
+    "id": "xmbc-trim-whitespace-option-true",
+    "input": "  A  \tB  ",
+    "options": { "trimWhitespace": true },
+    "expect": {
+      "ok": true,
+      "irSnapshot": {
+        "type": "sequence",
+        "steps": [
+          { "type": "key_tap", "key": { "kind": "named", "name": "A" }, "holdMs": 10 },
+          { "type": "key_tap", "key": { "kind": "named", "name": "SPACE" }, "holdMs": 10 },
+          { "type": "key_tap", "key": { "kind": "named", "name": "SPACE" }, "holdMs": 10 },
+          { "type": "key_tap", "key": { "kind": "named", "name": "TAB" }, "holdMs": 10 },
+          { "type": "key_tap", "key": { "kind": "named", "name": "B" }, "holdMs": 10 }
+        ]
+      },
+      "exportOk": true,
+      "warningsContain": []
+    }
+  },
+  {
+    "id": "xmbc-trim-whitespace-default-false-keeps-spaces",
+    "input": " A ",
+    "expect": {
+      "ok": true,
+      "irSnapshot": {
+        "type": "sequence",
+        "steps": [
+          { "type": "key_tap", "key": { "kind": "named", "name": "SPACE" }, "holdMs": 10 },
+          { "type": "key_tap", "key": { "kind": "named", "name": "A" }, "holdMs": 10 },
+          { "type": "key_tap", "key": { "kind": "named", "name": "SPACE" }, "holdMs": 10 }
+        ]
+      },
+      "exportOk": true,
+      "warningsContain": []
+    }
+  },
+  {
+    "id": "xmbc-custom-click-hold-ms-option",
+    "input": "{LMB}A",
+    "options": { "clickHoldMs": 42 },
+    "expect": {
+      "ok": true,
+      "irSnapshot": {
+        "type": "sequence",
+        "steps": [
+          { "type": "mouse_click", "button": "Left", "holdMs": 42 },
+          { "type": "key_tap", "key": { "kind": "named", "name": "A" }, "holdMs": 42 }
+        ]
+      },
+      "exportText": "{HOLDMS:42}{LMB}{HOLDMS:42}A",
+      "exportOk": true,
+      "warningsContain": []
+    }
+  },
+  {
+    "id": "xmbc-error-after-chinese-char-still-unknown-tag",
+    "input": "中文{FOO}",
+    "expect": {
+      "ok": false,
+      "errorCode": "XMBC_UNKNOWN_TAG",
+      "errorCodesContain": ["XMBC_UNKNOWN_TAG"],
+      "warningsContain": []
+    }
+  },
+  {
+    "id": "xmbc-empty-input-empty-sequence",
+    "input": "",
+    "expect": {
+      "ok": true,
+      "irSnapshot": {
+        "irVersion": 1,
+        "root": { "type": "sequence", "steps": [] }
+      },
+      "exportText": "",
+      "exportOk": true,
+      "warningsContain": []
+    }
   }
 ]
