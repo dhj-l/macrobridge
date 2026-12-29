@@ -282,6 +282,20 @@ fn register_entries_best_effort(entries: &[NamedEntry]) -> Vec<i32> {
     ok_ids
 }
 
+/// 根据实际恢复成功的热键 id 集合计算未恢复（继续跳过）的热键标签，保证查询与运行状态一致。
+fn skipped_labels_for_registered(entries: &[NamedEntry], registered_ids: &[i32]) -> Vec<String> {
+    entries
+        .iter()
+        .filter(|(id, _, _, _)| {
+            i32::try_from(*id).map_or(true, |id_i32| !registered_ids.contains(&id_i32))
+        })
+        .map(|(_, label, combo, _)| match combo.lookup_key() {
+            Some(_) => format!("{label}（{}）", combo.display_label()),
+            None => format!("{label}（无法解析 VK）"),
+        })
+        .collect()
+}
+
 enum HotkeyThreadCommand {
     Update {
         hotkeys: HotkeySettings,
@@ -293,6 +307,7 @@ fn drain_hotkey_commands(
     cmd_rx: &Receiver<HotkeyThreadCommand>,
     current_hotkeys: &mut HotkeySettings,
     registered_ids: &mut Vec<i32>,
+    skipped_labels: &std::sync::Arc<std::sync::Mutex<Vec<String>>>,
 ) {
     while let Ok(cmd) = cmd_rx.try_recv() {
         let HotkeyThreadCommand::Update { hotkeys, reply } = cmd;
@@ -303,12 +318,20 @@ fn drain_hotkey_commands(
             Ok(ids) => {
                 *registered_ids = ids;
                 *current_hotkeys = hotkeys;
+                if let Ok(mut guard) = skipped_labels.lock() {
+                    guard.clear();
+                }
                 let _ = reply.send(Ok(()));
             }
             Err(err) => {
-                // 新集合失败：尽力恢复旧的可用热键集合，绝不让旧急停热键悄悄永久丢失而不报告。
+                // 新集合失败：尽力恢复旧的可用热键集合，并把仍未恢复的项同步回 skipped_labels。
                 let restored = register_entries_best_effort(&named_entries(current_hotkeys));
+                let still_skipped =
+                    skipped_labels_for_registered(&named_entries(current_hotkeys), &restored);
                 *registered_ids = restored;
+                if let Ok(mut guard) = skipped_labels.lock() {
+                    *guard = still_skipped;
+                }
                 let _ = reply.send(Err(err));
             }
         }
@@ -366,7 +389,12 @@ fn run_hotkey_message_pump(
         if stop_requested.load(Ordering::Acquire) {
             break 'outer;
         }
-        drain_hotkey_commands(cmd_rx, &mut current_hotkeys, &mut registered_ids);
+        drain_hotkey_commands(
+            cmd_rx,
+            &mut current_hotkeys,
+            &mut registered_ids,
+            skipped_labels,
+        );
 
         while let Some(pm) = win32::msg::peek_next_message() {
             let message = pm.message();
@@ -374,7 +402,12 @@ fn run_hotkey_message_pump(
                 break 'outer;
             }
             if message == WM_APP_HOTKEY_COMMAND {
-                drain_hotkey_commands(cmd_rx, &mut current_hotkeys, &mut registered_ids);
+                drain_hotkey_commands(
+                    cmd_rx,
+                    &mut current_hotkeys,
+                    &mut registered_ids,
+                    skipped_labels,
+                );
                 continue;
             }
             if message == WM_HOTKEY {
@@ -390,7 +423,12 @@ fn run_hotkey_message_pump(
             win32::msg::translate_and_dispatch(&pm);
         }
 
-        drain_hotkey_commands(cmd_rx, &mut current_hotkeys, &mut registered_ids);
+        drain_hotkey_commands(
+            cmd_rx,
+            &mut current_hotkeys,
+            &mut registered_ids,
+            skipped_labels,
+        );
         win32::msg::wait_message_or_timeout(1_000);
     }
 
@@ -541,14 +579,8 @@ impl GlobalHotkeyManager {
         let _ = win32::msg::post_thread_message(self.thread_id, WM_APP_HOTKEY_COMMAND, 0, 0);
 
         match reply_rx.recv_timeout(HOTKEY_UPDATE_TIMEOUT) {
-            Ok(result) => {
-                if result.is_ok() {
-                    if let Ok(mut guard) = self.skipped_labels.lock() {
-                        guard.clear();
-                    }
-                }
-                result
-            }
+            // skipped_labels 已由热键线程在回复前按实际注册/恢复结果同步更新，避免并发更新互相覆盖。
+            Ok(result) => result,
             Err(_) => Err(ApiError::new(
                 "HOTKEY_UPDATE_TIMEOUT",
                 "热键重注册请求响应超时（2 秒），请检查热键线程状态",
@@ -600,6 +632,28 @@ mod tests {
         assert_eq!(ordered.len(), entries.len());
         assert_eq!(ordered[0].0, HOTKEY_ID_EMERGENCY);
         assert_eq!(ordered[0].3, HotkeyAction::EmergencyStop);
+    }
+
+    #[test]
+    fn skipped_labels_after_rollback_match_only_unregistered_entries() {
+        let hk = HotkeySettings::default();
+        let entries = named_entries(&hk);
+        // 模拟回滚后除总开关（Ctrl+Alt+M）外其余热键均恢复成功。
+        let registered: Vec<i32> = entries
+            .iter()
+            .filter(|e| e.0 != HOTKEY_ID_MASTER)
+            .map(|e| i32::try_from(e.0).unwrap_or(0))
+            .collect();
+        let skipped = skipped_labels_for_registered(&entries, &registered);
+        assert_eq!(skipped.len(), 1);
+        assert!(skipped[0].contains("总开关"));
+        assert!(skipped[0].contains("Ctrl+Alt+M"));
+
+        let all_registered: Vec<i32> = entries
+            .iter()
+            .map(|e| i32::try_from(e.0).unwrap_or(0))
+            .collect();
+        assert!(skipped_labels_for_registered(&entries, &all_registered).is_empty());
     }
 
     #[test]

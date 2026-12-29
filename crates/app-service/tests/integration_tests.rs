@@ -1436,3 +1436,81 @@ fn logs_never_contain_type_text_plaintext_and_batch_events_flow() {
     assert!(saw_log_file, "应生成磁盘滚动日志文件");
     let _ = events.log_batch_events();
 }
+
+#[test]
+fn unchanged_hotkeys_skip_os_reload_and_non_hotkey_settings_save() {
+    let h = new_harness();
+    let s = &h.service;
+    let before = s.get_settings().unwrap();
+    assert_eq!(
+        before.hotkeys.master_toggle,
+        core_types::HotkeyCombo::new(core_types::KeyRef::named("M"), true, true, false, false)
+    );
+
+    // 模拟启动时 Ctrl+Alt+M 因外部占用已被跳过：仅改普通字段不应触碰 OS 热键重注册，且正常原子落盘。
+    let mut patch = before.clone();
+    patch.click_hold_ms = 77;
+    patch.keyboard_mode = core_types::KeyboardMode::ScanCode;
+    let saved = s.update_settings(patch).expect("普通设置修改必须保存成功");
+    assert_eq!(saved.click_hold_ms, 77);
+    assert_eq!(s.get_settings().unwrap().hotkeys, before.hotkeys);
+    let disk = read_disk_config(h._dir.path());
+    assert_eq!(disk["settings"]["clickHoldMs"], json!(77));
+
+    // 显式修改热键仍走严格本地冲突校验，冲突时拒绝且不落盘。
+    let disk_before = read_disk_config(h._dir.path());
+    let mut bad_hotkey_patch = s.get_settings().unwrap();
+    bad_hotkey_patch.hotkeys.prev_profile = bad_hotkey_patch.hotkeys.master_toggle.clone();
+    assert!(s.update_settings(bad_hotkey_patch).is_err());
+    let disk_after = read_disk_config(h._dir.path());
+    assert_eq!(
+        disk_after["settings"]["hotkeys"]["prevProfile"],
+        disk_before["settings"]["hotkeys"]["prevProfile"]
+    );
+    assert_ne!(
+        s.get_settings().unwrap().hotkeys.prev_profile,
+        s.get_settings().unwrap().hotkeys.master_toggle
+    );
+}
+
+#[test]
+fn live_test_cancelled_by_profile_switch_is_not_completed() {
+    let h = new_harness();
+    let s = &h.service;
+    let mid = import_xmbc_macro(s, "A{WAITMS:2000}", Some("切方案取消真实测试宏"));
+    s.apply_macro_ir_draft(
+        mid.clone(),
+        json!({"irVersion":1,"root":{"type":"sequence","steps":[
+            {"type":"key_down","key":{"kind":"named","name":"A"}},
+            {"type":"delay_ms","ms":2000}
+        ]}}),
+    )
+    .unwrap();
+    let target = s
+        .create_profile("真实测试切换目标".to_string(), None)
+        .unwrap();
+    let sess = s.test_macro_live(mid, 0).unwrap();
+    wait_until("真实测试进入 Running", 1_500, || {
+        s.get_engine_status()
+            .ok()
+            .and_then(|st| st.active_test_session)
+            .map(|t| t.session_id == sess.session_id && t.status == TestSessionStatus::Running)
+            .unwrap_or(false)
+    });
+
+    s.switch_profile(target.id).expect("运行中切换方案");
+    wait_until(
+        "切方案后真实测试终态变为 Cancelled",
+        1_500,
+        || {
+            s.get_engine_status()
+                .ok()
+                .and_then(|st| st.active_test_session)
+                .map(|t| {
+                    t.session_id == sess.session_id && t.status == TestSessionStatus::Cancelled
+                })
+                .unwrap_or(false)
+        },
+    );
+    assert!(h.sink.currently_held_inputs().is_empty());
+}

@@ -26,7 +26,7 @@ use win_platform::hotkey::HotkeyAction;
 use win_platform::send_input_backend::WinSendInputBackend;
 use win_platform::timer::HighResWaitTimer;
 
-use crate::live_test::LiveTestShared;
+use crate::live_test::{live_test_status_from_outcome, LiveTestShared};
 use crate::logging::{LogHub, LOG_BATCH_MAX_ITEMS};
 use crate::state::{lock_or_recover, AppEvent, ConfigState, EventSink, ShellHooks};
 
@@ -319,12 +319,14 @@ pub fn run_engine_host(
     let mut last_status_dto: Option<EngineStatusDto> = None;
     let mut last_live_rev = ctx.live_test.revision();
     let mut ready_tx = Some(ready_tx);
+    let mut pending_profile_events: Vec<core_types::ProfileChangedEvent> = Vec::new();
 
     loop {
         if ctx.shutdown.load(Ordering::Acquire) {
             break;
         }
         notes.clear();
+        pending_profile_events.clear();
         let mut pending_replies: Vec<mpsc::SyncSender<Result<EngineStatusDto, ApiError>>> =
             Vec::new();
 
@@ -416,6 +418,7 @@ pub fn run_engine_host(
             &mut status_dirty,
             &mut tasks_dirty,
             &mut force_status_emit,
+            &mut pending_profile_events,
         );
 
         // 同步钩子路由快照与实时状态快照。
@@ -459,11 +462,12 @@ pub fn run_engine_host(
             }
         }
 
-        // 运行中的真实测试：session_id 从 running_tasks() 消失即更新终态。
+        // 兜底：若任务已从 running_tasks 消失但本轮未匹配到 MacroRunFinished 终态通知，
+        // 不得盲目标 Completed（只有 RunOutcome::Completed 才能标 Completed）。
         let live_rev_before = ctx.live_test.revision();
         {
             let mut inner = lock_or_recover(&ctx.live_test.inner);
-            let mut completed = false;
+            let mut fallback_changed = false;
             if let Some(rec) = inner.current.as_mut() {
                 if rec.status == core_types::TestSessionStatus::Running
                     && !tasks.iter().any(|t| t.task_id == rec.session_id)
@@ -477,14 +481,15 @@ pub fn run_engine_host(
                                 .unwrap_or_else(|| "后端故障保护触发，真实测试已终止".to_string()),
                         );
                     } else {
-                        rec.status = core_types::TestSessionStatus::Completed;
-                        rec.message = None;
+                        rec.status = core_types::TestSessionStatus::Cancelled;
+                        rec.message =
+                            Some("真实测试运行已提前结束（未收到 Completed 回报）".to_string());
                     }
-                    completed = true;
+                    fallback_changed = true;
                 }
             }
             drop(inner);
-            if completed {
+            if fallback_changed {
                 ctx.live_test.bump_revision();
                 tasks_dirty = true;
             }
@@ -535,13 +540,13 @@ pub fn run_engine_host(
         if state_critical_change || live_changed {
             force_status_emit = true;
         }
-        if status_dirty
+        let emit_status_now = status_dirty
             && (force_status_emit
-                || last_status_emit.elapsed() >= Duration::from_millis(STATUS_EMIT_MIN_INTERVAL_MS))
-        {
+                || last_status_emit.elapsed()
+                    >= Duration::from_millis(STATUS_EMIT_MIN_INTERVAL_MS));
+        if emit_status_now {
             ctx.event_sink
                 .emit_event(AppEvent::Status(status_dto.clone()));
-            ctx.shell_hooks.on_status_changed(&status_dto);
             status_dirty = false;
             force_status_emit = false;
             last_status_emit = Instant::now();
@@ -560,8 +565,16 @@ pub fn run_engine_host(
             let _ = tx.send(());
         }
 
-        for reply in pending_replies {
+        // 控制回包必须在任何 shell_hooks 调用之前发出：回包时控制/tick、路由与状态快照均已同步完成，
+        // 且引擎线程绝不因壳层（托盘/toast）处理而延迟控制确认。
+        for reply in pending_replies.drain(..) {
             let _ = reply.send(Ok(status_dto.clone()));
+        }
+        for ev in pending_profile_events.drain(..) {
+            ctx.shell_hooks.on_profile_changed(&ev);
+        }
+        if emit_status_now {
+            ctx.shell_hooks.on_status_changed(&status_dto);
         }
 
         // 计算挂起超时：若通道仍有未处理批次则立即继续下一轮（Some(0)），否则高精度定时器挂起零忙轮询。
@@ -703,6 +716,7 @@ fn process_notifications(
     status_dirty: &mut bool,
     tasks_dirty: &mut bool,
     force_status_emit: &mut bool,
+    profile_events_for_hooks: &mut Vec<core_types::ProfileChangedEvent>,
 ) {
     for n in notes {
         match n {
@@ -719,6 +733,24 @@ fn process_notifications(
                 ctx.log_hub.push(*level, code.clone(), message.clone());
             }
             EngineNotification::MacroRunFinished { summary } => {
+                let mut live_finished = false;
+                {
+                    let mut inner = lock_or_recover(&ctx.live_test.inner);
+                    if let Some(rec) = inner.current.as_mut().filter(|r| {
+                        r.status == core_types::TestSessionStatus::Running
+                            && summary.macro_id.as_deref() == Some(r.macro_id.as_str())
+                    }) {
+                        let (terminal_status, msg) = live_test_status_from_outcome(summary.outcome);
+                        rec.status = terminal_status;
+                        rec.message = msg;
+                        live_finished = true;
+                    }
+                }
+                if live_finished {
+                    ctx.live_test.bump_revision();
+                    *status_dirty = true;
+                    *tasks_dirty = true;
+                }
                 {
                     let mut runs = lock_or_recover(&ctx.recent_runs);
                     runs.push_front(summary.clone());
@@ -749,7 +781,7 @@ fn process_notifications(
                 };
                 ctx.event_sink
                     .emit_event(AppEvent::ProfileChanged(ev.clone()));
-                ctx.shell_hooks.on_profile_changed(&ev);
+                profile_events_for_hooks.push(ev);
                 *status_dirty = true;
                 *force_status_emit = true;
             }
