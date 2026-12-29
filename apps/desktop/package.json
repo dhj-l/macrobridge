@@ -8,6 +8,7 @@
     "build": "vue-tsc --noEmit && vite build",
     "typecheck": "vue-tsc --noEmit",
     "lint": "vue-tsc --noEmit",
+    "test:ui": "node --test tests/*.test.mjs",
     "preview": "vite preview",
     "tauri": "tauri"
   },

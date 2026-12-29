@@ -1,0 +1,2479 @@
+//! `AppService` 应用服务门面：实现全部 42 个命令对应的业务逻辑与后台线程生命周期管理。
+//!
+//! 本结构为纯服务层（不依赖 Tauri），`src-tauri` 的 command 仅做参数透传与 `spawn_blocking` 包装。
+
+use std::collections::{HashMap, HashSet};
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+use std::sync::{mpsc, Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use arc_swap::ArcSwap;
+use core_types::config::MAX_NAME_CHARS;
+use core_types::dto::{ParseOptionsDto, ParseOutcomeDto, SourceInputDto};
+use core_types::encoding::{check_source_text_size, decode_source_bytes};
+use core_types::error_codes as codes;
+use core_types::hashing::source_sha256_hex;
+use core_types::time::now_iso8601;
+use core_types::{
+    map_ghub_action_button_with_map, request_parse_cancel, unique_name, AdapterInfo, ApiError,
+    AppConfig, AppSettings, Binding, CancelFlagGuard, Clock, CompiledProgram, ConfigBundle,
+    Diagnostic, DryRunTraceDto, EngineControlCommand, EngineRunState, EngineStatusDto,
+    ExportPreviewStatus, ExportXmbcDto, HookEvent, HookEventKind, HookStatus, ImportPreviewDto,
+    ImportResolutionDto, InputSink, IrNode, IrProgram, KeyRef, LogEntryDto, MacroDefaults,
+    MacroDefinition, MacroDetailDto, MacroMouseButton, MacroSourceAdapter, MacroSourceKind,
+    MacroSummaryDto, OriginMetadata, ParseOptions, PhysicalMouseButton, Profile,
+    ProfileSwitchSource, ProfilesStateDto, ProgramValidator, RunningTaskDto, RuntimeRoutingTable,
+    SaveCandidateRequest, SaveCandidatesRequest, SelfTestEvent, SelfTestEventKind, SourceInput,
+    TestSessionDto, TestSessionStatus, MAX_BINDINGS_PER_PROFILE, MAX_MACROS, MAX_PROFILES,
+};
+use crossbeam_channel::{Receiver, Sender};
+use engine::EngineCore;
+use profile_store::{
+    build_import_preview, export_bundle, merge_bundle, ImportPreviewCache, LoadOutcome,
+};
+use source_xmbc::{export_xmbc, XmbcAdapter};
+use win_platform::channels::{create_hook_event_queues, CONTROL_CHANNEL_CAPACITY};
+use win_platform::hook::{deliver_hook_event, HookHandle, HookSenderSet};
+use win_platform::hotkey::{find_hotkey_conflicts, GlobalHotkeyManager, HotkeyAction};
+use win_platform::send_input_backend::{release_stuck_common_inputs, WinSendInputBackend};
+use win_platform::timer::HighResWaitTimer;
+
+use crate::adapter_registry::AdapterRegistry;
+use crate::engine_host::{
+    make_ctrl_channel, make_engine_hook_channels, run_engine_host, send_ctrl_and_wait,
+    send_ctrl_no_wait, CtrlItem, EngineHostChannels, EngineHostContext,
+};
+use crate::live_test::{LiveTestRecord, LiveTestShared};
+use crate::logging::LogHub;
+use crate::state::{AppEvent, ConfigState, EventSink, ShellHooks};
+
+/// 配置包/用户路径大小限制（契约 4.5：导出 5 MiB 内目标；导入同样限制 5 MiB 防超大文件占内存）。
+pub const BUNDLE_MAX_BYTES: u64 = 5 * 1024 * 1024;
+pub const MAX_USER_PATH_CHARS: usize = 2_048;
+pub const SINGLE_INSTANCE_MUTEX_NAME: &str = r"Local\MacroBridge.SingleInstance.Main";
+
+pub struct AppServiceOptions {
+    pub data_dir: PathBuf,
+    pub input_sink: Option<Box<dyn InputSink>>,
+    pub enable_os_hooks: bool,
+    pub enable_os_hotkeys: bool,
+    pub enable_disk_logging: bool,
+    pub clock: Option<Arc<dyn Clock>>,
+    pub event_sink: Arc<dyn EventSink>,
+    pub shell_hooks: Arc<dyn ShellHooks>,
+    /// 返回主窗口是否“可见且前台聚焦”（由壳层查询真实 HWND/窗口状态，测试注入可切换布尔）。
+    pub main_window_foreground_check: Arc<dyn Fn() -> bool + Send + Sync>,
+}
+
+impl AppServiceOptions {
+    pub fn production(
+        event_sink: Arc<dyn EventSink>,
+        shell_hooks: Arc<dyn ShellHooks>,
+        main_window_foreground_check: Arc<dyn Fn() -> bool + Send + Sync>,
+    ) -> Self {
+        Self {
+            data_dir: profile_store::app_data_dir(),
+            input_sink: None,
+            enable_os_hooks: true,
+            enable_os_hotkeys: true,
+            enable_disk_logging: true,
+            clock: None,
+            event_sink,
+            shell_hooks,
+            main_window_foreground_check,
+        }
+    }
+}
+
+pub struct AppService {
+    data_dir: PathBuf,
+    clock: Arc<dyn Clock>,
+    registry: AdapterRegistry,
+    log_hub: Arc<LogHub>,
+    shared_config: Arc<Mutex<ConfigState>>,
+    op_lock: Mutex<()>,
+    persist_lock: Arc<Mutex<()>>,
+    flush_tx: Sender<()>,
+    ctrl_tx: Sender<CtrlItem>,
+    timer: Arc<HighResWaitTimer>,
+    status_arcswap: Arc<ArcSwap<EngineStatusDto>>,
+    tasks_arcswap: Arc<ArcSwap<Vec<RunningTaskDto>>>,
+    hook_handle: Arc<Mutex<Option<HookHandle>>>,
+    hotkey_mgr: Arc<Mutex<Option<GlobalHotkeyManager>>>,
+    hook_senders: HookSenderSet,
+    raw_hotkey_tx: Sender<HotkeyAction>,
+    self_test_tx: Sender<HookEvent>,
+    self_test_active: Arc<AtomicBool>,
+    preview_cache: ImportPreviewCache,
+    live_test: Arc<LiveTestShared>,
+    sim_sessions: Arc<Mutex<Vec<(String, Instant)>>>,
+    shutdown: Arc<AtomicBool>,
+    shutdown_done: Mutex<bool>,
+    enable_os_hooks: bool,
+    main_window_foreground_check: Arc<dyn Fn() -> bool + Send + Sync>,
+    threads: Mutex<Vec<std::thread::JoinHandle<()>>>,
+    engine_join: Mutex<Option<std::thread::JoinHandle<()>>>,
+    monitor_stop_tx: Sender<()>,
+    recent_runs: Arc<Mutex<std::collections::VecDeque<core_types::MacroRunSummary>>>,
+}
+
+fn lock_or_poison<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|p| p.into_inner())
+}
+
+fn err_invalid(msg: impl Into<String>) -> ApiError {
+    ApiError::new(codes::CONFIG_SCHEMA_INVALID, msg)
+}
+
+fn filter_error_diags(diags: Vec<Diagnostic>) -> Vec<Diagnostic> {
+    diags.into_iter().filter(Diagnostic::is_error).collect()
+}
+
+fn log_level_from_severity(s: core_types::Severity) -> core_types::LogLevel {
+    match s {
+        core_types::Severity::Error => core_types::LogLevel::Error,
+        core_types::Severity::Warning => core_types::LogLevel::Warning,
+        core_types::Severity::Info => core_types::LogLevel::Info,
+    }
+}
+
+fn macro_to_physical(b: MacroMouseButton) -> PhysicalMouseButton {
+    match b {
+        MacroMouseButton::Left => PhysicalMouseButton::Left,
+        MacroMouseButton::Middle => PhysicalMouseButton::Middle,
+        MacroMouseButton::Right => PhysicalMouseButton::Right,
+        MacroMouseButton::X1 => PhysicalMouseButton::X1,
+        MacroMouseButton::X2 => PhysicalMouseButton::X2,
+    }
+}
+
+fn paths_equivalent(a: &Path, b: &Path) -> bool {
+    let norm = |p: &Path| {
+        p.to_string_lossy()
+            .replace('/', "\\")
+            .trim_end_matches('\\')
+            .to_ascii_lowercase()
+    };
+    norm(a) == norm(b)
+}
+
+fn validate_user_path(raw: &str) -> Result<PathBuf, ApiError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(err_invalid("文件路径不能为空"));
+    }
+    if trimmed.contains('\0') {
+        return Err(err_invalid("文件路径不能包含 NUL 字符"));
+    }
+    if trimmed.chars().count() > MAX_USER_PATH_CHARS {
+        return Err(err_invalid(format!(
+            "文件路径长度超过上限 {MAX_USER_PATH_CHARS} 字符"
+        )));
+    }
+    Ok(PathBuf::from(trimmed))
+}
+
+fn validate_name(name: &str, label: &str) -> Result<String, ApiError> {
+    let trimmed = name.trim();
+    if trimmed.is_empty() {
+        return Err(err_invalid(format!("{label}不能为空")));
+    }
+    if trimmed.chars().count() > MAX_NAME_CHARS {
+        return Err(err_invalid(format!(
+            "{label}长度不能超过 {MAX_NAME_CHARS} 个字符"
+        )));
+    }
+    Ok(trimmed.to_string())
+}
+
+impl AppService {
+    pub fn start(options: AppServiceOptions) -> Result<Arc<Self>, ApiError> {
+        let data_dir = options.data_dir.clone();
+        let _ = fs::create_dir_all(&data_dir);
+        let log_dir = data_dir.join("logs");
+        let log_hub = Arc::new(LogHub::new(if options.enable_disk_logging {
+            Some(log_dir.as_path())
+        } else {
+            None
+        }));
+
+        let load_result = profile_store::load_from_dir(&data_dir);
+        let (loaded_cfg, read_only) = match load_result {
+            Ok(LoadOutcome {
+                config,
+                diagnostics,
+                recovered_from_backup,
+                read_only,
+            }) => {
+                for d in diagnostics {
+                    log_hub.push(log_level_from_severity(d.severity), Some(d.code), d.message);
+                }
+                if recovered_from_backup {
+                    log_hub.info("主配置文件异常，已从 .bak 备份恢复配置");
+                }
+                (config, read_only)
+            }
+            Err(err) => {
+                log_hub.error(
+                    Some(&err.code),
+                    format!(
+                        "配置加载失败（{}），临时以内存默认只读配置启动，不覆盖磁盘原文件",
+                        err.message
+                    ),
+                );
+                let cfg = AppConfig::new_default(&now_iso8601(), &profile_store::new_entity_id());
+                (cfg, true)
+            }
+        };
+
+        let initial_master =
+            loaded_cfg.master_enabled && loaded_cfg.settings.restore_master_state_on_launch;
+        let clock: Arc<dyn Clock> = options
+            .clock
+            .unwrap_or_else(|| Arc::new(win_platform::clock::QpcClock::new()) as Arc<dyn Clock>);
+
+        let config_state = ConfigState::from_loaded(loaded_cfg, read_only);
+        let active_profile = config_state
+            .profile_by_id(&config_state.config.active_profile_id)
+            .cloned()
+            .or_else(|| config_state.sorted_profiles().into_iter().next());
+        let active_profile = match active_profile {
+            Some(p) => p,
+            None => {
+                return Err(err_invalid("默认配置缺少可用方案，无法启动"));
+            }
+        };
+        let (initial_routing, init_warnings) =
+            config_state.build_routing(&active_profile, 0, initial_master);
+        for w in init_warnings {
+            log_hub.push(log_level_from_severity(w.severity), Some(w.code), w.message);
+        }
+
+        let settings = config_state.config.settings.clone();
+        let shared_config = Arc::new(Mutex::new(config_state));
+
+        let routing_arcswap: Arc<ArcSwap<RuntimeRoutingTable>> =
+            Arc::new(ArcSwap::from(initial_routing.clone()));
+        let initial_stats = core_types::EngineRuntimeStats {
+            master_enabled: initial_master,
+            emergency_stopped: false,
+            run_state: if initial_master {
+                EngineRunState::Running
+            } else {
+                EngineRunState::Paused
+            },
+            status_message: None,
+            active_profile_id: active_profile.id.clone(),
+            active_profile_name: active_profile.name.clone(),
+            profile_generation: 0,
+            active_task_count: 0,
+            max_concurrent_tasks: settings.max_concurrent_tasks,
+            today_trigger_count: 0,
+            rate_limited_count: 0,
+            self_injected_filtered_count: 0,
+        };
+        let is_admin = win_platform::permissions::is_elevated();
+        let hook_status = if options.enable_os_hooks {
+            HookStatus::Reconnecting
+        } else {
+            HookStatus::Normal
+        };
+        let initial_status =
+            EngineStatusDto::from_runtime(&initial_stats, hook_status, is_admin, None);
+        let status_arcswap = Arc::new(ArcSwap::from(Arc::new(initial_status)));
+        let tasks_arcswap: Arc<ArcSwap<Vec<RunningTaskDto>>> =
+            Arc::new(ArcSwap::from(Arc::new(Vec::new())));
+
+        let timer = Arc::new(HighResWaitTimer::new());
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let hook_status_code = Arc::new(AtomicU8::new(if options.enable_os_hooks { 2 } else { 0 }));
+        let live_test = Arc::new(LiveTestShared::new());
+
+        let (ctrl_tx, ctrl_rx) = make_ctrl_channel();
+        let queues = create_hook_event_queues();
+        let (self_test_tx, self_test_rx) = crossbeam_channel::bounded::<HookEvent>(1_024);
+        let hook_senders = HookSenderSet::new(
+            queues.normal_tx.clone(),
+            queues.release_tx.clone(),
+            self_test_tx.clone(),
+        );
+        let ((eng_normal_tx, eng_normal_rx), (eng_release_tx, eng_release_rx)) =
+            make_engine_hook_channels();
+
+        let raw_hotkey_cap = CONTROL_CHANNEL_CAPACITY;
+        let (raw_hotkey_tx, raw_hotkey_rx) =
+            crossbeam_channel::bounded::<HotkeyAction>(raw_hotkey_cap);
+        let (eng_hotkey_tx, eng_hotkey_rx) = crossbeam_channel::unbounded::<HotkeyAction>();
+        let (flush_tx, flush_rx) = crossbeam_channel::unbounded::<()>();
+        let (monitor_stop_tx, monitor_stop_rx) = crossbeam_channel::bounded::<()>(1);
+
+        // 钩子句柄与全局热键管理器（OS 模式启动真实 Win32 钩子与 RegisterHotKey；测试模式保持 None 走相同桥接/引擎路径）。
+        let hook_handle: Arc<Mutex<Option<HookHandle>>> = Arc::new(Mutex::new(None));
+        if options.enable_os_hooks {
+            match HookHandle::start(routing_arcswap.clone(), hook_senders.clone()) {
+                Ok(h) => {
+                    lock_or_poison(&hook_handle).replace(h);
+                    hook_status_code.store(0, Ordering::Relaxed);
+                    log_hub.info("已安装全局鼠标/键盘底层钩子");
+                }
+                Err(e) => {
+                    hook_status_code.store(2, Ordering::Relaxed);
+                    log_hub.error(
+                        Some(&e.code),
+                        format!("安装全局钩子失败（{}），2 秒后自动重试", e.message),
+                    );
+                }
+            }
+        }
+
+        let hotkey_mgr: Arc<Mutex<Option<GlobalHotkeyManager>>> = Arc::new(Mutex::new(None));
+        if options.enable_os_hotkeys {
+            match GlobalHotkeyManager::start(
+                &settings.hotkeys,
+                raw_hotkey_tx.clone(),
+                raw_hotkey_cap,
+            ) {
+                Ok(m) => {
+                    let skipped = m.skipped_hotkey_labels();
+                    if skipped.is_empty() {
+                        log_hub.info("已注册全局控制热键（上一套/下一套/直达方案/总开关/急停）");
+                    } else {
+                        log_hub.warn(
+                            Some(codes::HOTKEY_CONFLICT),
+                            format!(
+                                "以下非急停热键被其他程序占用已跳过（急停热键已优先正常注册）：{}。可在设置中修改",
+                                skipped.join("、")
+                            ),
+                        );
+                    }
+                    lock_or_poison(&hotkey_mgr).replace(m);
+                }
+                Err(e) => {
+                    log_hub.warn(
+                        Some(&e.code),
+                        format!(
+                            "注册全局控制热键失败（{}），可在设置中修改或先使用托盘与界面切换",
+                            e.message
+                        ),
+                    );
+                }
+            }
+        }
+
+        // 共享后端注入（便于引擎宿主调用 take_fallback_warnings()）。
+        let (input_sink_box, win_sink): (
+            Box<dyn InputSink>,
+            Option<Arc<Mutex<WinSendInputBackend>>>,
+        ) = match options.input_sink {
+            Some(s) => (s, None),
+            None => {
+                let shared = Arc::new(Mutex::new(WinSendInputBackend::new()));
+                (
+                    Box::new(crate::engine_host::SharedWinSink {
+                        inner: shared.clone(),
+                    }),
+                    Some(shared),
+                )
+            }
+        };
+
+        let engine = EngineCore::new(
+            clock.clone(),
+            input_sink_box,
+            initial_routing.clone(),
+            settings.clone(),
+            initial_master,
+            0x4D42_5249_4447_4531,
+        );
+        let recent_runs: Arc<Mutex<std::collections::VecDeque<core_types::MacroRunSummary>>> =
+            Arc::new(Mutex::new(std::collections::VecDeque::new()));
+        let engine_ctx = EngineHostContext {
+            clock: clock.clone(),
+            shared_config: shared_config.clone(),
+            flush_tx: flush_tx.clone(),
+            routing_arcswap: routing_arcswap.clone(),
+            status_arcswap: status_arcswap.clone(),
+            tasks_arcswap: tasks_arcswap.clone(),
+            timer: timer.clone(),
+            hook_handle: hook_handle.clone(),
+            hook_status_code: hook_status_code.clone(),
+            is_admin,
+            win_sink,
+            live_test: live_test.clone(),
+            log_hub: log_hub.clone(),
+            event_sink: options.event_sink.clone(),
+            shell_hooks: options.shell_hooks.clone(),
+            shutdown: shutdown.clone(),
+            recent_runs: recent_runs.clone(),
+        };
+        let (ready_tx, ready_rx) = mpsc::sync_channel::<()>(1);
+        let engine_channels = EngineHostChannels {
+            ctrl_rx,
+            hotkey_rx: eng_hotkey_rx,
+            release_rx: eng_release_rx,
+            normal_rx: eng_normal_rx,
+        };
+        let engine_join = std::thread::Builder::new()
+            .name("macrobridge-engine".to_string())
+            .spawn(move || run_engine_host(engine_ctx, engine, engine_channels, ready_tx))
+            .map_err(|e| {
+                ApiError::new(codes::CONFIG_IO_FAILED, format!("创建引擎线程失败：{e}"))
+            })?;
+
+        // 轻量桥接转发线程：阻塞读取原始钩子通道 → 转发进引擎通道 → timer.wake()（钩子回调不感知 wake）。
+        // 另含自检离散事件节流泵与热键配置合并落盘工作线程（引擎线程不直接做磁盘 IO）。
+        let mut threads: Vec<std::thread::JoinHandle<()>> = vec![
+            spawn_bridge_thread(
+                "macrobridge-bridge-normal",
+                queues.normal_rx,
+                eng_normal_tx,
+                timer.clone(),
+                shutdown.clone(),
+            )?,
+            spawn_bridge_thread(
+                "macrobridge-bridge-release",
+                queues.release_rx,
+                eng_release_tx,
+                timer.clone(),
+                shutdown.clone(),
+            )?,
+            spawn_hotkey_bridge_thread(
+                raw_hotkey_rx,
+                eng_hotkey_tx,
+                timer.clone(),
+                shutdown.clone(),
+            )?,
+            spawn_self_test_pump(
+                self_test_rx,
+                routing_arcswap.clone(),
+                options.event_sink.clone(),
+                shutdown.clone(),
+            )?,
+            spawn_flush_worker(
+                flush_rx,
+                data_dir.clone(),
+                shared_config.clone(),
+                shutdown.clone(),
+                log_hub.clone(),
+            )?,
+        ];
+
+        // 钩子健康监控与自动重装（PRD 11：2 秒心跳检查，异常退出自动重装，连续失败标记 Failed 并提示管理员）。
+        if options.enable_os_hooks {
+            threads.push(spawn_hook_monitor(
+                hook_handle.clone(),
+                hook_senders.clone(),
+                routing_arcswap.clone(),
+                self_test_tx.clone(),
+                hook_status_code.clone(),
+                timer.clone(),
+                monitor_stop_rx,
+                shutdown.clone(),
+                log_hub.clone(),
+            )?);
+        }
+
+        let service = Arc::new(Self {
+            data_dir,
+            clock,
+            registry: AdapterRegistry::new(),
+            log_hub,
+            shared_config,
+            op_lock: Mutex::new(()),
+            persist_lock: Arc::new(Mutex::new(())),
+            flush_tx,
+            ctrl_tx,
+            timer,
+            status_arcswap,
+            tasks_arcswap,
+            hook_handle,
+            hotkey_mgr,
+            hook_senders,
+            raw_hotkey_tx,
+            self_test_tx,
+            self_test_active: Arc::new(AtomicBool::new(false)),
+            preview_cache: ImportPreviewCache::default(),
+            live_test,
+            sim_sessions: Arc::new(Mutex::new(Vec::new())),
+            shutdown,
+            shutdown_done: Mutex::new(false),
+            enable_os_hooks: options.enable_os_hooks,
+            main_window_foreground_check: options.main_window_foreground_check,
+            threads: Mutex::new(threads),
+            engine_join: Mutex::new(Some(engine_join)),
+            monitor_stop_tx,
+            recent_runs,
+        });
+
+        let _ = ready_rx.recv_timeout(Duration::from_secs(5));
+        service.log_hub.info(format!(
+            "MacroBridge 服务已启动（数据目录：{}；初始运行时总开关={}）",
+            service.data_dir.display(),
+            service
+                .get_engine_status()
+                .map(|s| s.master_enabled)
+                .unwrap_or(false)
+        ));
+        Ok(service)
+    }
+
+    pub fn data_dir(&self) -> &Path {
+        &self.data_dir
+    }
+
+    pub fn is_read_only(&self) -> bool {
+        lock_or_poison(&self.shared_config).read_only
+    }
+
+    /// 壳层退出前调用（托盘退出或主线程 UAC 重启交接）：保证幂等且按安全顺序释放输入、停钩子、注销热键并 flush。
+    pub fn shutdown(&self) {
+        {
+            let mut done = lock_or_poison(&self.shutdown_done);
+            if *done {
+                return;
+            }
+            *done = true;
+        }
+
+        // 1. 先发同步总开关关闭命令：引擎取消全部任务并逆序释放账本（shutdown 标志尚未置位，确保命令被处理）。
+        let _ = send_ctrl_and_wait(
+            &self.ctrl_tx,
+            &self.timer,
+            EngineControlCommand::SetMasterEnabled { enabled: false },
+            true,
+        );
+        self.live_test.mark_shutdown();
+
+        // 2. 置停机标志并唤醒所有挂起中的线程。
+        self.shutdown.store(true, Ordering::Release);
+        self.timer.wake();
+        let _ = self.monitor_stop_tx.try_send(());
+        let _ = self.flush_tx.send(());
+
+        // 3. 停全局钩子并注销控制热键（释放对应 OS 资源并 join 各自消息泵线程）。
+        if let Some(h) = lock_or_poison(&self.hook_handle).take() {
+            h.stop();
+        }
+        if let Some(m) = lock_or_poison(&self.hotkey_mgr).take() {
+            m.stop();
+        }
+        if self.enable_os_hooks {
+            let _ = release_stuck_common_inputs();
+        }
+
+        // 4. join 引擎与后台工作线程（所有循环均检查 shutdown 且最长 200ms 超时，可保证快速退出）。
+        if let Some(join) = lock_or_poison(&self.engine_join).take() {
+            let _ = join.join();
+        }
+        for join in lock_or_poison(&self.threads).drain(..) {
+            let _ = join.join();
+        }
+
+        // 5. flush 配置目录与磁盘日志缓冲。
+        let _ = profile_store::ConfigStore::new(&self.data_dir).flush();
+        self.log_hub.shutdown_flush();
+    }
+
+    /// 管理员重启第 ① 步（仅在工作线程调用）：内部 `ShellExecuteW("runas")` 阻塞至用户处理 UAC。
+    /// 返回 Err 时旧实例保持原状态继续运行；调用方仅在返回 `Ok(())` 后于主线程执行停机与退出。
+    pub fn launch_elevated_process(&self) -> Result<(), ApiError> {
+        let exe = std::env::current_exe().map_err(|e| {
+            ApiError::new(
+                codes::ELEVATION_FAILED,
+                format!("获取当前可执行文件路径失败：{e}"),
+            )
+        })?;
+        win_platform::permissions::restart_process_as_admin(&exe)
+    }
+
+    fn ensure_writable(&self) -> Result<(), ApiError> {
+        let st = lock_or_poison(&self.shared_config);
+        if st.read_only {
+            return Err(ApiError::new(
+                codes::CONFIG_READ_ONLY,
+                "当前配置处于只读模式（配置文件来自更高版本或存在未恢复的读写限制），禁止保存修改",
+            ));
+        }
+        Ok(())
+    }
+
+    /// 通用事务型配置修改：克隆 → 修改 → `AppConfig::validate(true)` → 原子 `save_to_dir` → 替换内存并重建编译缓存。
+    /// 任何失败都不会污染内存配置或覆盖磁盘文件。
+    fn mutate_config<T, F>(&self, f: F) -> Result<(T, AppConfig), ApiError>
+    where
+        F: FnOnce(&mut AppConfig) -> Result<T, ApiError>,
+    {
+        let _op = lock_or_poison(&self.op_lock);
+        let mut draft = {
+            let st = lock_or_poison(&self.shared_config);
+            if st.read_only {
+                return Err(ApiError::new(
+                    codes::CONFIG_READ_ONLY,
+                    "当前配置处于只读模式（配置文件来自更高版本或只读保护），禁止保存修改",
+                ));
+            }
+            st.config.clone()
+        };
+        let value = f(&mut draft)?;
+        let errs = filter_error_diags(draft.validate(true));
+        if !errs.is_empty() {
+            return Err(ApiError::from_diagnostics(errs));
+        }
+        {
+            let _pg = lock_or_poison(&self.persist_lock);
+            profile_store::save_to_dir(&self.data_dir, &draft)?;
+        }
+        {
+            let mut st = lock_or_poison(&self.shared_config);
+            st.config = draft.clone();
+            st.rebuild_compiled(true)?;
+        }
+        Ok((value, draft))
+    }
+
+    fn clear_hook_suppression(&self) {
+        let guard = lock_or_poison(&self.hook_handle);
+        if let Some(h) = guard.as_ref() {
+            h.clear_suppression();
+        }
+    }
+
+    fn reload_engine_routing(&self, cfg: &AppConfig) -> Result<(), ApiError> {
+        let status = self.status_arcswap.load_full();
+        let routing = {
+            let st = lock_or_poison(&self.shared_config);
+            let p = st
+                .profile_by_id(&status.active_profile_id)
+                .or_else(|| st.profile_by_id(&cfg.active_profile_id))
+                .cloned();
+            match p {
+                Some(p) => {
+                    st.build_routing(&p, status.profile_generation, status.master_enabled)
+                        .0
+                }
+                None => return Err(err_invalid("找不到可用于热更新路由的方案")),
+            }
+        };
+        send_ctrl_and_wait(
+            &self.ctrl_tx,
+            &self.timer,
+            EngineControlCommand::ReloadRouting { routing },
+            true,
+        )?;
+        Ok(())
+    }
+
+    fn persist_runtime_flag_best_effort(&self, update: impl FnOnce(&mut AppConfig)) {
+        let mut snapshot = None;
+        {
+            let mut st = lock_or_poison(&self.shared_config);
+            update(&mut st.config);
+            if !st.read_only {
+                snapshot = Some(st.config.clone());
+            }
+        }
+        if let Some(cfg) = snapshot {
+            let _pg = lock_or_poison(&self.persist_lock);
+            if let Err(e) = profile_store::save_to_dir(&self.data_dir, &cfg) {
+                self.log_hub.warn(
+                    Some(&e.code),
+                    format!("运行时状态持久化失败（运行时操作已生效）：{}", e.message),
+                );
+            }
+        } else {
+            self.log_hub
+                .info("只读模式下仅更新运行时状态，跳过磁盘写入");
+        }
+    }
+
+    // ===== 4.1 适配器与解析（3 个） =====
+
+    pub fn list_adapters(&self) -> Result<Vec<AdapterInfo>, ApiError> {
+        Ok(self.registry.list())
+    }
+
+    pub fn detect_source(
+        &self,
+        input: SourceInputDto,
+    ) -> Result<Vec<core_types::DetectionDto>, ApiError> {
+        let (detections, _winner) = self.registry.run_detect(&input);
+        Ok(detections)
+    }
+
+    /// 同步执行解析（含编译）；在 Tauri command 中由 `spawn_blocking` 闭包直接调用，
+    /// 因此闭包第一行的 `CancelFlagGuard` 满足契约 2.2 的预取消与自动清理协议。
+    pub fn parse_source(
+        &self,
+        input: SourceInputDto,
+        adapter_id: Option<String>,
+        options: ParseOptionsDto,
+    ) -> Result<ParseOutcomeDto, ApiError> {
+        let _guard = CancelFlagGuard::new(options.request_id.clone());
+        let chosen_id = match adapter_id.as_deref().map(str::trim) {
+            Some(id) if !id.is_empty() => {
+                if self.registry.get(id).is_none() {
+                    return Err(ApiError::new(
+                        codes::ADAPTER_UNKNOWN,
+                        format!(
+                            "未知的适配器 id：`{id}`（仅支持 xmbc.simkeys 与 ghub.lua.static）"
+                        ),
+                    ));
+                }
+                id.to_string()
+            }
+            _ => {
+                let (_detections, winner) = self.registry.run_detect(&input);
+                match winner {
+                    Some(w) => w,
+                    None => {
+                        let (dtos, _) = self.registry.run_detect(&input);
+                        let top = dtos.iter().max_by(|a, b| {
+                            a.confidence
+                                .cmp(&b.confidence)
+                                .then_with(|| b.adapter_id.cmp(&a.adapter_id))
+                        });
+                        let (fallback_id, fallback_ver) = match top {
+                            Some(t) => (
+                                t.adapter_id.clone(),
+                                self.registry
+                                    .get(&t.adapter_id)
+                                    .map(|a| a.version().to_string())
+                                    .unwrap_or_else(|| "1.0.0".to_string()),
+                            ),
+                            None => (String::new(), "1.0.0".to_string()),
+                        };
+                        return Ok(ParseOutcomeDto {
+                            adapter_id: fallback_id,
+                            adapter_version: fallback_ver,
+                            candidates: Vec::new(),
+                            diagnostics: vec![Diagnostic::info(
+                                codes::ADAPTER_SELECTION_REQUIRED,
+                                "输入特征不足以自动确定来源格式，请手动选择 XMBC 或 G HUB Lua 适配器后重新解析",
+                            )],
+                            enable_primary_mouse_button_events: None,
+                            skipped_branches: Vec::new(),
+                        });
+                    }
+                }
+            }
+        };
+        let Some(adapter) = self.registry.get(&chosen_id) else {
+            return Err(ApiError::new(
+                codes::ADAPTER_UNKNOWN,
+                format!("适配器 `{chosen_id}` 未注册"),
+            ));
+        };
+        let mut outcome = adapter.parse(&input, &options);
+        if core_types::is_cancelled_outcome(&outcome) {
+            return Err(ApiError::from_diagnostics(outcome.diagnostics));
+        }
+        for cand in &mut outcome.candidates {
+            if !cand.has_errors() {
+                let exp = export_xmbc(&cand.program);
+                cand.xmbc_preview = ExportPreviewStatus::from_export(&exp);
+            }
+        }
+        Ok(outcome)
+    }
+
+    // ===== 4.2 宏库（10 个） =====
+
+    pub fn list_macros(&self) -> Result<Vec<MacroSummaryDto>, ApiError> {
+        let st = lock_or_poison(&self.shared_config);
+        let mut list: Vec<MacroSummaryDto> = st
+            .config
+            .macros
+            .values()
+            .map(|m| {
+                MacroSummaryDto::from_macro(m, profile_store::reference_count(&st.config, &m.id))
+            })
+            .collect();
+        list.sort_by(|a, b| a.name.cmp(&b.name).then_with(|| a.id.cmp(&b.id)));
+        Ok(list)
+    }
+
+    pub fn get_macro(&self, id: String) -> Result<MacroDetailDto, ApiError> {
+        let st = lock_or_poison(&self.shared_config);
+        let m =
+            st.config.macros.get(&id).ok_or_else(|| {
+                ApiError::new(codes::MACRO_NOT_FOUND, format!("宏 `{id}` 不存在"))
+            })?;
+        Ok(MacroDetailDto::from_macro(m, &st.config.profiles))
+    }
+
+    pub fn save_macro_candidate(
+        &self,
+        req: SaveCandidateRequest,
+    ) -> Result<MacroDetailDto, ApiError> {
+        let list = self.save_macro_candidates(SaveCandidatesRequest {
+            input: req.input,
+            adapter_id: req.adapter_id,
+            options: req.options,
+            items: vec![req.item],
+        })?;
+        list.into_iter()
+            .next()
+            .ok_or_else(|| ApiError::new(codes::CANDIDATE_BLOCKED, "未生成任何宏候选"))
+    }
+
+    pub fn save_macro_candidates(
+        &self,
+        req: SaveCandidatesRequest,
+    ) -> Result<Vec<MacroDetailDto>, ApiError> {
+        if req.items.is_empty() {
+            return Err(err_invalid("批量导入候选列表 items 不能为空"));
+        }
+        self.ensure_writable()?;
+        let adapter = self.registry.get(&req.adapter_id).ok_or_else(|| {
+            ApiError::new(
+                codes::ADAPTER_UNKNOWN,
+                format!("未知适配器 id：`{}`", req.adapter_id),
+            )
+        })?;
+        let _guard = CancelFlagGuard::new(req.options.request_id.clone());
+        let outcome = adapter.parse(&req.input, &req.options);
+        if core_types::is_cancelled_outcome(&outcome) {
+            return Err(ApiError::from_diagnostics(outcome.diagnostics));
+        }
+
+        // 预检全部候选（无 Error 且通过 ProgramValidator）后才进入写事务，确保多选原子导入。
+        let mut resolved = Vec::with_capacity(req.items.len());
+        for item in &req.items {
+            let cand = outcome
+                .candidates
+                .iter()
+                .find(|c| c.candidate_key == item.candidate_key);
+            let Some(cand) = cand else {
+                return Err(ApiError::new(
+                    codes::CANDIDATE_BLOCKED,
+                    format!(
+                        "未找到候选 `{}`（可能未解析出该分支或解析失败）",
+                        item.candidate_key
+                    ),
+                )
+                .with_details(serde_json::json!({ "diagnostics": outcome.diagnostics })));
+            };
+            if cand.has_errors() || outcome.has_global_errors() {
+                let diags = cand
+                    .diagnostics
+                    .iter()
+                    .chain(outcome.diagnostics.iter())
+                    .cloned()
+                    .collect::<Vec<_>>();
+                return Err(ApiError::new(
+                    codes::CANDIDATE_BLOCKED,
+                    format!("候选 `{}` 包含阻塞错误，拒绝导入", cand.candidate_key),
+                )
+                .with_details(serde_json::json!({ "diagnostics": diags })));
+            }
+            if let Err(ir_errs) = ProgramValidator::validate(&cand.program) {
+                return Err(ApiError::from_diagnostics(ir_errs));
+            }
+            let desired_name = item
+                .name
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| cand.suggested_name.trim());
+            let final_name = if desired_name.is_empty() {
+                "导入的宏".to_string()
+            } else {
+                validate_name(desired_name, "宏名称")?
+            };
+            resolved.push((cand.clone(), final_name));
+        }
+
+        let source_kind = match adapter.id() {
+            source_xmbc::ADAPTER_ID => MacroSourceKind::Xmbc,
+            source_ghub_lua::ADAPTER_ID => MacroSourceKind::GhubLua,
+            _ => MacroSourceKind::Manual,
+        };
+        let (built, committed_cfg) = self.mutate_config(|draft| {
+            if draft.macros.len().saturating_add(resolved.len()) > MAX_MACROS {
+                return Err(ApiError::new(
+                    codes::MACRO_LIMIT_EXCEEDED,
+                    format!("宏库数量将超过上限 {MAX_MACROS} 个"),
+                ));
+            }
+            let now = now_iso8601();
+            let mut defs = Vec::with_capacity(resolved.len());
+            for (cand, final_name) in &resolved {
+                let ghub_map = if source_kind == MacroSourceKind::GhubLua {
+                    Some(
+                        req.options
+                            .ghub_action_button_map
+                            .clone()
+                            .unwrap_or_else(|| draft.settings.ghub_action_button_map.clone()),
+                    )
+                } else {
+                    req.options.ghub_action_button_map.clone()
+                };
+                let m = MacroDefinition {
+                    id: profile_store::new_entity_id(),
+                    name: final_name.clone(),
+                    notes: String::new(),
+                    revision: 1,
+                    ir_version: core_types::IR_VERSION,
+                    origin: OriginMetadata {
+                        adapter_id: adapter.id().to_string(),
+                        adapter_version: adapter.version().to_string(),
+                        source_kind,
+                        source_app: req.input.declared_source_app.clone(),
+                        source_app_version: req.input.declared_source_version.clone(),
+                        source_hash: source_sha256_hex(&req.input.text),
+                        imported_at: now.clone(),
+                        downgrade_notes: cand.downgrade_notes.clone(),
+                        ghub_action_map: ghub_map,
+                    },
+                    trigger_hint: cand.trigger_hint.clone(),
+                    defaults: MacroDefaults {
+                        click_hold_ms: draft.settings.click_hold_ms,
+                    },
+                    program: cand.program.clone(),
+                    source_text: Some(req.input.text.clone()),
+                };
+                defs.push(m);
+            }
+            for m in &defs {
+                draft.macros.insert(m.id.clone(), m.clone());
+            }
+            Ok(defs)
+        })?;
+
+        let dtos = built
+            .iter()
+            .filter_map(|m| {
+                committed_cfg
+                    .macros
+                    .get(&m.id)
+                    .map(|cm| MacroDetailDto::from_macro(cm, &committed_cfg.profiles))
+            })
+            .collect::<Vec<_>>();
+        if dtos.len() != resolved.len() {
+            return Err(ApiError::new(
+                codes::CONFIG_IO_FAILED,
+                "宏保存后读取详情不一致",
+            ));
+        }
+        self.log_hub.info(format!(
+            "已导入 {} 个宏候选到宏库（未自动绑定、未自动运行）",
+            dtos.len()
+        ));
+        Ok(dtos)
+    }
+
+    pub fn apply_macro_ir_draft(
+        &self,
+        id: String,
+        draft_ir: serde_json::Value,
+    ) -> Result<MacroDetailDto, ApiError> {
+        let program = IrProgram::from_json_value(draft_ir).map_err(ApiError::from)?;
+        if let Err(errs) = ProgramValidator::validate(&program) {
+            return Err(ApiError::from_diagnostics(errs));
+        }
+        let (_val, committed) = self.mutate_config(|draft| {
+            let m = draft.macros.get_mut(&id).ok_or_else(|| {
+                ApiError::new(codes::MACRO_NOT_FOUND, format!("宏 `{id}` 不存在"))
+            })?;
+            m.program = program.clone();
+            m.revision = m.revision.saturating_add(1);
+            Ok(())
+        })?;
+        self.reload_engine_routing(&committed)?;
+        let st = lock_or_poison(&self.shared_config);
+        st.config
+            .macros
+            .get(&id)
+            .map(|m| MacroDetailDto::from_macro(m, &st.config.profiles))
+            .ok_or_else(|| ApiError::new(codes::MACRO_NOT_FOUND, format!("宏 `{id}` 不存在")))
+    }
+
+    pub fn recompile_macro_from_xmbc(
+        &self,
+        id: String,
+        source: String,
+    ) -> Result<MacroDetailDto, ApiError> {
+        check_source_text_size(&source).map_err(ApiError::from)?;
+        let adapter = XmbcAdapter::new();
+        let options = ParseOptions::default();
+        let _guard = CancelFlagGuard::new(None);
+        let outcome = adapter.parse(
+            &SourceInput {
+                text: source.clone(),
+                file_name: None,
+                declared_source_app: None,
+                declared_source_version: None,
+            },
+            &options,
+        );
+        if outcome.has_global_errors() {
+            return Err(ApiError::from_diagnostics(outcome.diagnostics));
+        }
+        let cand = outcome
+            .candidates
+            .iter()
+            .find(|c| c.candidate_key == "xmbc:main")
+            .or_else(|| outcome.candidates.first())
+            .ok_or_else(|| {
+                ApiError::new(
+                    codes::CANDIDATE_BLOCKED,
+                    "XMBC 重编译未产生任何候选动作，保留原宏不变",
+                )
+            })?;
+        let new_program = cand.program.clone();
+        let downgrade_notes = cand.downgrade_notes.clone();
+        let (_v, committed) = self.mutate_config(|draft| {
+            let m = draft.macros.get_mut(&id).ok_or_else(|| {
+                ApiError::new(codes::MACRO_NOT_FOUND, format!("宏 `{id}` 不存在"))
+            })?;
+            m.program = new_program.clone();
+            m.source_text = Some(source.clone());
+            m.revision = m.revision.saturating_add(1);
+            m.origin.source_hash = source_sha256_hex(&source);
+            m.origin.imported_at = now_iso8601();
+            m.origin.downgrade_notes = downgrade_notes;
+            Ok(())
+        })?;
+        self.reload_engine_routing(&committed)?;
+        let st = lock_or_poison(&self.shared_config);
+        st.config
+            .macros
+            .get(&id)
+            .map(|m| MacroDetailDto::from_macro(m, &st.config.profiles))
+            .ok_or_else(|| ApiError::new(codes::MACRO_NOT_FOUND, format!("宏 `{id}` 不存在")))
+    }
+
+    pub fn duplicate_macro(
+        &self,
+        id: String,
+        new_name: Option<String>,
+    ) -> Result<MacroDetailDto, ApiError> {
+        let desired_name = new_name.and_then(|s| {
+            let t = s.trim().to_string();
+            if t.is_empty() {
+                None
+            } else {
+                Some(t)
+            }
+        });
+        if let Some(n) = &desired_name {
+            validate_name(n, "宏名称")?;
+        }
+        let (new_id, _committed) = self.mutate_config(|draft| {
+            if draft.macros.len() >= MAX_MACROS {
+                return Err(ApiError::new(
+                    codes::MACRO_LIMIT_EXCEEDED,
+                    format!("宏库已达上限 {MAX_MACROS}"),
+                ));
+            }
+            let source = draft.macros.get(&id).cloned().ok_or_else(|| {
+                ApiError::new(codes::MACRO_NOT_FOUND, format!("宏 `{id}` 不存在"))
+            })?;
+            let new_id = profile_store::new_entity_id();
+            let mut copy = source;
+            copy.id = new_id.clone();
+            copy.name = desired_name.unwrap_or_else(|| format!("{} 副本", copy.name));
+            copy.revision = 1;
+            draft.macros.insert(new_id.clone(), copy.clone());
+            Ok(new_id)
+        })?;
+        self.get_macro(new_id)
+    }
+
+    pub fn rename_macro(&self, id: String, name: String) -> Result<MacroDetailDto, ApiError> {
+        let clean_name = validate_name(&name, "宏名称")?;
+        let (_v, committed) = self.mutate_config(|draft| {
+            let m = draft.macros.get_mut(&id).ok_or_else(|| {
+                ApiError::new(codes::MACRO_NOT_FOUND, format!("宏 `{id}` 不存在"))
+            })?;
+            m.name = clean_name;
+            Ok(())
+        })?;
+        self.reload_engine_routing(&committed)?;
+        self.get_macro(id)
+    }
+
+    pub fn delete_macro(&self, id: String, unbind_references: bool) -> Result<(), ApiError> {
+        let (_v, committed) = self.mutate_config(|draft| {
+            if !draft.macros.contains_key(&id) {
+                return Err(ApiError::new(
+                    codes::MACRO_NOT_FOUND,
+                    format!("宏 `{id}` 不存在"),
+                ));
+            }
+            let refs = draft.macro_references(&id);
+            if !refs.is_empty() && !unbind_references {
+                let details = serde_json::json!({ "references": refs });
+                return Err(ApiError::new(
+                    codes::MACRO_IN_USE,
+                    format!(
+                        "宏 `{id}` 正被 {} 条绑定引用，需先解绑或确认同时解除引用",
+                        refs.len()
+                    ),
+                )
+                .with_details(details));
+            }
+            draft.macros.remove(&id);
+            if unbind_references {
+                draft.remove_macro_references(&id);
+            }
+            Ok(())
+        })?;
+        self.reload_engine_routing(&committed)?;
+        self.clear_hook_suppression();
+        Ok(())
+    }
+
+    pub fn export_macro_xmbc(&self, id: String) -> Result<ExportXmbcDto, ApiError> {
+        let st = lock_or_poison(&self.shared_config);
+        let m =
+            st.config.macros.get(&id).ok_or_else(|| {
+                ApiError::new(codes::MACRO_NOT_FOUND, format!("宏 `{id}` 不存在"))
+            })?;
+        let result = export_xmbc(&m.program);
+        Ok(ExportXmbcDto::from_result(&m.id, &result))
+    }
+
+    // ===== 4.3 方案与绑定（10 个） =====
+
+    pub fn list_profiles(&self) -> Result<ProfilesStateDto, ApiError> {
+        let st = lock_or_poison(&self.shared_config);
+        let runtime_master = self.status_arcswap.load_full().master_enabled;
+        Ok(st.profiles_dto(runtime_master))
+    }
+
+    pub fn create_profile(
+        &self,
+        name: String,
+        copy_from_id: Option<String>,
+    ) -> Result<Profile, ApiError> {
+        let (_p, _cfg) = self.mutate_config(|draft| {
+            if draft.profiles.len() >= MAX_PROFILES {
+                return Err(ApiError::new(
+                    codes::PROFILE_LIMIT_EXCEEDED,
+                    format!("方案数量已达上限 {MAX_PROFILES} 套"),
+                ));
+            }
+            let existing_names: Vec<String> =
+                draft.profiles.iter().map(|p| p.name.clone()).collect();
+            let fallback = format!("未命名方案 {}", draft.profiles.len() + 1);
+            let final_name = unique_name(&existing_names, name.trim(), &fallback);
+            let max_order = draft
+                .profiles
+                .iter()
+                .map(|p| p.order)
+                .max()
+                .unwrap_or(0)
+                .max(0);
+            let now = now_iso8601();
+            let new_id = profile_store::new_entity_id();
+            let profile = if let Some(src_id) = &copy_from_id {
+                let src = draft
+                    .profiles
+                    .iter()
+                    .find(|p| &p.id == src_id)
+                    .cloned()
+                    .ok_or_else(|| {
+                        ApiError::new(
+                            codes::PROFILE_NOT_FOUND,
+                            format!("源方案 `{src_id}` 不存在"),
+                        )
+                    })?;
+                let new_bids: Vec<String> = src
+                    .bindings
+                    .iter()
+                    .map(|_| profile_store::new_entity_id())
+                    .collect();
+                src.duplicated(new_id, final_name, new_bids, &now, max_order + 1)
+            } else {
+                Profile {
+                    id: new_id,
+                    name: final_name,
+                    notes: String::new(),
+                    order: max_order + 1,
+                    bindings: Vec::new(),
+                    created_at: now.clone(),
+                    updated_at: now,
+                }
+            };
+            draft.profiles.push(profile.clone());
+            Ok(profile)
+        })?;
+        Ok(_p)
+    }
+
+    pub fn rename_profile(
+        &self,
+        id: String,
+        name: String,
+        notes: String,
+    ) -> Result<Profile, ApiError> {
+        if name.trim().is_empty() {
+            return Err(err_invalid("方案名称不能为空"));
+        }
+        if name.trim().chars().count() > MAX_NAME_CHARS {
+            return Err(err_invalid(format!(
+                "方案名称长度不能超过 {MAX_NAME_CHARS} 个字符"
+            )));
+        }
+        let (updated, _cfg) = self.mutate_config(|draft| {
+            let other_names: Vec<String> = draft
+                .profiles
+                .iter()
+                .filter(|p| p.id != id)
+                .map(|p| p.name.clone())
+                .collect();
+            let final_name = unique_name(&other_names, name.trim(), "未命名方案");
+            let p = draft
+                .profiles
+                .iter_mut()
+                .find(|p| p.id == id)
+                .ok_or_else(|| {
+                    ApiError::new(codes::PROFILE_NOT_FOUND, format!("方案 `{id}` 不存在"))
+                })?;
+            p.name = final_name;
+            p.notes = notes;
+            p.updated_at = now_iso8601();
+            Ok(p.clone())
+        })?;
+        self.reload_engine_routing(&_cfg)?;
+        Ok(updated)
+    }
+
+    pub fn delete_profile(&self, id: String) -> Result<ProfilesStateDto, ApiError> {
+        let ((active_changed, switched_target), committed_cfg) = self.mutate_config(|draft| {
+            if !draft.profiles.iter().any(|p| p.id == id) {
+                return Err(ApiError::new(
+                    codes::PROFILE_NOT_FOUND,
+                    format!("方案 `{id}` 不存在"),
+                ));
+            }
+            if draft.profiles.len() <= 1 {
+                return Err(ApiError::new(
+                    codes::PROFILE_MIN_REQUIRED,
+                    "至少需要保留 1 套方案，不能删除最后一套",
+                ));
+            }
+            draft.profiles.retain(|p| p.id != id);
+            for (idx, p) in draft.profiles.iter_mut().enumerate() {
+                p.order = idx as i32;
+            }
+            let mut target_to_switch: Option<String> = None;
+            let active_changed = draft.active_profile_id == id;
+            if active_changed {
+                let first_id = draft
+                    .profiles
+                    .iter()
+                    .min_by(|a, b| a.order.cmp(&b.order).then_with(|| a.id.cmp(&b.id)))
+                    .map(|p| p.id.clone());
+                if let Some(fid) = first_id {
+                    draft.active_profile_id = fid.clone();
+                    target_to_switch = Some(fid);
+                }
+            }
+            Ok((active_changed, target_to_switch))
+        })?;
+
+        if let Some(target_id) = switched_target {
+            let status_master = self.status_arcswap.load_full().master_enabled;
+            let routing = {
+                let st = lock_or_poison(&self.shared_config);
+                st.profile_by_id(&target_id)
+                    .map(|p| st.build_routing(p, 0, status_master).0)
+            };
+            if let Some(routing) = routing {
+                send_ctrl_and_wait(
+                    &self.ctrl_tx,
+                    &self.timer,
+                    EngineControlCommand::ApplyProfileSwitch {
+                        routing,
+                        source: ProfileSwitchSource::Ui,
+                    },
+                    true,
+                )?;
+            }
+        } else if active_changed {
+            // 保底：配置激活项未变但引擎仍指向被删项时同步刷新
+            self.reload_engine_routing(&committed_cfg)?;
+        }
+        self.clear_hook_suppression();
+        self.list_profiles()
+    }
+
+    pub fn reorder_profiles(&self, ordered_ids: Vec<String>) -> Result<ProfilesStateDto, ApiError> {
+        let (_v, _cfg) = self.mutate_config(|draft| {
+            let existing: HashSet<&str> = draft.profiles.iter().map(|p| p.id.as_str()).collect();
+            let given: HashSet<&str> = ordered_ids.iter().map(String::as_str).collect();
+            if ordered_ids.len() != draft.profiles.len() || existing != given {
+                return Err(err_invalid(
+                    "orderedIds 必须与当前全部方案 ID 完全一致（不允许缺漏或重复）",
+                ));
+            }
+            let rank: HashMap<&str, usize> = ordered_ids
+                .iter()
+                .enumerate()
+                .map(|(i, s)| (s.as_str(), i))
+                .collect();
+            draft
+                .profiles
+                .sort_by_key(|p| rank.get(p.id.as_str()).copied().unwrap_or(usize::MAX));
+            for (idx, p) in draft.profiles.iter_mut().enumerate() {
+                p.order = idx as i32;
+            }
+            Ok(())
+        })?;
+        self.list_profiles()
+    }
+
+    pub fn upsert_binding(
+        &self,
+        profile_id: String,
+        binding: Binding,
+    ) -> Result<Profile, ApiError> {
+        let b_errs = filter_error_diags(binding.validate());
+        if !b_errs.is_empty() {
+            return Err(ApiError::from_diagnostics(b_errs));
+        }
+        {
+            let st = lock_or_poison(&self.shared_config);
+            let missing: Vec<&str> = binding
+                .required_macro_ids()
+                .into_iter()
+                .filter(|mid| !st.config.macros.contains_key(*mid))
+                .collect();
+            if !missing.is_empty() {
+                return Err(ApiError::new(
+                    codes::MACRO_NOT_FOUND,
+                    format!("绑定引用的宏不存在：{}", missing.join(", ")),
+                ));
+            }
+            if let Some(lookup) = binding.trigger.keyboard_lookup_key() {
+                let conflicts = filter_error_diags(find_hotkey_conflicts(
+                    &st.config.settings.hotkeys,
+                    &[lookup],
+                ));
+                if !conflicts.is_empty() {
+                    return Err(ApiError::from_diagnostics(conflicts));
+                }
+            }
+        }
+
+        let (updated, committed) = self.mutate_config(|draft| {
+            let p = draft
+                .profiles
+                .iter_mut()
+                .find(|p| p.id == profile_id)
+                .ok_or_else(|| {
+                    ApiError::new(
+                        codes::PROFILE_NOT_FOUND,
+                        format!("方案 `{profile_id}` 不存在"),
+                    )
+                })?;
+            let key = binding.trigger.equivalence_key();
+            if let Some(key) = key {
+                if p.bindings
+                    .iter()
+                    .any(|b| b.id != binding.id && b.trigger.equivalence_key() == Some(key))
+                {
+                    return Err(ApiError::new(
+                        codes::BINDING_TRIGGER_CONFLICT,
+                        format!(
+                            "方案 `{}` 中触发器 `{}` 已被其他绑定占用",
+                            p.name,
+                            binding.trigger.display_label()
+                        ),
+                    ));
+                }
+            }
+            if let Some(existing) = p.bindings.iter_mut().find(|b| b.id == binding.id) {
+                *existing = binding.clone();
+            } else {
+                if p.bindings.len() >= MAX_BINDINGS_PER_PROFILE {
+                    return Err(ApiError::new(
+                        codes::BINDING_LIMIT_EXCEEDED,
+                        format!(
+                            "方案 `{}` 绑定数已达上限 {MAX_BINDINGS_PER_PROFILE}",
+                            p.name
+                        ),
+                    ));
+                }
+                p.bindings.push(binding.clone());
+            }
+            p.updated_at = now_iso8601();
+            Ok(p.clone())
+        })?;
+        self.reload_engine_routing(&committed)?;
+        self.clear_hook_suppression();
+        Ok(updated)
+    }
+
+    pub fn remove_binding(
+        &self,
+        profile_id: String,
+        binding_id: String,
+    ) -> Result<Profile, ApiError> {
+        let (updated, committed) = self.mutate_config(|draft| {
+            let p = draft
+                .profiles
+                .iter_mut()
+                .find(|p| p.id == profile_id)
+                .ok_or_else(|| {
+                    ApiError::new(
+                        codes::PROFILE_NOT_FOUND,
+                        format!("方案 `{profile_id}` 不存在"),
+                    )
+                })?;
+            if !p.bindings.iter().any(|b| b.id == binding_id) {
+                return Err(ApiError::new(
+                    codes::BINDING_NOT_FOUND,
+                    format!("方案 `{profile_id}` 中绑定 `{binding_id}` 不存在"),
+                ));
+            }
+            p.bindings.retain(|b| b.id != binding_id);
+            p.updated_at = now_iso8601();
+            Ok(p.clone())
+        })?;
+        self.reload_engine_routing(&committed)?;
+        self.clear_hook_suppression();
+        Ok(updated)
+    }
+
+    pub fn switch_profile(&self, id: String) -> Result<EngineStatusDto, ApiError> {
+        self.switch_profile_with_source(&id, ProfileSwitchSource::Ui)
+    }
+
+    pub fn switch_profile_with_source(
+        &self,
+        id: &str,
+        source: ProfileSwitchSource,
+    ) -> Result<EngineStatusDto, ApiError> {
+        let _op = lock_or_poison(&self.op_lock);
+        let routing = {
+            let st = lock_or_poison(&self.shared_config);
+            let profile = st.profile_by_id(id).ok_or_else(|| {
+                ApiError::new(codes::PROFILE_NOT_FOUND, format!("方案 `{id}` 不存在"))
+            })?;
+            let master = self.status_arcswap.load_full().master_enabled;
+            st.build_routing(profile, 0, master).0
+        };
+        let status = send_ctrl_and_wait(
+            &self.ctrl_tx,
+            &self.timer,
+            EngineControlCommand::ApplyProfileSwitch { routing, source },
+            true,
+        )?;
+        self.persist_runtime_flag_best_effort(|c| c.active_profile_id = id.to_string());
+        self.clear_hook_suppression();
+        Ok(status)
+    }
+
+    pub fn switch_profile_relative(&self, delta: i32) -> Result<EngineStatusDto, ApiError> {
+        let target_id = {
+            let st = lock_or_poison(&self.shared_config);
+            let sorted = st.sorted_profiles();
+            if sorted.is_empty() {
+                return Err(ApiError::new(
+                    codes::PROFILE_MIN_REQUIRED,
+                    "没有可切换的方案",
+                ));
+            }
+            let cur_active = self.status_arcswap.load_full().active_profile_id.clone();
+            let idx = sorted.iter().position(|p| p.id == cur_active).unwrap_or(0) as i64;
+            let len = sorted.len() as i64;
+            let next = (idx + i64::from(delta)).rem_euclid(len);
+            sorted.get(next as usize).map(|p| p.id.clone())
+        };
+        match target_id {
+            Some(id) => self.switch_profile(id),
+            None => Err(ApiError::new(
+                codes::PROFILE_NOT_FOUND,
+                "方案列表为空，无法切换",
+            )),
+        }
+    }
+
+    pub fn set_master_enabled(&self, enabled: bool) -> Result<EngineStatusDto, ApiError> {
+        let status = send_ctrl_and_wait(
+            &self.ctrl_tx,
+            &self.timer,
+            EngineControlCommand::SetMasterEnabled { enabled },
+            true,
+        )?;
+        self.persist_runtime_flag_best_effort(|c| c.master_enabled = enabled);
+        self.clear_hook_suppression();
+        Ok(status)
+    }
+
+    pub fn emergency_stop(&self) -> Result<EngineStatusDto, ApiError> {
+        let status = send_ctrl_and_wait(
+            &self.ctrl_tx,
+            &self.timer,
+            EngineControlCommand::EmergencyStop,
+            true,
+        )?;
+        self.live_test.cancel_active("急停取消了真实测试");
+        self.persist_runtime_flag_best_effort(|c| c.master_enabled = false);
+        self.clear_hook_suppression();
+        Ok(status)
+    }
+
+    // ===== 4.4 运行控制与监控（8 个） =====
+
+    pub fn get_engine_status(&self) -> Result<EngineStatusDto, ApiError> {
+        Ok(self.status_arcswap.load_full().as_ref().clone())
+    }
+
+    pub fn list_running_tasks(&self) -> Result<Vec<RunningTaskDto>, ApiError> {
+        Ok(self.tasks_arcswap.load_full().as_ref().clone())
+    }
+
+    pub fn stop_task(&self, task_id: String) -> Result<(), ApiError> {
+        {
+            let is_live = lock_or_poison(&self.live_test.inner)
+                .current
+                .as_ref()
+                .map(|r| r.session_id == task_id && r.status == TestSessionStatus::Running)
+                .unwrap_or(false);
+            if is_live {
+                let _ = self.live_test.cancel_active("手动停止真实测试");
+            }
+        }
+        let _ = send_ctrl_and_wait(
+            &self.ctrl_tx,
+            &self.timer,
+            EngineControlCommand::StopTask {
+                task_id: task_id.clone(),
+            },
+            true,
+        )?;
+        // 清理真实测试/自检模拟任务追踪记录
+        lock_or_poison(&self.sim_sessions).retain(|(id, _)| id != &task_id);
+        self.timer.wake();
+        Ok(())
+    }
+
+    pub fn dry_run_macro(&self, id: String, skip_delays: bool) -> Result<DryRunTraceDto, ApiError> {
+        let (program, hold) = {
+            let st = lock_or_poison(&self.shared_config);
+            let m = st.config.macros.get(&id).ok_or_else(|| {
+                ApiError::new(codes::MACRO_NOT_FOUND, format!("宏 `{id}` 不存在"))
+            })?;
+            (m.program.clone(), st.config.settings.click_hold_ms)
+        };
+        let mut trace = engine::dry_run(&program, skip_delays, hold);
+        trace.macro_id = id;
+        Ok(trace)
+    }
+
+    pub fn test_macro_live(
+        &self,
+        id: String,
+        countdown_ms: u32,
+    ) -> Result<TestSessionDto, ApiError> {
+        if countdown_ms > 10_000 {
+            return Err(err_invalid(
+                "真实测试倒计时 countdownMs 必须在 0..=10000 范围内",
+            ));
+        }
+        let status = self.get_engine_status()?;
+        if status.emergency_stopped || status.run_state == EngineRunState::EmergencyStopped {
+            return Err(ApiError::new(
+                codes::ENGINE_EMERGENCY_STOPPED,
+                "引擎处于急停保护状态，请先手动开启总开关恢复后再发起真实测试",
+            ));
+        }
+        if status.run_state == EngineRunState::RateLimited {
+            return Err(ApiError::new(
+                codes::ENGINE_RATE_LIMIT_TRIPPED,
+                "引擎处于超速率保护停机状态，请先排查宏间隔并手动恢复总开关",
+            ));
+        }
+        if status.run_state == EngineRunState::Faulted {
+            return Err(ApiError::new(
+                codes::INPUT_SEND_PARTIAL,
+                "引擎处于后端故障保护状态，请先恢复总开关",
+            ));
+        }
+        let (program, macro_name) = {
+            let st = lock_or_poison(&self.shared_config);
+            let m = st.config.macros.get(&id).ok_or_else(|| {
+                ApiError::new(codes::MACRO_NOT_FOUND, format!("宏 `{id}` 不存在"))
+            })?;
+            let compiled = st
+                .compiled
+                .get(&id)
+                .cloned()
+                .or_else(|| CompiledProgram::compile(m.program.clone()).ok());
+            match compiled {
+                Some(c) => (c, m.name.clone()),
+                None => {
+                    return Err(ApiError::from_diagnostics(vec![Diagnostic::error(
+                        codes::IR_VALIDATION_FAILED,
+                        "宏 IR 编译失败，无法执行真实测试",
+                    )]))
+                }
+            }
+        };
+
+        if let Some(old_sid) = self
+            .live_test
+            .cancel_active("新的真实测试已开始，替换旧测试")
+        {
+            let _ = send_ctrl_no_wait(
+                &self.ctrl_tx,
+                &self.timer,
+                EngineControlCommand::StopTask { task_id: old_sid },
+            );
+        }
+        let session_id = profile_store::new_entity_id();
+        let now_us = self.clock.now_micros();
+        {
+            let mut inner = lock_or_poison(&self.live_test.inner);
+            inner.current = Some(LiveTestRecord {
+                session_id: session_id.clone(),
+                macro_id: id.clone(),
+                macro_name,
+                countdown_ms,
+                status: TestSessionStatus::CountingDown,
+                message: None,
+                due_micros: now_us.saturating_add(u64::from(countdown_ms).saturating_mul(1_000)),
+                program,
+            });
+        }
+        self.live_test.bump_revision();
+        self.timer.wake();
+        Ok(TestSessionDto {
+            session_id,
+            macro_id: id,
+            countdown_ms,
+            status: TestSessionStatus::CountingDown,
+            message: None,
+        })
+    }
+
+    pub fn cancel_live_test(&self, session_id: String) -> Result<(), ApiError> {
+        let cancelled = {
+            let inner = lock_or_poison(&self.live_test.inner);
+            inner.current.as_ref().and_then(|r| {
+                if r.session_id == session_id
+                    && matches!(
+                        r.status,
+                        TestSessionStatus::CountingDown | TestSessionStatus::Running
+                    )
+                {
+                    Some(r.status)
+                } else {
+                    None
+                }
+            })
+        };
+        if let Some(prev_status) = cancelled {
+            let _ = self.live_test.cancel_active("用户主动取消测试");
+            if prev_status == TestSessionStatus::Running {
+                send_ctrl_and_wait(
+                    &self.ctrl_tx,
+                    &self.timer,
+                    EngineControlCommand::StopTask {
+                        task_id: session_id.clone(),
+                    },
+                    true,
+                )?;
+            }
+        }
+        self.timer.wake();
+        Ok(())
+    }
+
+    pub fn get_recent_logs(&self, limit: u32) -> Result<Vec<LogEntryDto>, ApiError> {
+        Ok(self.log_hub.recent(limit))
+    }
+
+    pub fn clear_runtime_logs(&self) -> Result<(), ApiError> {
+        self.log_hub.clear();
+        Ok(())
+    }
+
+    // ===== 4.5 设置、数据与自检（11 个） =====
+
+    pub fn get_settings(&self) -> Result<AppSettings, ApiError> {
+        Ok(lock_or_poison(&self.shared_config).config.settings.clone())
+    }
+
+    pub fn update_settings(&self, patch: AppSettings) -> Result<AppSettings, ApiError> {
+        let _op = lock_or_poison(&self.op_lock);
+        let mut draft = {
+            let st = lock_or_poison(&self.shared_config);
+            if st.read_only {
+                return Err(ApiError::new(
+                    codes::CONFIG_READ_ONLY,
+                    "当前配置处于只读模式，禁止修改全局设置",
+                ));
+            }
+            st.config.clone()
+        };
+        let mut diags = filter_error_diags(patch.validate());
+        let macro_hotkeys: Vec<core_types::HotkeyLookupKey> = draft
+            .profiles
+            .iter()
+            .flat_map(|p| {
+                p.bindings
+                    .iter()
+                    .filter_map(|b| b.trigger.keyboard_lookup_key())
+            })
+            .collect();
+        diags.extend(filter_error_diags(find_hotkey_conflicts(
+            &patch.hotkeys,
+            &macro_hotkeys,
+        )));
+        if !diags.is_empty() {
+            return Err(ApiError::from_diagnostics(diags));
+        }
+
+        // 先更新 OS 全局热键（内部失败会尽力恢复旧热键），成功后再原子落盘配置。
+        {
+            let mgr = lock_or_poison(&self.hotkey_mgr);
+            if let Some(m) = mgr.as_ref() {
+                m.update_hotkeys(&patch.hotkeys)?;
+            }
+        }
+
+        draft.settings = patch.clone();
+        let errs = filter_error_diags(draft.validate(true));
+        if !errs.is_empty() {
+            return Err(ApiError::from_diagnostics(errs));
+        }
+        {
+            let _pg = lock_or_poison(&self.persist_lock);
+            profile_store::save_to_dir(&self.data_dir, &draft)?;
+        }
+        {
+            let mut st = lock_or_poison(&self.shared_config);
+            st.config = draft;
+            st.routing_epoch = st.routing_epoch.wrapping_add(1);
+        }
+        send_ctrl_and_wait(
+            &self.ctrl_tx,
+            &self.timer,
+            EngineControlCommand::UpdateSettings {
+                settings: patch.clone(),
+            },
+            true,
+        )?;
+        self.clear_hook_suppression();
+        Ok(patch)
+    }
+
+    pub fn export_config_bundle(&self, path: String) -> Result<(), ApiError> {
+        let target = validate_user_path(&path)?;
+        if paths_equivalent(
+            &target,
+            &self.data_dir.join(profile_store::CONFIG_FILE_NAME),
+        ) {
+            return Err(err_invalid(
+                "不能将配置包导出覆盖本软件自身的 config.json 配置文件",
+            ));
+        }
+        let parent = target.parent().map(Path::to_path_buf).unwrap_or_default();
+        if !parent.as_os_str().is_empty() && !parent.is_dir() {
+            return Err(ApiError::new(
+                codes::INPUT_FILE_IO,
+                format!("导出目录不存在：{}", parent.display()),
+            ));
+        }
+        let bundle = {
+            let st = lock_or_poison(&self.shared_config);
+            export_bundle(&st.config, None)?
+        };
+        let text = profile_store::serialize_pretty(&bundle)?;
+        if text.len() as u64 > BUNDLE_MAX_BYTES {
+            return Err(err_invalid(
+                "导出的配置包大小超过 5 MiB 上限，请分批导出方案",
+            ));
+        }
+        let tmp = target.with_file_name(format!(
+            "{}.mb-tmp",
+            target
+                .file_name()
+                .map(|s| s.to_string_lossy().to_string())
+                .unwrap_or_else(|| "bundle.json".to_string())
+        ));
+        fs::write(&tmp, text.as_bytes()).map_err(|e| {
+            ApiError::new(
+                codes::CONFIG_IO_FAILED,
+                format!("写入导出临时文件失败（{}）：{e}", tmp.display()),
+            )
+        })?;
+        if let Ok(f) = fs::File::open(&tmp) {
+            let _ = f.sync_all();
+        }
+        if let Err(e) = fs::rename(&tmp, &target) {
+            let _ = fs::remove_file(&tmp);
+            return Err(ApiError::new(
+                codes::CONFIG_IO_FAILED,
+                format!("原子替换导出文件失败（{}）：{e}", target.display()),
+            ));
+        }
+        self.log_hub
+            .info(format!("已导出配置包到 {}", target.display()));
+        Ok(())
+    }
+
+    pub fn preview_import_bundle(&self, path: String) -> Result<ImportPreviewDto, ApiError> {
+        let p = validate_user_path(&path)?;
+        let meta = fs::metadata(&p).map_err(|e| {
+            ApiError::new(
+                codes::INPUT_FILE_IO,
+                format!("读取配置包文件失败（{}）：{e}", p.display()),
+            )
+        })?;
+        if meta.len() > BUNDLE_MAX_BYTES {
+            return Err(ApiError::new(
+                codes::INPUT_TOO_LARGE,
+                format!("配置包大小 {} 字节超过 5 MiB 上限", meta.len()),
+            ));
+        }
+        let bytes = fs::read(&p).map_err(|e| {
+            ApiError::new(
+                codes::INPUT_FILE_IO,
+                format!("读取配置包内容失败（{}）：{e}", p.display()),
+            )
+        })?;
+        let bundle: ConfigBundle = serde_json::from_slice(&bytes).map_err(|e| {
+            ApiError::new(
+                codes::BUNDLE_FORMAT_INVALID,
+                format!("配置包 JSON 格式非法，无法解析为 MacroBridge 配置包：{e}"),
+            )
+        })?;
+        bundle
+            .validate_header()
+            .map_err(ApiError::from_diagnostics)?;
+
+        let token = self.preview_cache.insert(bundle.clone());
+        let existing = lock_or_poison(&self.shared_config).config.clone();
+        let mut preview = build_import_preview(&bundle, &existing, token)?;
+        // 高风险安全声明：导入的包绝不包含或执行可自动运行内容；预览提示明确标注不自动播放。
+        preview.diagnostics.push(Diagnostic::info(
+            "BUNDLE_IMPORT_SAFETY_NOTE",
+            "导入宏不会自动绑定或播放；如包含高风险键位覆盖绑定，请导入后在方案页检查确认",
+        ));
+        Ok(preview)
+    }
+
+    pub fn commit_import_bundle(
+        &self,
+        preview_token: String,
+        resolution: ImportResolutionDto,
+    ) -> Result<(), ApiError> {
+        let _op = lock_or_poison(&self.op_lock);
+        self.ensure_writable()?;
+        // 只从后端缓存读取预览时快照，绝不重新读磁盘文件（PRD 16.2 防文件替换攻击）。
+        let bundle = self.preview_cache.peek(&preview_token)?;
+
+        let mut next = {
+            let st = lock_or_poison(&self.shared_config);
+            st.config.clone()
+        };
+        let _summary = merge_bundle(&mut next, &bundle, &resolution)?;
+        let errs = filter_error_diags(next.validate(true));
+        if !errs.is_empty() {
+            return Err(ApiError::from_diagnostics(errs));
+        }
+
+        let previous_active = {
+            let st = lock_or_poison(&self.shared_config);
+            st.config.active_profile_id.clone()
+        };
+        let active_changed = next.active_profile_id != previous_active;
+
+        {
+            let _pg = lock_or_poison(&self.persist_lock);
+            profile_store::save_to_dir(&self.data_dir, &next)?;
+        }
+        {
+            let mut st = lock_or_poison(&self.shared_config);
+            st.config = next.clone();
+            st.rebuild_compiled(true)?;
+        }
+        // 提交成功后消费一次性 token，防止同一预览被重复导入。
+        let _ = self.preview_cache.take(&preview_token);
+
+        let status_master = self.status_arcswap.load_full().master_enabled;
+        let active_id = next.active_profile_id.clone();
+        let routing = {
+            let st = lock_or_poison(&self.shared_config);
+            st.profile_by_id(&active_id)
+                .map(|p| st.build_routing(p, 0, status_master).0)
+        };
+        if let Some(routing) = routing {
+            if active_changed {
+                send_ctrl_and_wait(
+                    &self.ctrl_tx,
+                    &self.timer,
+                    EngineControlCommand::ApplyProfileSwitch {
+                        routing,
+                        source: ProfileSwitchSource::Ui,
+                    },
+                    true,
+                )?;
+            } else {
+                send_ctrl_and_wait(
+                    &self.ctrl_tx,
+                    &self.timer,
+                    EngineControlCommand::ReloadRouting { routing },
+                    true,
+                )?;
+            }
+        }
+        self.clear_hook_suppression();
+        self.log_hub.info("配置包已事务性导入完成（未自动运行宏）");
+        Ok(())
+    }
+
+    pub fn start_input_self_test(&self) -> Result<(), ApiError> {
+        self.self_test_active.store(true, Ordering::Relaxed);
+        let hook = lock_or_poison(&self.hook_handle);
+        if let Some(h) = hook.as_ref() {
+            h.set_self_test_enabled(true);
+        }
+        self.log_hub
+            .info("已开启输入自检会话（仅推送离散按键/鼠标 down/up，不含鼠标移动）");
+        Ok(())
+    }
+
+    pub fn stop_input_self_test(&self) -> Result<(), ApiError> {
+        self.self_test_active.store(false, Ordering::Relaxed);
+        {
+            let hook = lock_or_poison(&self.hook_handle);
+            if let Some(h) = hook.as_ref() {
+                h.set_self_test_enabled(false);
+            }
+        }
+        // 关闭自检时立即取消仍在保持按下的自检模拟点击，释放鼠标键账本。
+        let sim_ids: Vec<String> = {
+            let mut v = lock_or_poison(&self.sim_sessions);
+            let ids = v.iter().map(|(id, _)| id.clone()).collect();
+            v.clear();
+            ids
+        };
+        for sid in sim_ids {
+            let _ = send_ctrl_no_wait(
+                &self.ctrl_tx,
+                &self.timer,
+                EngineControlCommand::StopTask { task_id: sid },
+            );
+        }
+        self.log_hub.info("已停止输入自检会话");
+        Ok(())
+    }
+
+    pub fn test_simulate_mouse_action(&self, button_number: u8) -> Result<(), ApiError> {
+        if !self.self_test_active.load(Ordering::Relaxed) {
+            return Err(err_invalid(
+                "模拟鼠标动作仅在自检会话开启时允许：请先点击「开启自检」",
+            ));
+        }
+        if !(self.main_window_foreground_check)() {
+            return Err(err_invalid(
+                "模拟鼠标动作要求主窗口可见且前台聚焦；请保持 MacroBridge 主窗口在前台后重试",
+            ));
+        }
+        let (map, hold_ms) = {
+            let st = lock_or_poison(&self.shared_config);
+            (
+                st.config.settings.ghub_action_button_map.clone(),
+                st.config.settings.click_hold_ms.min(10_000),
+            )
+        };
+        let button = map_ghub_action_button_with_map(i64::from(button_number), Some(&map))
+            .map_err(ApiError::from)?;
+
+        // 复用引擎 mouse_click 任务（账本由引擎托管，急停/StopTask 立即释放鼠标键，不阻塞 Tauri 主线程）。
+        let click_ir = IrProgram::sequence(vec![IrNode::MouseClick {
+            button,
+            hold_ms: Some(hold_ms),
+        }]);
+        let compiled = CompiledProgram::compile(click_ir).map_err(ApiError::from_diagnostics)?;
+        let session_id = profile_store::new_entity_id();
+        {
+            let mut v = lock_or_poison(&self.sim_sessions);
+            let now = Instant::now();
+            v.retain(|(_, at)| now.duration_since(*at) < Duration::from_secs(30));
+            if v.len() >= 16 {
+                return Err(err_invalid("并发的自检模拟点击过多，请稍后再试"));
+            }
+            v.push((session_id.clone(), now));
+        }
+        send_ctrl_and_wait(
+            &self.ctrl_tx,
+            &self.timer,
+            EngineControlCommand::RunMacroOnce {
+                macro_id: format!("self-test-sim-{button_number}"),
+                macro_name: format!("自检模拟动作 {button_number}"),
+                program: compiled,
+                session_id,
+            },
+            true,
+        )?;
+
+        // 同步把离散 down/up 推入 self_test_tx，与真实钩子离散事件走同一条自检节流通道。
+        // up 事件由轻量短线程在保持时间后发送（不在 Tauri 主线程 sleep），保持时长上限 10s。
+        let physical = macro_to_physical(button);
+        let down_ev = HookEvent::mouse_button(physical, true, true, false, self.clock.now_micros());
+        let _ = self.self_test_tx.try_send(down_ev);
+        let up_tx = self.self_test_tx.clone();
+        let clock_ref = self.clock.clone();
+        let hold_ms_u64 = u64::from(hold_ms);
+        let shutdown_ref = self.shutdown.clone();
+        let self_test_active_ref = self.self_test_active.clone();
+        let _ = std::thread::Builder::new()
+            .name("macrobridge-self-test-up".to_string())
+            .spawn(move || {
+                std::thread::sleep(Duration::from_millis(hold_ms_u64));
+                if !shutdown_ref.load(Ordering::Acquire)
+                    && self_test_active_ref.load(Ordering::Relaxed)
+                {
+                    let up_ev = HookEvent::mouse_button(
+                        physical,
+                        false,
+                        true,
+                        false,
+                        clock_ref.now_micros(),
+                    );
+                    let _ = up_tx.try_send(up_ev);
+                }
+            });
+        Ok(())
+    }
+
+    pub fn cancel_request(&self, request_id: String) -> Result<(), ApiError> {
+        if request_id.trim().is_empty() {
+            return Err(err_invalid("requestId 不能为空"));
+        }
+        request_parse_cancel(&request_id);
+        Ok(())
+    }
+
+    // ===== 壳层与集成测试辅助入口（非冻结 IPC 命令） =====
+
+    /// 发送热键动作进入真实热键桥接通道（测试与壳层共用同一桥接唤醒路径）。
+    pub fn dispatch_hotkey_action(&self, action: HotkeyAction) -> Result<(), ApiError> {
+        self.raw_hotkey_tx
+            .try_send(action)
+            .map_err(|e| ApiError::new(codes::HOTKEY_CONFLICT, format!("热键动作投递失败：{e}")))
+    }
+
+    /// 注入模拟物理事件（使用与真实 Win32 钩子回调完全相同的 `deliver_hook_event` 分流与队列）。
+    pub fn inject_physical_event(&self, ev: HookEvent) {
+        deliver_hook_event(
+            ev,
+            &self.hook_senders,
+            self.self_test_active.load(Ordering::Relaxed),
+        );
+        // 注意：刻意不调用 timer.wake()，用于验证“桥接转发线程负责唤醒引擎”链路。
+    }
+
+    pub fn recent_runs_snapshot(&self) -> Vec<core_types::MacroRunSummary> {
+        lock_or_poison(&self.recent_runs).iter().cloned().collect()
+    }
+
+    /// 供外部文件导入工具在字节解码阶段复用（UTF-8/UTF-16/系统 ANSI 回退）。
+    pub fn decode_source_file_bytes(
+        bytes: &[u8],
+        file_name: Option<String>,
+    ) -> Result<SourceInputDto, ApiError> {
+        let decoded = decode_source_bytes(bytes, win_platform::permissions::system_ansi_encoding())
+            .map_err(ApiError::from)?;
+        Ok(SourceInput {
+            text: decoded.text,
+            file_name,
+            declared_source_app: None,
+            declared_source_version: None,
+        })
+    }
+}
+
+fn forward_one_event(dst: &Sender<HookEvent>, ev: HookEvent, shutdown: &AtomicBool) -> bool {
+    let mut pending = ev;
+    loop {
+        match dst.try_send(pending) {
+            Ok(()) => return true,
+            Err(crossbeam_channel::TrySendError::Full(returned)) => {
+                if shutdown.load(Ordering::Acquire) {
+                    return false;
+                }
+                pending = returned;
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            Err(crossbeam_channel::TrySendError::Disconnected(_)) => return false,
+        }
+    }
+}
+
+fn spawn_bridge_thread(
+    name: &str,
+    src: Receiver<HookEvent>,
+    dst: Sender<HookEvent>,
+    timer: Arc<HighResWaitTimer>,
+    shutdown: Arc<AtomicBool>,
+) -> Result<std::thread::JoinHandle<()>, ApiError> {
+    std::thread::Builder::new()
+        .name(name.to_string())
+        .spawn(move || {
+            while !shutdown.load(Ordering::Acquire) {
+                match src.recv_timeout(Duration::from_millis(200)) {
+                    Ok(first) => {
+                        if !forward_one_event(&dst, first, &shutdown) {
+                            break;
+                        }
+                        for _ in 0..255 {
+                            match src.try_recv() {
+                                Ok(next) => {
+                                    if !forward_one_event(&dst, next, &shutdown) {
+                                        break;
+                                    }
+                                }
+                                Err(_) => break,
+                            }
+                        }
+                        timer.wake();
+                    }
+                    Err(crossbeam_channel::RecvTimeoutError::Timeout) => continue,
+                    Err(crossbeam_channel::RecvTimeoutError::Disconnected) => break,
+                }
+            }
+        })
+        .map_err(|e| {
+            ApiError::new(
+                codes::CONFIG_IO_FAILED,
+                format!("创建桥接线程 {name} 失败：{e}"),
+            )
+        })
+}
+
+fn spawn_hotkey_bridge_thread(
+    src: Receiver<HotkeyAction>,
+    dst: Sender<HotkeyAction>,
+    timer: Arc<HighResWaitTimer>,
+    shutdown: Arc<AtomicBool>,
+) -> Result<std::thread::JoinHandle<()>, ApiError> {
+    std::thread::Builder::new()
+        .name("macrobridge-bridge-hotkey".to_string())
+        .spawn(move || {
+            while !shutdown.load(Ordering::Acquire) {
+                match src.recv_timeout(Duration::from_millis(200)) {
+                    Ok(first) => {
+                        if dst.send(first).is_err() {
+                            break;
+                        }
+                        for _ in 0..63 {
+                            match src.try_recv() {
+                                Ok(next) => {
+                                    if dst.send(next).is_err() {
+                                        break;
+                                    }
+                                }
+                                Err(_) => break,
+                            }
+                        }
+                        timer.wake();
+                    }
+                    Err(crossbeam_channel::RecvTimeoutError::Timeout) => continue,
+                    Err(crossbeam_channel::RecvTimeoutError::Disconnected) => break,
+                }
+            }
+        })
+        .map_err(|e| {
+            ApiError::new(
+                codes::CONFIG_IO_FAILED,
+                format!("创建热键桥接线程失败：{e}"),
+            )
+        })
+}
+
+fn spawn_self_test_pump(
+    rx: Receiver<HookEvent>,
+    routing: Arc<ArcSwap<RuntimeRoutingTable>>,
+    sink: Arc<dyn EventSink>,
+    shutdown: Arc<AtomicBool>,
+) -> Result<std::thread::JoinHandle<()>, ApiError> {
+    std::thread::Builder::new()
+        .name("macrobridge-self-test-pump".to_string())
+        .spawn(move || {
+            let mut buffer: Vec<HookEvent> = Vec::new();
+            let mut last_flush = Instant::now();
+            let mut mods = (false, false, false, false);
+            while !shutdown.load(Ordering::Acquire) {
+                match rx.recv_timeout(Duration::from_millis(40)) {
+                    Ok(ev) => buffer.push(ev),
+                    Err(crossbeam_channel::RecvTimeoutError::Timeout) => {}
+                    Err(crossbeam_channel::RecvTimeoutError::Disconnected) => break,
+                }
+                while buffer.len() < 64 {
+                    match rx.try_recv() {
+                        Ok(ev) => buffer.push(ev),
+                        Err(_) => break,
+                    }
+                }
+                if buffer.is_empty() {
+                    continue;
+                }
+                let due = buffer.len() >= 32 || last_flush.elapsed() >= Duration::from_millis(50);
+                if due {
+                    let mut emitted = Vec::with_capacity(buffer.len());
+                    for ev in buffer.drain(..) {
+                        if let Some((se, m_next)) =
+                            make_self_test_event(&ev, &routing.load_full(), mods)
+                        {
+                            mods = m_next;
+                            emitted.push(se);
+                        }
+                    }
+                    for se in emitted {
+                        sink.emit_event(AppEvent::SelfTest(se));
+                    }
+                    last_flush = Instant::now();
+                }
+            }
+        })
+        .map_err(|e| {
+            ApiError::new(
+                codes::CONFIG_IO_FAILED,
+                format!("创建自检事件线程失败：{e}"),
+            )
+        })
+}
+
+fn make_self_test_event(
+    ev: &HookEvent,
+    routing: &RuntimeRoutingTable,
+    mods: (bool, bool, bool, bool),
+) -> Option<(SelfTestEvent, (bool, bool, bool, bool))> {
+    let mut m = mods;
+    let (kind, button, key, label): (
+        SelfTestEventKind,
+        Option<PhysicalMouseButton>,
+        Option<KeyRef>,
+        String,
+    ) = match ev.kind {
+        HookEventKind::MouseDown => {
+            let b = ev.mouse_button_from_code()?;
+            (
+                SelfTestEventKind::MouseDown,
+                Some(b),
+                None,
+                format!("鼠标 {} 按下", b.label_zh()),
+            )
+        }
+        HookEventKind::MouseUp => {
+            let b = ev.mouse_button_from_code()?;
+            (
+                SelfTestEventKind::MouseUp,
+                Some(b),
+                None,
+                format!("鼠标 {} 松开", b.label_zh()),
+            )
+        }
+        HookEventKind::KeyDown => {
+            match ev.code {
+                0xA2 | 0xA3 => m.0 = true,
+                0xA4 | 0xA5 => m.1 = true,
+                0xA0 | 0xA1 => m.2 = true,
+                0x5B | 0x5C => m.3 = true,
+                _ => {}
+            }
+            let key = KeyRef::virtual_key(ev.code);
+            let name = key_label_short(&key);
+            (
+                SelfTestEventKind::KeyDown,
+                None,
+                Some(key),
+                format!("按键 {name} 按下"),
+            )
+        }
+        HookEventKind::KeyUp => {
+            match ev.code {
+                0xA2 | 0xA3 => m.0 = false,
+                0xA4 | 0xA5 => m.1 = false,
+                0xA0 | 0xA1 => m.2 = false,
+                0x5B | 0x5C => m.3 = false,
+                _ => {}
+            }
+            let key = KeyRef::virtual_key(ev.code);
+            let name = key_label_short(&key);
+            (
+                SelfTestEventKind::KeyUp,
+                None,
+                Some(key),
+                format!("按键 {name} 松开"),
+            )
+        }
+        HookEventKind::Wheel => return None,
+    };
+
+    let would_trigger = !ev.is_self_injected()
+        && routing.triggers_enabled
+        && match (&button, &key) {
+            (Some(b), _) => routing.lookup_mouse(*b).is_some(),
+            (_, Some(k)) => {
+                let vk = match k {
+                    KeyRef::VirtualKey { code } => *code,
+                    _ => ev.code,
+                };
+                routing.lookup_keyboard(vk, m.0, m.1, m.2, m.3).is_some()
+            }
+            (None, None) => false,
+        };
+    let summary = if would_trigger {
+        format!("{label}（当前方案可匹配触发）")
+    } else {
+        label
+    };
+    Some((
+        SelfTestEvent {
+            timestamp_micros: ev.timestamp_micros,
+            kind,
+            button,
+            key,
+            vk: Some(ev.code),
+            is_injected: ev.is_injected(),
+            is_self_injected: ev.is_self_injected(),
+            would_trigger,
+            summary,
+        },
+        m,
+    ))
+}
+
+fn key_label_short(key: &KeyRef) -> String {
+    match core_types::keys::resolve_key_ref(key) {
+        Some(r) => r
+            .canonical_name
+            .map(str::to_string)
+            .unwrap_or_else(|| format!("VK({})", r.vk)),
+        None => format!("{key:?}"),
+    }
+}
+
+fn spawn_flush_worker(
+    rx: Receiver<()>,
+    data_dir: PathBuf,
+    shared_config: Arc<Mutex<ConfigState>>,
+    shutdown: Arc<AtomicBool>,
+    log_hub: Arc<LogHub>,
+) -> Result<std::thread::JoinHandle<()>, ApiError> {
+    std::thread::Builder::new()
+        .name("macrobridge-config-flush".to_string())
+        .spawn(move || {
+            let mut dirty = false;
+            loop {
+                match rx.recv_timeout(Duration::from_millis(300)) {
+                    Ok(()) => {
+                        dirty = true;
+                        while rx.try_recv().is_ok() {}
+                    }
+                    Err(crossbeam_channel::RecvTimeoutError::Timeout) => {}
+                    Err(crossbeam_channel::RecvTimeoutError::Disconnected) => break,
+                }
+                if shutdown.load(Ordering::Acquire) {
+                    break;
+                }
+                if dirty {
+                    dirty = false;
+                    let snap = {
+                        let st = lock_or_poison(&shared_config);
+                        if st.read_only {
+                            None
+                        } else {
+                            Some(st.config.clone())
+                        }
+                    };
+                    if let Some(cfg) = snap {
+                        if let Err(e) = profile_store::save_to_dir(&data_dir, &cfg) {
+                            log_hub.warn(
+                                Some(&e.code),
+                                format!("后台合并持久化配置失败：{}", e.message),
+                            );
+                        }
+                    }
+                }
+            }
+        })
+        .map_err(|e| {
+            ApiError::new(
+                codes::CONFIG_IO_FAILED,
+                format!("创建配置落盘线程失败：{e}"),
+            )
+        })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn spawn_hook_monitor(
+    hook_handle: Arc<Mutex<Option<HookHandle>>>,
+    senders: HookSenderSet,
+    routing: Arc<ArcSwap<RuntimeRoutingTable>>,
+    self_test_tx: Sender<HookEvent>,
+    hook_status_code: Arc<AtomicU8>,
+    timer: Arc<HighResWaitTimer>,
+    stop_rx: Receiver<()>,
+    shutdown: Arc<AtomicBool>,
+    log_hub: Arc<LogHub>,
+) -> Result<std::thread::JoinHandle<()>, ApiError> {
+    let _ = self_test_tx;
+    std::thread::Builder::new()
+        .name("macrobridge-hook-monitor".to_string())
+        .spawn(move || {
+            let mut consecutive_failures: u32 = 0;
+            while !shutdown.load(Ordering::Acquire) {
+                match stop_rx.recv_timeout(Duration::from_secs(2)) {
+                    Ok(()) => break,
+                    Err(crossbeam_channel::RecvTimeoutError::Disconnected) => break,
+                    Err(crossbeam_channel::RecvTimeoutError::Timeout) => {}
+                }
+                if shutdown.load(Ordering::Acquire) {
+                    break;
+                }
+                let alive = {
+                    let guard = lock_or_poison(&hook_handle);
+                    guard.as_ref().map(|h| h.is_alive()).unwrap_or(false)
+                };
+                if alive {
+                    if consecutive_failures > 0 {
+                        consecutive_failures = 0;
+                        hook_status_code.store(0, Ordering::Relaxed);
+                        timer.wake();
+                    }
+                    continue;
+                }
+
+                // 移除已失效句柄并尝试重新安装（保留原有 self-test 开关状态在下次自检开启时生效）。
+                if let Some(old) = lock_or_poison(&hook_handle).take() {
+                    old.stop();
+                }
+                match HookHandle::start(routing.clone(), senders.clone()) {
+                    Ok(new_h) => {
+                        lock_or_poison(&hook_handle).replace(new_h);
+                        consecutive_failures = 0;
+                        hook_status_code.store(0, Ordering::Relaxed);
+                        log_hub.info("检测到钩子异常退出，已自动重新安装并恢复");
+                    }
+                    Err(e) => {
+                        consecutive_failures = consecutive_failures.saturating_add(1);
+                        if consecutive_failures >= 3 {
+                            hook_status_code.store(3, Ordering::Relaxed);
+                            log_hub.error(
+                                Some(codes::HOOK_INSTALL_FAILED),
+                                format!("连续 {} 次重装钩子失败（{}），已标记钩子异常；建议使用“以管理员身份重启”", consecutive_failures, e.message),
+                            );
+                        } else {
+                            hook_status_code.store(2, Ordering::Relaxed);
+                            log_hub.warn(Some(&e.code), format!("钩子未存活，尝试重新安装失败（第 {} 次）：{}", consecutive_failures, e.message));
+                        }
+                    }
+                }
+                timer.wake();
+            }
+        })
+        .map_err(|e| ApiError::new(codes::CONFIG_IO_FAILED, format!("创建钩子监控线程失败：{e}")))
+}

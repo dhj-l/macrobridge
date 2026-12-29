@@ -102,7 +102,7 @@ function onRestartAsAdmin() {
   dialog.warning({
     title: "以管理员身份重启 MacroBridge",
     content:
-      "执行顺序：① 先安全停止所有宏并逆序释放当前持有的按键；② 弹出 Windows UAC 提权窗口启动管理员新实例；③ 新实例启动成功后旧实例才退出。\n" +
+      "执行顺序：① 先弹出 Windows UAC 提权窗口请求启动管理员新实例（您在 UAC 点“取消”时，当前软件原样保持运行）；② 新实例启动成功后，旧实例才安全停宏释放按键、卸载钩子并退出。\n" +
       "如果您在 UAC 窗口点击“取消”，当前软件会继续保持运行，不会退出。是否在继续？",
     positiveText: "确认并重启",
     negativeText: "取消",
