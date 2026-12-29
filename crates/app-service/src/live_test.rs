@@ -5,7 +5,7 @@
 
 use std::sync::{Arc, Mutex};
 
-use core_types::{CompiledProgram, TestSessionDto, TestSessionStatus};
+use core_types::{CompiledProgram, RunOutcome, TestSessionDto, TestSessionStatus};
 
 use crate::state::lock_or_recover;
 
@@ -104,5 +104,73 @@ impl LiveTestShared {
         }
         drop(inner);
         self.bump_revision();
+    }
+}
+
+/// 只有引擎明确回报 `RunOutcome::Completed` 才把真实测试标为 Completed；其余按语义区分取消与失败。
+pub fn live_test_status_from_outcome(outcome: RunOutcome) -> (TestSessionStatus, Option<String>) {
+    match outcome {
+        RunOutcome::Completed => (TestSessionStatus::Completed, None),
+        RunOutcome::CancelledByRelease => (
+            TestSessionStatus::Cancelled,
+            Some("触发按键已松开，真实测试提前结束".to_string()),
+        ),
+        RunOutcome::CancelledByProfileSwitch => (
+            TestSessionStatus::Cancelled,
+            Some("切换方案取消了正在运行的真实测试".to_string()),
+        ),
+        RunOutcome::StoppedByUser => (
+            TestSessionStatus::Cancelled,
+            Some("用户主动停止了真实测试".to_string()),
+        ),
+        RunOutcome::MasterDisabled => (
+            TestSessionStatus::Cancelled,
+            Some("总开关关闭取消了真实测试".to_string()),
+        ),
+        RunOutcome::EmergencyStopped => (
+            TestSessionStatus::Cancelled,
+            Some("急停取消了真实测试".to_string()),
+        ),
+        RunOutcome::InputSendFailed => (
+            TestSessionStatus::Failed,
+            Some("发送模拟输入失败，真实测试终止".to_string()),
+        ),
+        RunOutcome::RateLimitTripped => (
+            TestSessionStatus::Failed,
+            Some("触发输入速率限制熔断，真实测试终止".to_string()),
+        ),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn run_outcome_maps_only_completed_to_completed() {
+        assert_eq!(
+            live_test_status_from_outcome(RunOutcome::Completed),
+            (TestSessionStatus::Completed, None)
+        );
+        for outcome in [
+            RunOutcome::CancelledByRelease,
+            RunOutcome::CancelledByProfileSwitch,
+            RunOutcome::StoppedByUser,
+            RunOutcome::MasterDisabled,
+            RunOutcome::EmergencyStopped,
+        ] {
+            let (status, msg) = live_test_status_from_outcome(outcome);
+            assert_eq!(
+                status,
+                TestSessionStatus::Cancelled,
+                "{outcome:?} 应为 Cancelled"
+            );
+            assert!(msg.is_some());
+        }
+        for outcome in [RunOutcome::InputSendFailed, RunOutcome::RateLimitTripped] {
+            let (status, msg) = live_test_status_from_outcome(outcome);
+            assert_eq!(status, TestSessionStatus::Failed, "{outcome:?} 应为 Failed");
+            assert!(msg.is_some());
+        }
     }
 }

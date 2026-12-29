@@ -20,10 +20,10 @@ use core_types::{
     map_ghub_action_button_with_map, request_parse_cancel, unique_name, AdapterInfo, ApiError,
     AppConfig, AppSettings, Binding, CancelFlagGuard, Clock, CompiledProgram, ConfigBundle,
     Diagnostic, DryRunTraceDto, EngineControlCommand, EngineRunState, EngineStatusDto,
-    ExportPreviewStatus, ExportXmbcDto, HookEvent, HookEventKind, HookStatus, ImportPreviewDto,
-    ImportResolutionDto, InputSink, IrNode, IrProgram, KeyRef, LogEntryDto, MacroDefaults,
-    MacroDefinition, MacroDetailDto, MacroMouseButton, MacroSourceAdapter, MacroSourceKind,
-    MacroSummaryDto, OriginMetadata, ParseOptions, PhysicalMouseButton, Profile,
+    ExportPreviewStatus, ExportXmbcDto, HookEvent, HookEventKind, HookStatus, HotkeySettings,
+    ImportPreviewDto, ImportResolutionDto, InputSink, IrNode, IrProgram, KeyRef, LogEntryDto,
+    MacroDefaults, MacroDefinition, MacroDetailDto, MacroMouseButton, MacroSourceAdapter,
+    MacroSourceKind, MacroSummaryDto, OriginMetadata, ParseOptions, PhysicalMouseButton, Profile,
     ProfileSwitchSource, ProfilesStateDto, ProgramValidator, RunningTaskDto, RuntimeRoutingTable,
     SaveCandidateRequest, SaveCandidatesRequest, SelfTestEvent, SelfTestEventKind, SourceInput,
     TestSessionDto, TestSessionStatus, MAX_BINDINGS_PER_PROFILE, MAX_MACROS, MAX_PROFILES,
@@ -110,6 +110,7 @@ pub struct AppService {
     live_test: Arc<LiveTestShared>,
     sim_sessions: Arc<Mutex<Vec<(String, Instant)>>>,
     shutdown: Arc<AtomicBool>,
+    shutdown_running: AtomicBool,
     shutdown_done: Mutex<bool>,
     enable_os_hooks: bool,
     main_window_foreground_check: Arc<dyn Fn() -> bool + Send + Sync>,
@@ -121,6 +122,22 @@ pub struct AppService {
 
 fn lock_or_poison<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|p| p.into_inner())
+}
+
+/// 仅当热键集合真的发生变化时才调用 OS 热键重注册；未变化时直接跳过，返回是否触发了重注册。
+fn update_os_hotkeys_if_changed<F>(
+    current: &HotkeySettings,
+    next: &HotkeySettings,
+    update_os: F,
+) -> Result<bool, ApiError>
+where
+    F: FnOnce(&HotkeySettings) -> Result<(), ApiError>,
+{
+    if current == next {
+        return Ok(false);
+    }
+    update_os(next)?;
+    Ok(true)
 }
 
 fn err_invalid(msg: impl Into<String>) -> ApiError {
@@ -498,6 +515,7 @@ impl AppService {
             live_test,
             sim_sessions: Arc::new(Mutex::new(Vec::new())),
             shutdown,
+            shutdown_running: AtomicBool::new(false),
             shutdown_done: Mutex::new(false),
             enable_os_hooks: options.enable_os_hooks,
             main_window_foreground_check: options.main_window_foreground_check,
@@ -527,14 +545,29 @@ impl AppService {
         lock_or_poison(&self.shared_config).read_only
     }
 
-    /// 壳层退出前调用（托盘退出或主线程 UAC 重启交接）：保证幂等且按安全顺序释放输入、停钩子、注销热键并 flush。
+    pub fn is_shutdown_done(&self) -> bool {
+        *lock_or_poison(&self.shutdown_done)
+    }
+
+    /// 主线程异常退出路径的非阻塞兜底：只置停机标志并唤醒宿主线程，绝不 request-reply 或 join。
+    /// 引擎宿主线程退出前的最终清理仍会执行一次 EmergencyStop 释放全部输入账本。
+    pub fn request_nonblocking_shutdown(&self) {
+        self.shutdown.store(true, Ordering::Release);
+        self.timer.wake();
+        let _ = self.monitor_stop_tx.try_send(());
+    }
+
+    /// 壳层退出前调用（只能由后台工作线程调用）：幂等且按安全顺序释放输入、停钩子、注销热键并 flush。
     pub fn shutdown(&self) {
-        {
-            let mut done = lock_or_poison(&self.shutdown_done);
-            if *done {
-                return;
+        if self.is_shutdown_done() {
+            return;
+        }
+        if self.shutdown_running.swap(true, Ordering::SeqCst) {
+            // 并发重复调用只会来自后台工作线程：短轮询等待首个停机线程完成，绝不把锁跨等待持有。
+            while !self.is_shutdown_done() {
+                std::thread::sleep(Duration::from_millis(10));
             }
-            *done = true;
+            return;
         }
 
         // 1. 先发同步总开关关闭命令：引擎取消全部任务并逆序释放账本（shutdown 标志尚未置位，确保命令被处理）。
@@ -574,10 +607,11 @@ impl AppService {
         // 5. flush 配置目录与磁盘日志缓冲。
         let _ = profile_store::ConfigStore::new(&self.data_dir).flush();
         self.log_hub.shutdown_flush();
+        *lock_or_poison(&self.shutdown_done) = true;
     }
 
     /// 管理员重启第 ① 步（仅在工作线程调用）：内部 `ShellExecuteW("runas")` 阻塞至用户处理 UAC。
-    /// 返回 Err 时旧实例保持原状态继续运行；调用方仅在返回 `Ok(())` 后于主线程执行停机与退出。
+    /// 返回 Err 时旧实例保持原状态继续运行；调用方仅在返回 `Ok(())` 后于后台工作线程执行停机再退出。
     pub fn launch_elevated_process(&self) -> Result<(), ApiError> {
         let exe = std::env::current_exe().map_err(|e| {
             ApiError::new(
@@ -1732,12 +1766,15 @@ impl AppService {
         }
 
         // 先更新 OS 全局热键（内部失败会尽力恢复旧热键），成功后再原子落盘配置。
-        {
+        // 热键未变化时跳过 OS 重注册：避免启动时已跳过的冲突热键导致普通设置保存失败。
+        let current_hotkeys = draft.settings.hotkeys.clone();
+        update_os_hotkeys_if_changed(&current_hotkeys, &patch.hotkeys, |hk| {
             let mgr = lock_or_poison(&self.hotkey_mgr);
-            if let Some(m) = mgr.as_ref() {
-                m.update_hotkeys(&patch.hotkeys)?;
+            match mgr.as_ref() {
+                Some(m) => m.update_hotkeys(hk),
+                None => Ok(()),
             }
-        }
+        })?;
 
         draft.settings = patch.clone();
         let errs = filter_error_diags(draft.validate(true));
@@ -2476,4 +2513,46 @@ fn spawn_hook_monitor(
             }
         })
         .map_err(|e| ApiError::new(codes::CONFIG_IO_FAILED, format!("创建钩子监控线程失败：{e}")))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::cell::Cell;
+
+    #[test]
+    fn non_hotkey_patch_skips_os_reload_while_hotkey_change_triggers_it() {
+        let current = HotkeySettings::default();
+        // 模拟启动时 Ctrl+Alt+M 已被跳过（skipped_labels 非空），该热键仍保留在用户配置里。
+        let skipped_labels = ["总开关热键（Ctrl+Alt+M）".to_string()];
+        assert_eq!(skipped_labels.len(), 1);
+
+        let normal_patch = AppSettings {
+            hotkeys: current.clone(),
+            click_hold_ms: 42,
+            ..AppSettings::default()
+        };
+
+        let reload_calls = Cell::new(0usize);
+        let reloaded = update_os_hotkeys_if_changed(&current, &normal_patch.hotkeys, |_| {
+            reload_calls.set(reload_calls.get() + 1);
+            Err(ApiError::new(
+                codes::HOTKEY_CONFLICT,
+                "模拟 Ctrl+Alt+M 仍被外部占用，不应被调用",
+            ))
+        })
+        .expect("未变更热键不得触发 OS 冲突");
+        assert!(!reloaded);
+        assert_eq!(reload_calls.get(), 0);
+
+        let mut hotkey_patch = current.clone();
+        hotkey_patch.master_toggle.alt = false;
+        let reloaded = update_os_hotkeys_if_changed(&current, &hotkey_patch, |_| {
+            reload_calls.set(reload_calls.get() + 1);
+            Ok(())
+        })
+        .expect("变更热键应走重注册");
+        assert!(reloaded);
+        assert_eq!(reload_calls.get(), 1);
+    }
 }

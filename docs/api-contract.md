@@ -166,7 +166,7 @@
 |---|---|---|---|
 | `get_settings` | `{}` | `AppSettings`（`AppSettingsDto`） | 返回完整设置（含 `hotkeys` 与 `ghubActionButtonMap`） |
 | `update_settings` | `{ patch: AppSettings }` | `AppSettings` | 完整对象语义（见 2.3）。除自身 `hotkeys.validate()` 外，还须与方案内键盘绑定热键检查冲突（控制热键与宏热键冲突报 `HOTKEY_CONFLICT`） |
-| `restart_as_admin` | `{}` | `null` | **顺序严格（ADR 0004，替代旧文案）**：① 在工作线程（绝不卡主线程）先调 `restart_process_as_admin`（内部 `ShellExecuteW("runas")` 阻塞到用户处理 UAC）→ ② 若返回 `UAC_CANCELLED` 或其他失败，旧实例**保持原状态继续运行**并返回对应错误码给 UI → ③ 仅当返回 `Ok(())` 后，通过 `run_on_main_thread` 在主线程依次安全停宏释放账本（`service.shutdown()`）、停钩子/注销控制热键、释放单实例命名 Mutex（主线程 `thread_local` 保存 `SingleInstanceGuard`）、退出旧进程（`app.exit(0)`）。新实例启动抢同一 Mutex 时按 50ms 短间隔最多重试 5 秒吸收交接窗口，超时仍被占用才提示已有实例并退出。 |
+| `restart_as_admin` | `{}` | `null` | **顺序严格（ADR 0004，替代旧文案）**：① 在工作线程（绝不卡主线程）先调 `restart_process_as_admin`（内部 `ShellExecuteW("runas")` 阻塞到用户处理 UAC）→ ② 若返回 `UAC_CANCELLED` 或其他失败，旧实例**保持原状态继续运行**并返回对应错误码给 UI → ③ 仅当返回 `Ok(())` 后，先在 `spawn_blocking` 后台工作线程完成 `service.shutdown()`（停宏释放账本、停钩子/注销控制热键），再通过 `run_on_main_thread` 在主线程仅释放单实例命名 Mutex（主线程 `thread_local` 保存 `SingleInstanceGuard`）、置 `allow_exit` 并退出旧进程（`app.exit(0)`）；任何路径均不在主线程同步执行 `service.shutdown()`，`RunEvent::Exit` 只做非阻塞兜底。新实例启动抢同一 Mutex 时按 50ms 短间隔最多重试 1.5 秒吸收交接窗口，超时仍被占用才提示已有实例并退出。 |
 | `export_config_bundle` | `{ path: string }` | `null` | 路径来自前端 `@tauri-apps/plugin-dialog` 的 `save` 对话框。导出 `ConfigBundle`（`exportFormat="macrobridge.bundle"`, `exportVersion=1`），文件大小控制在 5 MiB 内目标 |
 | `preview_import_bundle` | `{ path: string }` | `ImportPreviewDto` | 后台读取 + 解析 + Schema/引用校验，**已验证快照缓存在后端内存**并以新生成的 `previewToken`（UUID）索引；过期/数量上限后淘汰最旧缓存 |
 | `commit_import_bundle` | `{ previewToken: string, resolution: ImportResolutionDto }` | `null` | **只导入后端缓存中 `previewToken` 对应的快照，绝不重新读磁盘文件**（PRD 16.2 防文件替换攻击）。Token 不存在/已消费报 `IMPORT_PREVIEW_NOT_FOUND`。默认 `regenerateIds=true` 生成新 ID 合并为“导入的方案”，**不自动切换激活、不自动运行**（除非 `resolution.switchToImportedProfile=true`） |
@@ -535,9 +535,9 @@ const unlisten = await listenEvent(EVENT_NAMES.profileChanged, (p) => {
 #### 阶段 2 集成细化说明（ADR 0004，不改变 IPC 类型与事件名）
 
 1. **桥接唤醒**：`HookSenderSet` 只做 `try_send`，因此 `app-service` 用普通/Release/热键三条桥接线程阻塞读取原始通道、转发进引擎内部通道后调用 `timer.wake()`；控制命令、UI/托盘控制、真实测试倒计时到期与取消均由发送方或宿主直接 `timer.wake()`，空闲时 `wait_until(None)` 无限挂起（零忙轮询）。
-2. **真实测试倒计时**：由引擎宿主把 `LiveTestRecord.due_micros` 纳入 `wait_until` 超时统一管理（非阻塞），`cancel_live_test`/急停立即 `timer.wake()` 打断挂起；引擎线程在 `tick()` 前用 `running_tasks()` 确认 `task_id == session_id` 已真正启动，运行中跟踪其消失并更新 `activeTestSession` 终态。
+2. **真实测试倒计时与终态**：由引擎宿主把 `LiveTestRecord.due_micros` 纳入 `wait_until` 超时统一管理（非阻塞），`cancel_live_test`（Tauri 命令侧经 `spawn_blocking`）/急停立即 `timer.wake()` 打断挂起；引擎线程在 `tick()` 前用 `running_tasks()` 确认 `task_id == session_id` 已真正启动。终态按 `MacroRunFinished.outcome` 判定：仅 `Completed` 标 `Completed`，释放/切方案/用户停止/关总开关/急停标 `Cancelled`，输入发送失败/限流熔断标 `Failed`。`update_settings` 仅在热键集合变化时重注册 OS 热键。
 3. **只读模式安全豁免**：`read_only=true` 拒绝一切持久化写命令（`CONFIG_READ_ONLY`）并绝不覆盖磁盘高版本文件；但急停、总开关切换、运行时切方案等安全控制仍返回 `Ok` 生效于运行时，仅跳过磁盘写入并记日志。
-4. **非抢焦点提示窗**：Tauri 小窗 `visible(false)`/`focused(false)`/`focusable(false)`（tao 对应 `WS_EX_NOACTIVATE` 与 `SW_SHOWNOACTIVATE`）创建，绝不调用 `set_focus`，后台计时 1.5s 关闭；单实例 Mutex 用主线程 `thread_local` 持有与释放，新实例抢 Mutex 最多 50ms 间隔重试 5 秒。
+4. **非抢焦点提示窗与主线程零死锁**：Tauri 小窗 `visible(false)`/`focused(false)`/`focusable(false)`（tao 对应 `WS_EX_NOACTIVATE` 与 `SW_SHOWNOACTIVATE`）创建，绝不调用 `set_focus`，后台计时 1.5s 关闭；单实例 Mutex 用主线程 `thread_local` 持有与释放，新实例抢 Mutex 最多 50ms 间隔重试 1.5 秒。托盘 `set_menu`/`set_tooltip` 只在非阻塞 `run_on_main_thread` 闭包内调用；引擎宿主先回 `pending_replies` 再调 `shell_hooks`。
 5. **前端 UI 测试**：`pnpm test:ui` 运行 `apps/desktop/tests/` 下的 `node:test` 测试；`lint` 当前等同于 `typecheck`（未临时引入 ESLint）。
 
 ---

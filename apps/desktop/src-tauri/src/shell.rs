@@ -27,6 +27,9 @@ thread_local! {
 #[derive(Default)]
 pub struct ShellFlags {
     pub allow_exit: AtomicBool,
+    pub shutdown_done: AtomicBool,
+    pub quit_started: AtomicBool,
+    pub exit_stuck_released: AtomicBool,
     pub close_to_tray_notice_shown: AtomicBool,
 }
 
@@ -44,7 +47,7 @@ pub fn release_single_instance_guard_on_main_thread() {
     });
 }
 
-/// 新实例启动抢单实例 Mutex：最长 5 秒短间隔重试吸收管理员重启交接窗口；超时仍被占用才按已有实例处理。
+/// 新实例启动抢单实例 Mutex：在调用方给定的 `max_wait` 内按 50ms 短间隔重试，超时仍被占用按已有实例处理。
 pub fn acquire_single_instance_with_retry(
     name: &str,
     max_wait: Duration,
@@ -138,26 +141,26 @@ impl ShellHooks for TauriShellHooks {
     }
 
     fn on_status_changed(&self, status: &EngineStatusDto) {
-        self.refresh_tray();
-        if let Some(h) = self.handle.get() {
-            if let Some(tray) = h.tray_by_id(TRAY_ID) {
-                let master_label = if status.master_enabled {
-                    "开启"
-                } else {
-                    "关闭"
-                };
-                let tip = format!(
-                    "MacroBridge — {}（总开关：{}）",
-                    status.active_profile_name, master_label
-                );
-                let _ = tray.set_tooltip(Some(&tip));
-            }
-        }
+        self.refresh_tray_with_status(status);
     }
 }
 
 impl TauriShellHooks {
     pub fn refresh_tray(&self) {
+        let Some(weak_svc) = self.service.get() else {
+            return;
+        };
+        let Some(svc) = weak_svc.upgrade() else {
+            return;
+        };
+        if let Ok(status) = svc.get_engine_status() {
+            self.refresh_tray_with_status(&status);
+        }
+    }
+
+    /// 托盘 `set_menu` / `set_tooltip` 会内部同步等待主线程，因此一律投递进非阻塞 `run_on_main_thread`
+    /// 闭包执行；配置读取与签名去重在闭包外完成，闭包内不持有任何配置锁，调用线程（含引擎线程）零等待。
+    fn refresh_tray_with_status(&self, status: &EngineStatusDto) {
         let (Some(h), Some(weak_svc)) = (self.handle.get(), self.service.get()) else {
             return;
         };
@@ -167,10 +170,19 @@ impl TauriShellHooks {
         let Ok(profiles) = svc.list_profiles() else {
             return;
         };
-        let Ok(status) = svc.get_engine_status() else {
-            return;
+        let master_label = if status.master_enabled {
+            "开启"
+        } else {
+            "关闭"
         };
-        let mut sig = format!("{}|{}", profiles.active_profile_id, status.master_enabled);
+        let tooltip = format!(
+            "MacroBridge — {}（总开关：{}）",
+            status.active_profile_name, master_label
+        );
+        let mut sig = format!(
+            "{}|{}|{}",
+            profiles.active_profile_id, status.master_enabled, tooltip
+        );
         for p in &profiles.profiles {
             sig.push_str(&format!("|{}:{}:{}", p.id, p.name, p.order));
         }
@@ -184,25 +196,22 @@ impl TauriShellHooks {
             }
             *last = sig;
         }
-        if let Some(tray) = h.tray_by_id(TRAY_ID) {
-            if let Ok(menu) = build_tray_menu(
-                h,
-                &profiles.profiles,
-                &profiles.active_profile_id,
-                status.master_enabled,
-            ) {
-                let _ = tray.set_menu(Some(menu));
+
+        let h2 = h.clone();
+        let master_enabled = status.master_enabled;
+        let _ = h.run_on_main_thread(move || {
+            if let Some(tray) = h2.tray_by_id(TRAY_ID) {
+                if let Ok(menu) = build_tray_menu(
+                    &h2,
+                    &profiles.profiles,
+                    &profiles.active_profile_id,
+                    master_enabled,
+                ) {
+                    let _ = tray.set_menu(Some(menu));
+                }
+                let _ = tray.set_tooltip(Some(tooltip));
             }
-            let master_label = if status.master_enabled {
-                "开启"
-            } else {
-                "关闭"
-            };
-            let _ = tray.set_tooltip(Some(format!(
-                "MacroBridge — {}（总开关：{}）",
-                status.active_profile_name, master_label
-            )));
-        }
+        });
     }
 }
 
@@ -347,34 +356,46 @@ fn handle_tray_menu_event(app: &AppHandle, event: tauri::menu::MenuEvent) {
             });
         }
         "tray:quit" => {
-            if let Some(flags) = app.try_state::<Arc<ShellFlags>>() {
-                flags.allow_exit.store(true, Ordering::SeqCst);
+            let flags_arc = app
+                .try_state::<Arc<ShellFlags>>()
+                .map(|s| Arc::clone(s.inner()));
+            if let Some(f) = &flags_arc {
+                if f.quit_started.swap(true, Ordering::SeqCst) {
+                    return;
+                }
             }
-            if let Some(svc) = app.try_state::<Arc<AppService>>() {
-                let svc = Arc::clone(&svc);
-                let app2 = app.clone();
-                tauri::async_runtime::spawn_blocking(move || {
+            let app2 = app.clone();
+            tauri::async_runtime::spawn_blocking(move || {
+                // 停机（含引擎 request-reply 与线程 join）只在后台工作线程执行，主线程绝不等待。
+                if let Some(svc) = app2.try_state::<Arc<AppService>>() {
                     svc.shutdown();
-                    release_single_instance_via_main_thread_sync(&app2);
-                    app2.exit(0);
-                });
-            } else {
-                app.exit(0);
-            }
+                }
+                if let Some(f) = &flags_arc {
+                    f.shutdown_done.store(true, Ordering::SeqCst);
+                }
+                finish_safe_exit_on_main_thread(&app2, flags_arc);
+            });
         }
         _ => {}
     }
 }
 
-/// 托盘退出在工作线程完成引擎停机后，请求主线程释放单实例 Mutex 并立即退出。
-fn release_single_instance_via_main_thread_sync(app: &AppHandle) {
-    let (tx, rx) = std::sync::mpsc::sync_channel::<()>(1);
+/// 后台停机完成后，仅在主线程释放 thread_local 单实例 Mutex 并退出事件循环（无 recv/join）。
+fn finish_safe_exit_on_main_thread(app: &AppHandle, flags: Option<Arc<ShellFlags>>) {
+    let app_main = app.clone();
+    let flags_main = flags.clone();
     let dispatched = app.run_on_main_thread(move || {
         release_single_instance_guard_on_main_thread();
-        let _ = tx.send(());
+        if let Some(f) = &flags_main {
+            f.allow_exit.store(true, Ordering::SeqCst);
+        }
+        app_main.exit(0);
     });
-    if dispatched.is_ok() {
-        let _ = rx.recv_timeout(Duration::from_secs(2));
+    if dispatched.is_err() {
+        if let Some(f) = flags {
+            f.allow_exit.store(true, Ordering::SeqCst);
+        }
+        app.exit(0);
     }
 }
 

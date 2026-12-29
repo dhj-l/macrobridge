@@ -278,7 +278,8 @@ pub async fn test_macro_live(
 
 #[tauri::command]
 pub async fn cancel_live_test(s: ServiceState<'_>, session_id: String) -> Result<(), ApiError> {
-    s.cancel_live_test(session_id)
+    let svc = arc_svc(&s);
+    blocking(move || svc.cancel_live_test(session_id)).await
 }
 
 #[tauri::command]
@@ -328,12 +329,21 @@ pub async fn restart_as_admin(
         })?;
     // ② 用户取消（UAC_CANCELLED）或失败：旧实例完全保持原状态继续运行，仅把错误码返回给 UI。
     launch_result?;
-    // ③ 仅返回 Ok 后：在主线程依次安全停宏释放账本 → 停钩子/注销热键 → 释放单实例 Mutex → 退出旧进程。
-    let svc_main = arc_svc(&s);
+    // ③ 仅返回 Ok 后：先在后台工作线程完成停宏释放账本、停钩子/注销热键（不阻塞主线程），
+    //    完成后再派发到主线程仅释放 thread_local 单实例 Mutex、置 allow_exit 并退出。
+    let svc_bg = arc_svc(&s);
+    let flags_bg = flags.inner().clone();
+    blocking(move || {
+        svc_bg.shutdown();
+        flags_bg
+            .shutdown_done
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        Ok(())
+    })
+    .await?;
     let flags_main = flags.inner().clone();
     let app_for_main = app.clone();
     app.run_on_main_thread(move || {
-        svc_main.shutdown();
         release_single_instance_guard_on_main_thread();
         flags_main
             .allow_exit

@@ -11,6 +11,8 @@ use tauri::{Manager, RunEvent, WindowEvent};
 mod commands;
 mod shell;
 
+const SINGLE_INSTANCE_RETRY_MAX_WAIT: Duration = Duration::from_millis(1_500);
+
 use shell::{
     acquire_single_instance_with_retry, show_native_message,
     store_single_instance_guard_on_main_thread, TauriEventSink, TauriShellHooks,
@@ -46,10 +48,10 @@ pub fn run() {
     let _ = win_platform::dpi::init_dpi_awareness_per_monitor_v2();
 
     // 单实例 Mutex：主线程获取并保存在 thread_local（`SingleInstanceGuard` 非 Send）。
-    // 新实例启动最多短间隔重试 5 秒吸收管理员重启交接窗口；超时仍被占用则提示并退出。
+    // 最多短间隔重试 1.5 秒：既能吸收正常 UAC 交接窗口，又避免普通重复双击空等 5 秒误以为无响应。
     let guard = match acquire_single_instance_with_retry(
         app_service::SINGLE_INSTANCE_MUTEX_NAME,
-        Duration::from_secs(5),
+        SINGLE_INSTANCE_RETRY_MAX_WAIT,
     ) {
         Ok(Some(g)) => g,
         Ok(None) => {
@@ -228,8 +230,23 @@ pub fn run() {
             }
         }
         RunEvent::Exit => {
-            if let Some(svc) = handle.try_state::<Arc<AppService>>() {
-                svc.shutdown();
+            // 主线程 Exit 回调绝不调用会 request-reply / join 的 `svc.shutdown()`。
+            // 正常退出（托盘/重启管理员）已由后台工作线程完成 shutdown；异常退出只做非阻塞安全兜底。
+            if !flags_for_event_loop
+                .shutdown_done
+                .load(std::sync::atomic::Ordering::SeqCst)
+            {
+                if let Some(svc) = handle.try_state::<Arc<AppService>>() {
+                    if !svc.is_shutdown_done() {
+                        svc.request_nonblocking_shutdown();
+                    }
+                }
+                if !flags_for_event_loop
+                    .exit_stuck_released
+                    .swap(true, std::sync::atomic::Ordering::SeqCst)
+                {
+                    let _ = win_platform::send_input_backend::release_stuck_common_inputs();
+                }
             }
             shell::release_single_instance_guard_on_main_thread();
         }
@@ -246,6 +263,7 @@ mod tests {
         let info = backend_contract_info();
         assert_eq!(info["irVersion"], 1);
         assert_eq!(info["schemaVersion"], 1);
+        assert_eq!(SINGLE_INSTANCE_RETRY_MAX_WAIT, Duration::from_millis(1_500));
     }
 
     #[test]
