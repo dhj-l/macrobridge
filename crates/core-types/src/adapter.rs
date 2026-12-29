@@ -420,6 +420,21 @@ impl ParsedMacroCandidate {
         self.diagnostics.iter().any(Diagnostic::is_error)
     }
 
+    /// 将候选标记为“受阻不可导入”的契约形态（ADR 0003）：
+    /// `program` 强制为空 `sequence`、`preview_steps` 为空、`estimated_leaf_actions = 0`、
+    /// `xmbc_preview` 标为不可导出。候选已有的 `diagnostics`（含具体 Error 与 `suggestedFix`）保持不变。
+    pub fn mark_blocked(&mut self) {
+        self.program = IrProgram::sequence(Vec::new());
+        self.preview_steps.clear();
+        self.estimated_leaf_actions = 0;
+        self.xmbc_preview = ExportPreviewStatus {
+            exportable: false,
+            preview_text: None,
+            message: Some("候选存在阻塞错误，不生成可执行预览或 XMBC 导出预览".to_string()),
+            diagnostics: Vec::new(),
+        };
+    }
+
     pub fn error_diagnostics(&self) -> Vec<&Diagnostic> {
         self.diagnostics.iter().filter(|d| d.is_error()).collect()
     }
@@ -466,6 +481,12 @@ pub trait MacroSourceAdapter: Send + Sync {
 
     fn detect(&self, input: &SourceInput) -> DetectionResult;
 
+    /// 解析源文本为候选列表（纯函数、不持久化、不执行外部代码）。
+    ///
+    /// 取消协议（冻结，ADR 0003）：若 `options.request_id` 为 `Some(id)`，实现方必须在开始解析时、
+    /// 每个候选分支之间以及长循环内定期调用 `core_types::is_parse_cancelled(id)`；一旦命中立即返回
+    /// `core_types::cancelled_outcome(self.id(), self.version())`（`candidates` 为空、`diagnostics` 含
+    /// `Severity::Error` `code = "REQUEST_CANCELLED"`）。取消标记的清理由调用方（`app-service`）负责。
     fn parse(&self, input: &SourceInput, options: &ParseOptions) -> ParseOutcome;
 }
 
@@ -597,5 +618,40 @@ mod tests {
         .with_suggest_block_original(true);
         assert!(cand.suggest_block_original);
         assert!(cand.default_binding_suggestion.block_original);
+    }
+
+    #[test]
+    fn mark_blocked_produces_empty_program_and_preview_only_diagnostics() {
+        let prog = IrProgram::sequence(vec![IrNode::KeyTap {
+            key: KeyRef::named("A"),
+            hold_ms: Some(10),
+        }]);
+        let exp = ExportPreviewStatus::from_export(&ExportResult::ok_text("A".into()));
+        let mut cand = ParsedMacroCandidate::new(
+            "pressed:4",
+            "受阻候选",
+            prog,
+            exp,
+            BindingDefaults::for_mode_and_trigger(
+                PlaybackMode::OnPress,
+                Some(PhysicalMouseButton::X1),
+            ),
+        );
+        cand.diagnostics.push(
+            Diagnostic::error("LUA_DYNAMIC_LOOP_UNSUPPORTED", "动态循环不支持").with_fix(
+                crate::diagnostic::SuggestedFix::new(
+                    crate::diagnostic::SuggestedFixKind::ExtractLoopBodyAsHoldRepeat,
+                ),
+            ),
+        );
+        cand.mark_blocked();
+        assert!(cand.has_errors());
+        assert_eq!(cand.program, IrProgram::sequence(vec![]));
+        assert!(cand.preview_steps.is_empty());
+        assert_eq!(cand.estimated_leaf_actions, 0);
+        assert!(!cand.xmbc_preview.exportable);
+        assert!(cand.xmbc_preview.preview_text.is_none());
+        assert_eq!(cand.diagnostics.len(), 1);
+        assert!(cand.diagnostics[0].suggested_fix.is_some());
     }
 }

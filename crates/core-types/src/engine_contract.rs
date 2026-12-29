@@ -339,13 +339,15 @@ impl TriggerSpec {
             key,
         } = self
         {
-            crate::keys::resolve_key_ref(key).map(|r| HotkeyLookupKey {
-                vk: r.vk,
-                ctrl: *ctrl,
-                alt: *alt,
-                shift: *shift,
-                win: *win,
-            })
+            crate::keys::resolve_key_ref(key)
+                .filter(|r| r.vk != 0)
+                .map(|r| HotkeyLookupKey {
+                    vk: r.vk,
+                    ctrl: *ctrl,
+                    alt: *alt,
+                    shift: *shift,
+                    win: *win,
+                })
         } else {
             None
         }

@@ -1,7 +1,13 @@
 //! 全项目唯一键名、虚拟键码（VK）、Set 1 扫描码与字符击键映射表（PRD 7.3 / 9.7 / 21.2）。
 //!
 //! 所有 crate（XMBC、Lua、engine、win-platform）必须复用本模块，不得各自维护冲突的键表。
-//! 约定：`scan_code == 0` 表示无独立扫描码（如 F13..F24），扫描码模式下由后端回退 VK 并记一次性 Warning。
+//! 约定：
+//! - `scan_code == 0` 表示扫描码模式下回退 VK（如 F13..F24，以及为避免 0x45 冲突/序列特殊性的 `PAUSE`、`PRTSCN`），
+//!   由后端回退 VK 并记一次性 Warning。
+//! - `KeyRef::ScanCode` 合法范围为 `1..=255` 任意扫描码，不要求命中键名表；未命中表时 `ResolvedKey.vk = 0`、
+//!   `canonical_name = None`（仅用于显式扫描码注入，不可作为键盘触发器，触发器仍要求非 0 VK）。
+//! - `InputSink` 键盘发送优先级：显式 `KeyRef::ScanCode` 永远按扫描码（含 `extended` 标志）发送，不受
+//!   `SendMeta.keyboard_mode` 覆盖；`Named`/`VirtualKey` 才按 `keyboard_mode` 发送并在 `scan_code == 0` 时回退 VK。
 
 use std::collections::HashMap;
 use std::sync::OnceLock;
@@ -273,6 +279,9 @@ fn build_table() -> KeyTable {
     push("NUMSUB", 0x6D, 0x4A, false, Numpad);
     push("NUMMUL", 0x6A, 0x37, false, Numpad);
     push("NUMDEC", 0x6E, 0x53, false, Numpad);
+    // RETURN 必须在 NUMENTER 之前入表，保证 by_vk[0x0D] 默认主映射为普通回车（extended=false），
+    // 而 NUMENTER 经 by_name("NUMENTER") 与 by_scan[(0x1C, true)] 仍保留 extended=true。
+    push("RETURN", 0x0D, 0x1C, false, Control);
     push("NUMENTER", 0x0D, 0x1C, true, Numpad);
     push("NUMDIV", 0x6F, 0x35, true, Numpad);
 
@@ -325,7 +334,6 @@ fn build_table() -> KeyTable {
 
     // 编辑/导航/控制键
     push("SPACE", 0x20, 0x39, false, Control);
-    push("RETURN", 0x0D, 0x1C, false, Control);
     push("ESCAPE", 0x1B, 0x01, false, Control);
     push("TAB", 0x09, 0x0F, false, Control);
     push("BACKSPACE", 0x08, 0x0E, false, Control);
@@ -344,8 +352,10 @@ fn build_table() -> KeyTable {
     push("CAPSLOCK", 0x14, 0x3A, false, Lock);
     push("NUMLOCK", 0x90, 0x45, false, Lock);
     push("SCROLLLOCK", 0x91, 0x46, false, Lock);
-    push("PRTSCN", 0x2C, 0x37, true, System);
-    push("PAUSE", 0x13, 0x45, false, System);
+    // PRTSCN / PAUSE 扫描码序列特殊（PRTSCN 实际为 E0 2A E0 37 序列，PAUSE 为 E1 1D 45 序列），
+    // 直接写单字节扫描码会误触 NUMLOCK(0x45) 或小键盘乘法(0x37)，故 scan_code=0 走 VK 回退。
+    push("PRTSCN", 0x2C, 0, true, System);
+    push("PAUSE", 0x13, 0, false, System);
     push("BREAK", 0x03, 0, true, System);
     push("CTRLBREAK", 0x03, 0, true, System);
 
@@ -473,6 +483,7 @@ pub fn is_letter_or_digit_vk(vk: u16) -> bool {
 }
 
 /// 解析 `KeyRef` 为可注入的 VK + 扫描码 + 扩展标志；不可解析返回 `None`（供 `ProgramValidator` 使用）。
+/// `KeyRef::ScanCode` 接受 `1..=255` 任意扫描码；未命中键名表时返回 `vk: 0`、`canonical_name: None`。
 pub fn resolve_key_ref(key: &KeyRef) -> Option<ResolvedKey> {
     match key {
         KeyRef::Named { name } => {
@@ -504,13 +515,20 @@ pub fn resolve_key_ref(key: &KeyRef) -> Option<ResolvedKey> {
             if !(1..=0xFF).contains(code) {
                 return None;
             }
-            let info = table().by_scan.get(&(*code, *extended))?;
-            Some(ResolvedKey {
-                vk: info.vk,
-                scan_code: *code,
-                extended: *extended,
-                canonical_name: Some(info.canonical),
-            })
+            match table().by_scan.get(&(*code, *extended)) {
+                Some(info) => Some(ResolvedKey {
+                    vk: info.vk,
+                    scan_code: *code,
+                    extended: *extended,
+                    canonical_name: Some(info.canonical),
+                }),
+                None => Some(ResolvedKey {
+                    vk: 0,
+                    scan_code: *code,
+                    extended: *extended,
+                    canonical_name: None,
+                }),
+            }
         }
     }
 }
@@ -945,6 +963,75 @@ mod tests {
             resolve_ghub_scancode(0x11C).unwrap(),
             KeyRef::named("NUMENTER")
         );
+    }
+
+    #[test]
+    fn pause_and_prtscn_use_vk_fallback_without_numlock_collision() {
+        let pause = resolve_key_ref(&KeyRef::named("PAUSE")).unwrap();
+        assert_eq!(pause.vk, 0x13);
+        assert_eq!(
+            pause.scan_code, 0,
+            "PAUSE 不得使用 0x45 扫描码以免误触 NUMLOCK"
+        );
+
+        let prtscn = resolve_key_ref(&KeyRef::named("PRTSCN")).unwrap();
+        assert_eq!(prtscn.vk, 0x2C);
+        assert_eq!(
+            prtscn.scan_code, 0,
+            "PRTSCN 多字节序列不得按单字节 0x37 发送"
+        );
+
+        let numlock = resolve_key_ref(&KeyRef::named("NUMLOCK")).unwrap();
+        assert_eq!(
+            (numlock.vk, numlock.scan_code, numlock.extended),
+            (0x90, 0x45, false)
+        );
+        assert!(resolve_key_ref(&KeyRef::scan_code(0x45, false))
+            .is_some_and(|r| r.canonical_name == Some("NUMLOCK")));
+        // VK 0x0D 默认映射为普通 RETURN（非扩展），而命名 NUMENTER 仍为扩展
+        let vk_enter = resolve_key_ref(&KeyRef::virtual_key(0x0D)).unwrap();
+        assert_eq!(vk_enter.canonical_name, Some("RETURN"));
+        assert!(!vk_enter.extended);
+        assert!(num_enter_extended());
+    }
+
+    fn num_enter_extended() -> bool {
+        resolve_key_ref(&KeyRef::named("NUMENTER"))
+            .is_some_and(|r| r.extended && r.scan_code == 0x1C)
+    }
+
+    #[test]
+    fn scancode_keyref_accepts_any_1_to_255_with_unknown_fallback() {
+        for code in [1u16, 30, 0x85, 0xE7, 255] {
+            for extended in [false, true] {
+                let key = KeyRef::scan_code(code, extended);
+                let r = resolve_key_ref(&key).expect("1..=255 scan code is valid");
+                assert_eq!(r.scan_code, code);
+                assert_eq!(r.extended, extended);
+            }
+        }
+        // 已知扫描码反查成功
+        let known = resolve_key_ref(&KeyRef::scan_code(30, false)).unwrap();
+        assert_eq!((known.vk, known.canonical_name), (0x41, Some("A")));
+        // 表中未定义的扫描码：允许通过校验与显式扫描码发送，vk=0、canonical_name=None
+        let unknown = resolve_key_ref(&KeyRef::scan_code(0x76, false)).unwrap();
+        assert_eq!(
+            (
+                unknown.vk,
+                unknown.scan_code,
+                unknown.extended,
+                unknown.canonical_name
+            ),
+            (0, 0x76, false, None)
+        );
+        let unknown_ext = resolve_key_ref(&KeyRef::scan_code(0x01, true)).unwrap();
+        assert_eq!(unknown_ext.vk, 0);
+        assert_eq!(unknown_ext.canonical_name, None);
+        assert!(unknown_ext.extended);
+
+        // 边界之外仍拒绝
+        assert!(resolve_key_ref(&KeyRef::scan_code(0, false)).is_none());
+        assert!(resolve_key_ref(&KeyRef::scan_code(256, false)).is_none());
     }
 
     #[test]

@@ -23,6 +23,7 @@ import type {
   LogEntryDto,
   MacroDetailDto,
   MacroDefinition,
+  ParseOptions,
   SaveCandidateRequest,
   SaveCandidatesRequest,
   ParseOutcome,
@@ -440,7 +441,7 @@ export function createMockTransport(): IpcTransport {
     return outcome;
   }
 
-  function makeLuaMockOutcome(): ParseOutcome {
+  function makeLuaMockOutcome(text: string, options: ParseOptions): ParseOutcome {
     const steps4: IrNode[] = [
       { type: "mouse_down", button: "Left" },
       { type: "delay_ms", ms: 80 },
@@ -451,15 +452,22 @@ export function createMockTransport(): IpcTransport {
       { type: "key_tap", key: key("C"), holdMs: 10 },
       { type: "key_up", key: key("LCTRL") },
     ];
-    const buildCand = (keyStr: string, btn: "X1" | "X2", name: string, steps: IrNode[]): ParsedMacroCandidate => {
+    const buildCand = (
+      keyStr: string,
+      btn: "X1" | "X2",
+      name: string,
+      steps: IrNode[],
+      mode: "onPress" | "holdRepeat" = "onPress",
+      extraNotes: string[] = [],
+    ): ParsedMacroCandidate => {
       const rootNode: IrNode = { type: "sequence", steps };
       const program: IrProgram = { irVersion: 1, root: rootNode };
       return {
         candidateKey: keyStr,
         suggestedName: name,
-        triggerHint: { mouseButton: btn, event: "pressed", playbackMode: "onPress" },
+        triggerHint: { mouseButton: btn, event: "pressed", playbackMode: mode },
         defaultBindingSuggestion: {
-          mode: "onPress",
+          mode,
           blockOriginal: true,
           retriggerPolicy: "ignoreIfRunning",
           repeatIntervalMs: 10,
@@ -475,19 +483,73 @@ export function createMockTransport(): IpcTransport {
           diagnostics: [],
         },
         diagnostics: [],
-        downgradeNotes: [],
+        downgradeNotes: extraNotes,
       };
     };
-    return {
+    const outcome: ParseOutcome = {
       adapterId: "ghub.lua.static",
       adapterVersion: "1.0.0",
-      candidates: [
-        buildCand("pressed:4", "X1", "4号键宏（Mock）", steps4),
-        buildCand("pressed:5", "X2", "5号键宏（Mock）", steps5),
-      ],
+      candidates: [],
       diagnostics: [],
       skippedBranches: [],
     };
+    // Mock 局部受阻演示：源文本含 IsMouseButtonPressed 时 pressed:4 模拟动态循环受阻，其余分支仍可导入。
+    // 遵循 ADR 0003：受阻候选 program 一律空 sequence、previewSteps 为空，错误与 SuggestedFix 只放 diagnostics。
+    const hasDynamicLoop = text.includes("IsMouseButtonPressed");
+    const loopFixApplied = (options.appliedFixes ?? []).some(
+      (f) =>
+        f.kind === "extract_loop_body_as_hold_repeat" &&
+        (f.candidateKey == null || f.candidateKey === "*" || f.candidateKey === "pressed:4"),
+    );
+    if (hasDynamicLoop && !loopFixApplied) {
+      const blockedSteps: IrNode[] = [];
+      const blockedRoot: IrNode = { type: "sequence", steps: blockedSteps };
+      outcome.candidates.push({
+        candidateKey: "pressed:4",
+        suggestedName: "4号键宏（Mock 受阻示例）",
+        triggerHint: { mouseButton: "X1", event: "pressed", playbackMode: "onPress" },
+        defaultBindingSuggestion: {
+          mode: "onPress",
+          blockOriginal: true,
+          retriggerPolicy: "ignoreIfRunning",
+          repeatIntervalMs: 10,
+          intervalIncludesBodyDelay: true,
+        },
+        suggestBlockOriginal: false,
+        program: { irVersion: 1, root: blockedRoot },
+        previewSteps: [],
+        estimatedLeafActions: 0,
+        xmbcPreview: {
+          exportable: false,
+          message: "候选存在阻塞错误，不生成可执行预览或 XMBC 导出预览",
+          diagnostics: [],
+        },
+        diagnostics: [
+          {
+            severity: "error",
+            code: "LUA_DYNAMIC_LOOP_UNSUPPORTED",
+            message: "不支持依赖运行时状态的 repeat/until 循环（Mock 受阻示例，点击降级按钮可重新解析）",
+            suggestedFix: { kind: "extract_loop_body_as_hold_repeat", payload: {} },
+          },
+        ],
+        downgradeNotes: [],
+      });
+      outcome.diagnostics.push({
+        severity: "warning",
+        code: "LUA_PARTIAL_BRANCH_BLOCKED",
+        message: "部分分支未通过编译，其余兼容分支仍可勾选导入",
+      });
+    } else if (hasDynamicLoop && loopFixApplied) {
+      outcome.candidates.push(
+        buildCand("pressed:4", "X1", "4号键循环体（Mock 降级）", steps4, "holdRepeat", [
+          "原始脚本循环条件被移除，改由软件触发模式接管循环",
+        ]),
+      );
+    } else {
+      outcome.candidates.push(buildCand("pressed:4", "X1", "4号键宏（Mock）", steps4));
+    }
+    outcome.candidates.push(buildCand("pressed:5", "X2", "5号键宏（Mock）", steps5));
+    return outcome;
   }
 
   async function handle<C extends CommandName>(
@@ -535,7 +597,9 @@ export function createMockTransport(): IpcTransport {
           throw new ApiRequestError("REQUEST_CANCELLED", "解析请求已取消");
         }
         const adapter = a.adapterId || (a.input.text.includes("OnEvent") ? "ghub.lua.static" : "xmbc.simkeys");
-        return adapter === "ghub.lua.static" ? makeLuaMockOutcome() : makeXmbcCandidate(a.input.text);
+        return adapter === "ghub.lua.static"
+          ? makeLuaMockOutcome(a.input.text, a.options)
+          : makeXmbcCandidate(a.input.text);
       }
       case "list_macros":
         return Object.values(state.config.macros).map((m) => {
@@ -561,7 +625,7 @@ export function createMockTransport(): IpcTransport {
         const a = args as { req: SaveCandidatesRequest | SaveCandidateRequest };
         const outcome =
           a.req.adapterId === "ghub.lua.static"
-            ? makeLuaMockOutcome()
+            ? makeLuaMockOutcome(a.req.input.text, a.req.options)
             : makeXmbcCandidate(a.req.input.text);
         const items = "items" in a.req ? a.req.items : [a.req.item];
         const created: MacroDefinition[] = [];
@@ -669,10 +733,11 @@ export function createMockTransport(): IpcTransport {
         return { macroId: m.id, ok: true, text, byteLength: new TextEncoder().encode(text).length, diagnostics: [] };
       }
       case "list_profiles":
+        // ProfilesStateDto.masterEnabled 为引擎运行时 masterEnabled（与 get_engine_status 一致），非持久化 config.masterEnabled
         return {
           profiles: structuredClone(state.config.profiles),
           activeProfileId: state.config.activeProfileId,
-          masterEnabled: state.config.masterEnabled,
+          masterEnabled: effectiveMaster(),
         };
       case "create_profile": {
         const a = args as CommandArgs<"create_profile">;
@@ -714,7 +779,7 @@ export function createMockTransport(): IpcTransport {
         return {
           profiles: structuredClone(state.config.profiles),
           activeProfileId: state.config.activeProfileId,
-          masterEnabled: state.config.masterEnabled,
+          masterEnabled: effectiveMaster(),
         };
       }
       case "reorder_profiles": {
@@ -729,7 +794,7 @@ export function createMockTransport(): IpcTransport {
         return {
           profiles: structuredClone(state.config.profiles),
           activeProfileId: state.config.activeProfileId,
-          masterEnabled: state.config.masterEnabled,
+          masterEnabled: effectiveMaster(),
         };
       }
       case "upsert_binding": {

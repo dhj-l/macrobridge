@@ -91,6 +91,9 @@ impl HotkeyCombo {
 
     pub fn lookup_key(&self) -> Option<HotkeyLookupKey> {
         let resolved = resolve_key_ref(&self.key)?;
+        if resolved.vk == 0 {
+            return None;
+        }
         Some(HotkeyLookupKey {
             vk: resolved.vk,
             ctrl: self.ctrl,
@@ -175,6 +178,9 @@ impl TriggerSpec {
                 key,
             } => {
                 let r = resolve_key_ref(key)?;
+                if r.vk == 0 {
+                    return None;
+                }
                 Some(TriggerEquivalenceKey::Keyboard(HotkeyLookupKey {
                     vk: r.vk,
                     ctrl: *ctrl,
@@ -233,6 +239,14 @@ impl TriggerSpec {
         } = self
         {
             match resolve_key_ref(key) {
+                Some(r) if r.vk == 0 => {
+                    out.push(Diagnostic::error(
+                        codes::CONFIG_SCHEMA_INVALID,
+                        format!(
+                            "键盘热键触发器主键必须解析出非 0 VK（当前扫描码无对应 VK 映射：{key:?}）"
+                        ),
+                    ));
+                }
                 Some(r) if is_letter_or_digit_vk(r.vk) && !(*ctrl || *alt || *shift || *win) => {
                     out.push(Diagnostic::error(
                         codes::CONFIG_SCHEMA_INVALID,
@@ -1070,6 +1084,52 @@ mod tests {
         fk.macro_id = Some("m1".into());
         assert!(fk.validate().is_empty());
         assert!(!fk.block_original);
+    }
+
+    #[test]
+    fn keyboard_trigger_requires_non_zero_vk_even_for_valid_scancode_keyref() {
+        // 未命中键名表的扫描码（0x76 非扩展，或 0x01 extended=true）允许用于 IR 动作，但 vk=0 不可作触发器
+        for key in [
+            KeyRef::scan_code(0x76, false),
+            KeyRef::scan_code(0x01, true),
+        ] {
+            let t = TriggerSpec::KeyboardHotkey {
+                ctrl: true,
+                alt: false,
+                shift: false,
+                win: false,
+                key: key.clone(),
+            };
+            assert!(t
+                .validate()
+                .iter()
+                .any(|d| d.code == codes::CONFIG_SCHEMA_INVALID));
+            assert!(t.equivalence_key().is_none());
+            assert!(t.keyboard_lookup_key().is_none());
+            let combo = HotkeyCombo::new(key, true, false, false, false);
+            assert!(combo.lookup_key().is_none());
+        }
+
+        // 已知扫描码（30 -> A, vk=0x41）带 Ctrl 可正常作为键盘触发器
+        let known_sc = TriggerSpec::KeyboardHotkey {
+            ctrl: true,
+            alt: false,
+            shift: false,
+            win: false,
+            key: KeyRef::scan_code(30, false),
+        };
+        assert!(known_sc.validate().is_empty());
+        assert_eq!(known_sc.keyboard_lookup_key().map(|k| k.vk), Some(0x41));
+
+        // PAUSE 命名键 vk=0x13 非 0，仍可正常作为键盘触发器
+        let pause_t = TriggerSpec::KeyboardHotkey {
+            ctrl: false,
+            alt: false,
+            shift: false,
+            win: false,
+            key: KeyRef::named("PAUSE"),
+        };
+        assert!(pause_t.validate().is_empty());
     }
 
     #[test]
