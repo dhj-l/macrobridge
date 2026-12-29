@@ -1,0 +1,5 @@
+avoid-breaking-exported-api = false
+too-many-arguments-threshold = 8
+type-complexity-threshold = 250
+# 领域诊断结构 Diagnostic 含行列号、建议与结构化 SuggestedFix（约 208B），错误均发生在解析/校验冷路径。
+large-error-threshold = 256

@@ -1,0 +1,15 @@
+[package]
+name = "app-service"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+core-types = { path = "../core-types" }
+
+# 阶段 2 集成时从根 [workspace.dependencies] 添加：engine、source-xmbc、source-ghub-lua、win-platform、
+# profile-store、serde、serde_json、crossbeam-channel、arc-swap、uuid、tracing、tracing-appender（均 .workspace = true）。

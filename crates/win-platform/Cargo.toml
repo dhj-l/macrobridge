@@ -1,0 +1,18 @@
+[package]
+name = "win-platform"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+core-types = { path = "../core-types" }
+arc-swap.workspace = true
+crossbeam-channel.workspace = true
+windows.workspace = true
+
+[dev-dependencies]
+serde_json.workspace = true

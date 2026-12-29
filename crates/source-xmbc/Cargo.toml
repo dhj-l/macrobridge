@@ -1,0 +1,15 @@
+[package]
+name = "source-xmbc"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+core-types = { path = "../core-types" }
+
+# 阶段 1 Agent A 补充测试依赖时从根 [workspace.dependencies] 引入：
+# [dev-dependencies] serde_json.workspace = true / proptest.workspace = true

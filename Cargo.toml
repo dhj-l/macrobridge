@@ -1,0 +1,62 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/core-types",
+    "crates/source-xmbc",
+    "crates/source-ghub-lua",
+    "crates/engine",
+    "crates/win-platform",
+    "crates/profile-store",
+    "crates/app-service",
+    "apps/desktop/src-tauri",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.101"
+license = "MIT"
+
+# 阶段 0 统一锁定外部依赖版本池。各 crate 在自己负责的 Cargo.toml 中用 `xxx.workspace = true` 引用。
+# 注意 Rust 1.101 的 unused_workspace_dependencies lint：此处只保留当前已被至少一个成员使用的条目，
+# 阶段 1/2 新增依赖的版本号见 docs/api-contract.md 的《预批准依赖版本表》，添加使用时同步写入本表。
+[workspace.dependencies]
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1.0.157"
+schemars = { version = "1.2.3", default-features = false, features = ["derive", "std"] }
+sha2 = "0.11.3"
+encoding_rs = "0.8.44"
+full_moon = { version = "3.2.0", default-features = false }
+arc-swap = "1.9.5"
+crossbeam-channel = "0.5.17"
+windows = { version = "0.101.0", features = [
+    "Win32_Foundation",
+    "Win32_UI_WindowsAndMessaging",
+    "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_System_Threading",
+    "Win32_System_Performance",
+    "Win32_System_LibraryLoader",
+    "Win32_UI_Shell",
+    "Win32_Security",
+    "Win32_System_SystemInformation",
+    "Win32_Graphics_Gdi",
+    "Win32_UI_HiDpi",
+    "Win32_Media",
+    "Win32_System_SystemServices",
+] }
+uuid = { version = "1.30.0", features = ["v4", "v7", "serde"] }
+tempfile = "3.27.0"
+proptest = "1.12.0"
+tracing = "0.1.45"
+tauri = { version = "2.13.1", features = ["tray-icon", "image-png", "image-ico"] }
+tauri-build = { version = "2.8.1", features = [] }
+tauri-plugin-dialog = "2.9.0"
+
+[workspace.lints.rust]
+unsafe_op_in_unsafe_fn = "deny"
+unused_must_use = "deny"
+
+[workspace.lints.clippy]
+todo = "warn"
+unimplemented = "warn"
+dbg_macro = "warn"
