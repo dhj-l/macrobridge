@@ -11,6 +11,7 @@
 )]
 
 pub mod adapter;
+pub mod cancel;
 pub mod config;
 pub mod diagnostic;
 pub mod dto;
@@ -34,6 +35,11 @@ pub use adapter::{
     ExportPreviewStatus, ExportResult, MacroSourceAdapter, MacroSourceKind, ParseOptions,
     ParseOutcome, ParsedMacroCandidate, SkippedBranch, SourceInput, StepSummary, TriggerEventKind,
     TriggerHint, EXPORT_PREVIEW_MAX_CHARS,
+};
+pub use cancel::{
+    cancelled_diagnostic, cancelled_outcome, clear_parse_cancel, global_cancellation_registry,
+    is_cancelled_outcome, is_parse_cancelled, request_parse_cancel, CancelFlagGuard,
+    CancellationRegistry,
 };
 pub use config::{
     unique_name, AppConfig, AppSettings, Binding, DanglingReference, HotkeyCombo, HotkeyLookupKey,

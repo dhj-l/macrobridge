@@ -80,5 +80,98 @@
       "errorCode": "XMBC_UNVERIFIED_TAG",
       "warningsContain": []
     }
+  },
+  {
+    "id": "xmbc-clear-cancels-pending-modifiers-no-release-node",
+    "input": "{CTRL}{CLEAR}A",
+    "expect": {
+      "ok": true,
+      "irSnapshot": {
+        "irVersion": 1,
+        "root": {
+          "type": "sequence",
+          "steps": [
+            { "type": "key_tap", "key": { "kind": "named", "name": "A" }, "holdMs": 10 }
+          ]
+        }
+      },
+      "warningsContain": [],
+      "exportOk": true
+    }
+  },
+  {
+    "id": "xmbc-sc-sce-tags-to-scancode",
+    "input": "{SC:30}{SCE:29}",
+    "expect": {
+      "ok": true,
+      "irSnapshot": {
+        "irVersion": 1,
+        "root": {
+          "type": "sequence",
+          "steps": [
+            { "type": "key_tap", "key": { "kind": "scanCode", "code": 30, "extended": false }, "holdMs": 10 },
+            { "type": "key_tap", "key": { "kind": "scanCode", "code": 29, "extended": true }, "holdMs": 10 }
+          ]
+        }
+      },
+      "warningsContain": [],
+      "exportOk": true
+    }
+  },
+  {
+    "id": "xmbc-num-div-tag",
+    "input": "{NUM/}",
+    "expect": {
+      "ok": true,
+      "irSnapshot": {
+        "irVersion": 1,
+        "root": {
+          "type": "sequence",
+          "steps": [
+            { "type": "key_tap", "key": { "kind": "named", "name": "NUMDIV" }, "holdMs": 10 }
+          ]
+        }
+      },
+      "warningsContain": [],
+      "exportText": "{HOLDMS:10}{NUM/}",
+      "exportOk": true
+    }
+  },
+  {
+    "id": "xmbc-madd-relative-move-roundtrip",
+    "input": "{MADD:10,-20}",
+    "expect": {
+      "ok": true,
+      "irSnapshot": {
+        "irVersion": 1,
+        "root": {
+          "type": "sequence",
+          "steps": [
+            { "type": "mouse_move_relative", "dx": 10, "dy": -20 }
+          ]
+        }
+      },
+      "warningsContain": [],
+      "exportText": "{MADD:10,-20}",
+      "exportOk": true
+    }
+  },
+  {
+    "id": "xmbc-madd-bad-param-missing-comma",
+    "input": "{MADD:10}",
+    "expect": {
+      "ok": false,
+      "errorCode": "XMBC_BAD_PARAM",
+      "warningsContain": []
+    }
+  },
+  {
+    "id": "xmbc-enter-alias-not-officially-verified",
+    "input": "{ENTER}",
+    "expect": {
+      "ok": false,
+      "errorCode": "XMBC_UNKNOWN_TAG",
+      "warningsContain": []
+    }
   }
 ]

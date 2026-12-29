@@ -31,9 +31,14 @@ MacroBridge 是 Windows x64 本地桌面应用，把 XMBC SimKeys 文本与罗�
 
 ### 2.3 XMBC 白名单与安全禁用
 
-- `{RUN:...}` 永远禁用并返回 `XMBC_RUN_DISABLED`（防止网页复制的恶意宏自动执行外部程序）；`{CB:...}` 剪贴板、Shell、音量/多媒体、重复/宏嵌套控制等 MVP 不支持标签明确返回 `XMBC_UNSUPPORTED_TAG`；未知标签返回 `XMBC_UNKNOWN_TAG`；未与官方 2.20.5 内置说明核实的 `{PRESS}`/`{RELEASE}` 返回 `XMBC_UNVERIFIED_TAG`。
+> 本节已按 ADR 0003（官方 2.20.5 静态字符串核验结果）修订。
+
+- `{RUN:...}` 永远禁用并返回 `XMBC_RUN_DISABLED`（防止网页复制的恶意宏自动执行外部程序）；`{CB:...}` 剪贴板、Shell、音量/多媒体、分轴移动 `{MXADD:n}`/`{MYSET:n}` 等 MVP 不支持但官方存在的标签明确返回 `XMBC_UNSUPPORTED_TAG`；未知标签与未采纳别名（`{FOO}`、`{ENTER}`、`{ESC}`、`{LCTRL}`、无冒号 `{WAITMS100}`）返回 `XMBC_UNKNOWN_TAG`。
+- `{PRESS}`/`{RELEASE}` 官方 2.20.5 字符串已确认存在，但因作用域动态语义未做官方真机行为测试，MVP 继续保守拒绝返回 `XMBC_UNVERIFIED_TAG`。
+- 官方已核验支持补齐：`{SC:n}`/`{SCE:n}`（`1..=255` → `KeyRef::ScanCode`）、`{NUM/}`（→ `NUMDIV`）、`{MADD:x,y}`（→ `mouse_move_relative`）。
+- **`{CLEAR}` 只清空解析器 `pending_modifiers`，不生成 `release_modifiers` 节点**（官方原文为清除修饰标签 `{CTRL}` 等）。
 - 所有白名单外标签一律报错，绝不作为普通文本静默敲出。
-- 导出到 XMBC 时，无法无损表达的 IR（裸跨步保持、相对位移、超展开上限 `repeat_times` 等）返回 `ok=false` 并逐条列出节点原因，绝不截断循环导出（导出限制本身不影响本软件直接执行该 IR）。
+- 导出到 XMBC 时，无法无损表达的 IR（未配对/跨多步裸键盘 `key_down`/`key_up`、超展开上限 `repeat_times` 等）返回 `ok=false` 并逐条列出节点路径与原因，绝不截断循环导出；**相对位移 `mouse_move_relative` 可导出为 `{MADD:dx,dy}`**（删除旧版“相对位移不可导出”错误约定）；紧邻 `key_down(修饰键M)`+`key_tap(K,h)`+`key_up(M)` 三元组经精确 peephole 导出为 `{M标签}{HOLDMS:h}键标签`（ADR 0003 第 3 节）。
 
 ### 2.4 防自触发（`dwExtraInfo` + `LLKHF_INJECTED`）
 

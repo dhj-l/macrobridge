@@ -1,6 +1,6 @@
-# MacroBridge 冻结契约与接口规范（阶段 0）
+# MacroBridge 冻结契约与接口规范（阶段 0 修订基线 / 阶段 1 执行依据）
 
-- **状态**：已冻结（仅总指挥 Agent 有权按冻结规则批准变更）
+- **状态**：已冻结（仅总指挥 Agent 有权按冻结规则批准变更；含 ADR 0003 阶段 0 契约修订补丁，已通过第三方审查修订）
 - **事实源优先级**：Rust 类型 `crates/core-types` → 机器生成的 JSON Schema `docs/schema/api.schema.json` 与 `apps/desktop/src/types/api.ts` → 本文档说明。若文字与机器生成类型有出入，以 `core-types` 序列化实测为准并修正文档。
 - **工程代号**：`MacroBridge`（Cargo package 名保持 kebab-case，Rust crate 名为下划线）
 
@@ -20,7 +20,7 @@
 
 | Agent | 独占目录（其他 Agent 禁止改动） | 阶段 0 已预置内容 |
 |---|---|---|
-| A（XMBC） | `crates/source-xmbc`、`fixtures/xmbc` | `ADAPTER_ID`/`ADAPTER_VERSION` 常量、`check_input_size`、6 条种子 Fixture 与 `official-tags.md` 模板 |
+| A（XMBC） | `crates/source-xmbc`、`fixtures/xmbc` | `ADAPTER_ID`/`ADAPTER_VERSION` 常量、`check_input_size`、12 条种子 Fixture（原 6 条保留 + 契约补丁新增 6 条）与已官方核验的 `official-tags.md` |
 | B（Lua） | `crates/source-ghub-lua`、`fixtures/ghub-lua` | 锁定 `full_moon` 3.2.0（无 `lua52+` feature）、已验证的 `parse_lua51_ast`、`span_from_positions`、4 条种子 Fixture |
 | C（引擎） | `crates/engine`、`fixtures/engine` | `pub mod test_support`（`MockClock`、`MockInputSink` 完整可用，**保留这些公开导出**）、2 条种子场景 |
 | D（Win 平台） | `crates/win-platform` | `coord`（PRD 9.8 公式）、`routing`（`RoutingSnapshotHolder`）、`channels`（普通/Release 双队列与容量常量）、`win32_info`（`INPUT` 40B 校验） |
@@ -28,7 +28,25 @@
 | F（前端） | `apps/desktop/src/`（**但 `src/types/api.ts` 除外，它属于冻结契约**） | `src/types/api.ts`、`src/api/`（`invoke`/`listen`、Tauri 传输、全命令穷举 Mock） |
 | 集成 Agent（阶段 2） | `crates/app-service`、`apps/desktop/src-tauri` | 最小骨架、`backend_contract_info` |
 
-`scripts/`、`.github/`、`docs/` 由总指挥与集成 Agent 维护，子 Agent 不得自行改动脚本或 CI。
+`scripts/`、`.github/`、`docs/`（除 Agent A 在 `fixtures/xmbc/official-tags.md` 末尾追加实现对应表外，所有 `docs/` 文件）由总指挥维护，子 Agent 不得自行改动脚本、CI 或文档；`crates/app-service` 与 `apps/desktop/src-tauri` 属于阶段 2 集成范围，阶段 1 子 Agent **禁止改动**。
+
+#### 阶段 1 共享工作区并行纪律（强制执行，违反即判越界退回）
+
+1. **Git 写操作全面禁止**：所有子 Agent 在共享工作区内**严禁执行任何 `git` 写命令**（包括但不限于 `git add`、`git commit`、`git checkout`、`git switch`、`git reset`、`git restore`、`git stash`、`git clean`、分支创建/切换、`git checkout -- <file>`）。只允许只读命令（`git status`、`git diff`、`git log`）。总指挥会在验收时用 `git diff --name-only <基线commit>` 逐文件核对所有权，发现越界直接退回并责令整改。
+2. **冻结文件与目录禁改**：未经总指挥书面批准，不得修改 `crates/core-types/`、`apps/desktop/src/types/api.ts`、`apps/desktop/package.json`、根 `Cargo.toml`、根 `package.json`、`pnpm-lock.yaml`、`scripts/`、`docs/`、`fixtures/` 下不属于自己的子目录，以及其他 Agent 的 crate 目录。
+   - `Cargo.lock` 由 cargo 在构建时自动维护（因为所需外部 crate 版本已在根 `[workspace.dependencies]` 与 `Cargo.lock` 锁定，新增 `xxx.workspace = true` 引用只会更新本包依赖列表），**禁止手工编辑或还原 `Cargo.lock`**。
+   - 依赖只能使用根 `Cargo.toml` `[workspace.dependencies]` 已有条目（`xxx.workspace = true`）与 api-contract 第 10 节《预批准依赖版本表》中已列版本；若确需未列入根表的依赖，**先停下来在最终汇报中向总指挥申请**，不得私自加版本号或改根 `Cargo.toml`。预计阶段 1 各 Agent 用现有版本池已足够（`core-types`、`serde`、`serde_json`、`schemars`、`proptest`、`full_moon`、`arc-swap`、`crossbeam-channel`、`windows`、`uuid`、`tempfile`、`encoding_rs` 均已在根表）。
+3. **包级命令隔离**（禁止全局格式化/全工作区构建干扰并行 Agent）：
+   - **严禁 `cargo fmt --all`**（会格式化其他 Agent 正在编写的文件）。只格式化本 crate：
+     `powershell -NoProfile -ExecutionPolicy Bypass -File scripts/cargo-msvc.ps1 fmt -p <自己的package名> -- --check`
+     （如需自动格式化本 crate，用 `fmt -p <自己的package名>` 不带 `--check`）。
+   - **严禁运行 `cargo test --workspace` / `cargo clippy --workspace`**（其他 Agent 半成品编译失败会误伤你）。只跑本 crate：
+     - 测试：`powershell -NoProfile -ExecutionPolicy Bypass -File scripts/cargo-msvc.ps1 test -p <自己的package名>`
+     - Clippy（必须零警告）：`powershell -NoProfile -ExecutionPolicy Bypass -File scripts/cargo-msvc.ps1 clippy -p <自己的package名> --all-targets -- -D warnings`
+     - 统计测试项数量：`powershell -NoProfile -ExecutionPolicy Bypass -File scripts/cargo-msvc.ps1 test -p <自己的package名> -- --list`（按 `: test` 结尾行计数）。
+   - cargo 在共享 `target/` 与 `.cargo` 锁上会自动串行等待文件锁，属于正常现象；**不要设置 `CARGO_TARGET_DIR` 绕过锁**，不要杀 cargo/rustc 进程，不要并发开多个 cargo 命令轰炸。
+   - Agent F 前端自测：`pnpm --dir apps/desktop typecheck`、`pnpm --dir apps/desktop lint`、`pnpm --dir apps/desktop build`（不要改 `package.json` 脚本，不要跑 `pnpm add`）。可用 Node 24 原生 TS 支持（直接 `node xxx.ts`）在系统临时目录（如 `$env:TEMP`）编写临时测试脚本驱动 Pinia store 纯逻辑 / Mock transport 验证交互，**临时脚本用完删除、不要留在仓库目录里**。
+4. **如实报告**：在最终汇报中写明：改动的文件清单（须 100% 在独占目录内）、`--list` 实测测试项总数（不得用单个 `#[test]` 里 for 循环 100 次冒充 100 个测试项）、Fixture 用例数、未覆盖风险/留给真机 UAT 的项目。
 
 ---
 
@@ -45,11 +63,19 @@
     - 捕获异常时用 `const err = toApiError(e)`，统一 Toast 或内联展示 `err.message`，`MACRO_IN_USE` / `HOTKEY_CONFLICT` 等可从 `err.code` 分支处理，结构化详情在 `err.details`（例如 `err.details.diagnostics` 数组）。
 - **返回 `Result` 的 command 必须声明为 `async fn` 并在 Rust 内部转入工作线程（`tauri::async_runtime::spawn_blocking` 或自建有界工作线程池）执行解析/编译/文件 IO**，禁止在 Tauri 主线程或 WebView 回调里做长耗时解析。
 
-### 2.2 取消约定（PRD 16.1）
+### 2.2 取消约定（PRD 16.1 + ADR 0003 共享取消注册表）
 
 - `parse_source` 支持在 `options.requestId` 传入调用方生成的 UUID；前端取消时调用 `cancel_request`（`{ requestId }`）。
-- 后端维护进行中的取消标记集合；工作线程在阶段边界（解析前、每个候选分支前、IR 编译前）检查标记，命中即终止并返回 `ApiError { code: "REQUEST_CANCELLED", ... }`；任务结束（无论成功失败）清理标记，防止泄漏。
-- 前端 Mock 已支持 `cancel_request` 后下次带同 `requestId` 调用返回 `REQUEST_CANCELLED`。
+- **唯一共享事实源**：`core_types::cancel` 模块（已 re-export 到 `core_types` 根，见 6.3 节 API 列表）。`app-service`、`source-xmbc`（Agent A）、`source-ghub-lua`（Agent B）**必须全部使用这套函数**，不得各自维护私有 `Mutex<HashSet>`，否则跨模块取消会失效。
+- 完整协议时序：
+  1. `cancel_request` 命令（`app-service` 调用）→ `core_types::request_parse_cancel(&request_id)`（幂等登记到全局注册表）。
+  2. 前端调用 `parse_source` 并带 `options.requestId = Some(id)` 时，`app-service` 在 `spawn_blocking` 工作线程闭包**第一行**创建 `let _guard = core_types::CancelFlagGuard::new(options.request_id.clone());`（注意 Guard 构造**不会**清除已存在的标记，因此“先 `cancel_request` 预取消、再发起同 `requestId` 的 `parse_source`”会立即命中取消）。
+  3. Agent A/B 适配器 `parse(&self, input, options)` 在**开始解析时**、**每个候选/分支之间**以及**长循环内**（如 AST 求值步每 128/256 步、XMBC 标签/字符扫描每 1024 字符或每个标签边界）检查：
+     `if let Some(id) = options.request_id.as_deref() { if core_types::is_parse_cancelled(id) { return core_types::cancelled_outcome(self.id(), self.version()); } }`。
+     取消结果固定为：`candidates` 为空数组，`diagnostics` 含 `Severity::Error`、`code = "REQUEST_CANCELLED"`（可直接用 `core_types::cancelled_outcome` 生成），`skipped_branches` 为空。
+  4. `app-service` 拿到 `outcome` 后：若 `core_types::is_cancelled_outcome(&outcome)`（即 `diagnostics` 中含 `REQUEST_CANCELLED` 的 Error）为 true，返回 `Err(core_types::ApiError::from_diagnostics(outcome.diagnostics))`（其 `code` 即为 `"REQUEST_CANCELLED"`，`details.diagnostics` 带完整诊断）；前端收到 `REQUEST_CANCELLED` 时静默处理或轻提示“已取消”，不弹红色错误框。
+  5. 闭包退出（正常返回或 panic unwind）时 `_guard` 自动 Drop 并调用 `clear_parse_cancel(id)` 清理标记，防止全局集合泄漏或污染同 `requestId` 的下一次请求。
+- 前端 Mock（`apps/desktop/src/api/mock.ts`）已支持 `cancel_request` 后下次带同 `requestId` 调用返回 `REQUEST_CANCELLED`。
 
 ### 2.3 `update_settings` 完整对象语义（重要）
 
@@ -71,6 +97,11 @@
 
 **Mock 边界声明**：`mock.ts` 中所有简化解析预览均带 `MOCK_PREVIEW_NOTE` 或明确注释，仅用于 UI 联调演示，**绝不代表真实适配器语义**；`mock.ts` 不冻结，Agent F 可以在 `src/api/mock.ts` 中添加交互测试所需的数据，但不得改变导出接口形状或放宽 `api.ts` 类型。
 
+- **Mock 契约一致性（ADR 0003 已由总指挥同步修改，后续 Agent F 修改时不得回退）**：
+  1. `list_profiles` / `delete_profile` / `reorder_profiles` 返回的 `masterEnabled` 一律取 `effectiveMaster()`（运行时状态），与 `get_engine_status().masterEnabled` 一致。
+  2. `makeLuaMockOutcome(text, options)` 支持局部受阻与 SuggestedFix 联调：源文本含 `IsMouseButtonPressed` 且未应用 `extract_loop_body_as_hold_repeat` fix 时，`pressed:4` 候选为**空 `program`（`steps: []`）、`previewSteps: []`、`estimatedLeafActions: 0`、`xmbcPreview.exportable: false`**，`diagnostics` 含 Error `LUA_DYNAMIC_LOOP_UNSUPPORTED` 与 `suggestedFix`，全局仅含一条 Warning `LUA_PARTIAL_BRANCH_BLOCKED`；当用户点击降级按钮把 `appliedFixes` 传回重新解析时，`pressed:4` 转为 `holdRepeat` 正常候选并带固定 `downgradeNotes`。
+  3. 前端判断候选是否可勾选/导入统一看 `candidate.diagnostics.some(d => d.severity === "error")`，**不要只看全局 `outcome.diagnostics`**（部分分支受阻时全局只有 Warning，受阻分支在候选级 `diagnostics` 里含 Error）。
+
 ---
 
 ## 4. Tauri Command 清单（42 个，冻结）
@@ -83,7 +114,7 @@
 |---|---|---|---|
 | `list_adapters` | `{}` | `AdapterInfo[]` | 返回 `xmbc.simkeys`（`.txt`）与 `ghub.lua.static`（`.lua`, `.txt`） |
 | `detect_source` | `{ input: SourceInput }` | `DetectionDto[]` | 纯特征检测，开销极低；`recommended` 由后端按 PRD 14.2（最高分 ≥60 且领先 ≥25）通过 `core_types::choose_auto_adapter_id` 计算，最多 1 个为 `true` |
-| `parse_source` | `{ input: SourceInput; adapterId?: string; options: ParseOptions }` | `ParseOutcome`（别名 `ParseOutcomeDto`） | 纯预览不持久化不运行。`adapterId` 显式给出时校验为内置适配器 id（否则报 `ADAPTER_UNKNOWN`）并调用该适配器 `parse`；`adapterId` 缺省/`null` 时用 `choose_auto_adapter_id` 自动预选：有胜者则调用该适配器 `parse`，无胜者则**不盲目执行解析**，返回 `candidates: []`、`adapterId` 填置信度最高候选适配器的 id（若无任何候选则空字符串，供 UI 预填下拉框参考）、`diagnostics` 含一条 `Severity::Info`（code `ADAPTER_SELECTION_REQUIRED`）提示用户手动选择适配器后重试 |
+| `parse_source` | `{ input: SourceInput; adapterId?: string; options: ParseOptions }` | `ParseOutcome`（别名 `ParseOutcomeDto`） | 纯预览不持久化不运行。`adapterId` 显式给出时校验为内置适配器 id（否则报 `ADAPTER_UNKNOWN`）并调用该适配器 `parse`；`adapterId` 缺省/`null` 时用 `choose_auto_adapter_id` 自动预选：有胜者则调用该适配器 `parse`，无胜者则**不盲目执行解析**，返回 `candidates: []`、`adapterId` 填置信度最高候选适配器的 id（若无任何候选则空字符串，供 UI 预填下拉框参考）、`diagnostics` 含一条 `Severity::Info`（code `ADAPTER_SELECTION_REQUIRED`）提示用户手动选择适配器后重试。若适配器返回取消结果（`is_cancelled_outcome` 为 true）则转为 reject `ApiError { code: "REQUEST_CANCELLED", ... }`（见 2.2） |
 
 ### 4.2 宏库
 
@@ -104,7 +135,7 @@
 
 | Command | `args` 键名与类型 | 返回 | 规则与错误码 |
 |---|---|---|---|
-| `list_profiles` | `{}` | `ProfilesStateDto` | `{ profiles, activeProfileId, masterEnabled }` |
+| `list_profiles` | `{}` | `ProfilesStateDto` | `{ profiles, activeProfileId, masterEnabled }`；**`masterEnabled` 必须是引擎运行时 `master_enabled`**（与 `get_engine_status` 的 `masterEnabled` 完全一致，由 `app-service` 读取引擎 `runtime_stats().master_enabled` 填充），**不是持久化 `AppConfig.masterEnabled`**（持久化默认 true，启动运行时默认 false）。`delete_profile` / `reorder_profiles` 返回的 `ProfilesStateDto` 同理 |
 | `create_profile` | `{ name: string, copyFromId?: string }` | `Profile`（`ProfileDto`） | `name` 空时自动生成 `"未命名方案 N"`；重名自动追加 ` (2)` 序号（用 `core_types::unique_name`）。`copyFromId` 存在时深拷贝绑定并生成新 binding UUID（共享宏 `macroId`）。上限 100 套，超出报 `PROFILE_LIMIT_EXCEEDED` |
 | `rename_profile` | `{ id: string, name: string, notes: string }` | `Profile` | 重名冲突按 PRD 12.2 自动追加序号（阶段 0 选定统一策略，不返回 `PROFILE_NAME_CONFLICT` 阻断，除非 name 为空） |
 | `delete_profile` | `{ id: string }` | `ProfilesStateDto` | 最后一套方案禁止删除（`PROFILE_MIN_REQUIRED`）；删除当前激活方案先安全切到剩余 `order` 最前者再删除 |
@@ -201,20 +232,24 @@ const unlisten = await listenEvent(EVENT_NAMES.profileChanged, (p) => {
 | 相对位移 `dx/dy` | 绝对值 ≤ 1,000,000 | `IR_VALIDATION_FAILED` |
 | 绝对坐标 | `gHubNormalized65535` ∈ [0, 65535]；`virtualDesktopPixels` ∈ [i32::MIN, i32::MAX] 且有限 | `IR_VALIDATION_FAILED` |
 | 滚轮 `clicks` | 非 0 且绝对值 ≤ 120 | `IR_VALIDATION_FAILED` |
-| `KeyRef` | 必须可经 `keys::resolve_key_ref` 解析（VK `1..=254`；扫描码映射表中已定义；`named` 在键名表中） | `IR_VALIDATION_FAILED` |
+| `KeyRef` | 必须可经 `keys::resolve_key_ref` 解析（VK `1..=254`；**扫描码 `1..=255` 任意值，不要求命中键名表（ADR 0003）**；`named` 在键名表中） | `IR_VALIDATION_FAILED` |
 
 辅助函数：`count_ir_nodes(&program) -> u32`（含容器）、`estimate_leaf_actions(&program) -> u64`（展开后非容器叶子数）。
 
 ### 6.2 键表与罗技映射（`core_types::keys` / `core_types::ghub`）
 
-所有适配器与平台层必须使用下列函数，禁止另造映射表：
+所有适配器与平台层必须使用下列函数，禁止另造冲突键表（XMBC 标签白名单除外——XMBC 标签白名单见 7.3，**不得直接把花括号内文本丢给 `key_info_by_name`**，否则会把未核验的 `{ENTER}`/`{ESC}`/`{LCTRL}` 错误放行）：
 
-- `KeyRef::named(s)` / `key_info_by_name(s)` / `key_info_by_vk(vk)` / `resolve_key_ref(&key) -> Option<ResolvedKey>`（`ResolvedKey { vk, scan_code, extended, canonical_name }`；`scan_code == 0` 表示该键无独立扫描码（如 F13..F24），扫描码模式下回退 VK + 一次性 Warning）。
-- `canonical_named_key_name` 支持别名 `CTRL→LCTRL`、`ALT→LALT`、`SHIFT→LSHIFT`、`WIN→LWIN`、`ENTER→RETURN`、`ESC→ESCAPE` 等（**键名级别**别名；XMBC **标签**别名白名单仍由 Agent A 按官方 2.20.5 核验决定）。
-- `PENDING_MODIFIER_ORDER = ["LCTRL", "LALT", "LSHIFT", "LWIN"]`（XMBC `{CTRL}{SHIFT}...` 按下顺序，松开逆序）。
-- `ascii_char_to_stroke(c: char) -> Option<AsciiStroke { key, shift }>`：XMBC 普通 ASCII 字符语义（大写自动 `shift: true`，小写 `false`；`!` 映射 `"1"`+shift 等）。非 ASCII 返回 `None` → 适配器转 `type_text` 并给 Info（PRD 7.3）。
+- `KeyRef::named(s)` / `key_info_by_name(s)` / `key_info_by_vk(vk)` / `resolve_key_ref(&key) -> Option<ResolvedKey>`（`ResolvedKey { vk, scan_code, extended, canonical_name }`）：
+  - `Named`：键名必须在键名表内；`scan_code == 0` 表示扫描码模式下回退 VK（如 `F13..F24`、**`PAUSE`（scan_code=0，VK 0x13，避免 0x45 误触 NUMLOCK）**、**`PRTSCN`（scan_code=0，VK 0x2C，`extended=true`）**，见 ADR 0003）。
+  - `VirtualKey`：`code` 合法范围 `1..=254`，扩展位按 `key_info_by_vk`/`is_extended_vk` 判定（VK `0x0D` 默认对应普通 `RETURN` 非扩展，命名 `NUMENTER` 才是扩展）。
+  - `ScanCode`（ADR 0003）：`code` 合法范围 **`1..=255` 任意值，不要求命中键名表**；命中表时 `vk`/`canonical_name` 填表中值，**未命中表时返回 `Some(ResolvedKey { vk: 0, scan_code: code, extended, canonical_name: None })`**；`code == 0` 或 `code > 255` 返回 `None`。
+- **键盘热键触发器约束（冻结）**：`TriggerSpec::KeyboardHotkey::validate()` 要求 `resolve_key_ref(key)` 为 `Some` **且 `vk != 0`**（`vk == 0` 报 `CONFIG_SCHEMA_INVALID`）；`HotkeyCombo::lookup_key`、`TriggerSpec::equivalence_key`、`TriggerSpec::keyboard_lookup_key` 对 `vk == 0` 一律返回 `None`。`HotkeySettings::validate` 同理要求控制热键 `lookup_key` 非 None 且无裸字母/数字冲突。
+- `canonical_named_key_name` 支持别名 `CTRL→LCTRL`、`ALT→LALT`、`SHIFT→LSHIFT`、`WIN→LWIN`、`ENTER→RETURN`、`ESC→ESCAPE` 等（**仅项目内部键名级别**别名，供 `KeyRef::named` 与 Lua 键名等使用；**XMBC 花括号标签白名单仍严格按 7.3 执行，`{ENTER}`/`{ESC}`/`{LCTRL}` 一律拒绝**）。
+- `PENDING_MODIFIER_ORDER = ["LCTRL", "LALT", "LSHIFT", "LWIN"]`（XMBC `{CTRL}{SHIFT}...` 按下顺序，松开逆序）。注意：XMBC `{CTRL}` 标签先映射到规范化 `LCTRL`（放入 `pending_modifiers` 集合去重，按下顺序按 `PENDING_MODIFIER_ORDER`），`{RCTRL}` 对应 `RCTRL` 排在 `LCTRL` 之后的确定性顺序（见 7.3）。
+- `ascii_char_to_stroke(c: char) -> Option<AsciiStroke { key, shift }>`：通用 ASCII 符号击键参考（注意：XMBC 裸字母 `A`..`Z` 的解析规则按 7.3 执行，不直接用 `ascii_char_to_stroke` 的 `shift` 字段——见 7.3 种子对齐说明）。
 - `resolve_ghub_key_name(s) -> Result<KeyRef, Diagnostic>`：`"1"` → 主键区 `"1"`，`"num1"` → 小键盘 `"NUM1"`，`"lshift"` → `LSHIFT` 等；未知报 `LUA_UNKNOWN_KEY_NAME`。
-- `resolve_ghub_scancode(code: i64) -> Result<KeyRef, Diagnostic>`：Set 1 整数语义（`30`→`A`，`2`→主键区 `"1"`；`0x100 | code` 表示 E0 扩展键，如 `0x11D`→`RCTRL`，`0x11C`→`NUMENTER`）；其余报 `LUA_UNKNOWN_SCANCODE`。
+- `resolve_ghub_scancode(code: i64) -> Result<KeyRef, Diagnostic>`：G HUB Lua 整数 Set 1 语义（`30`→`A`，`2`→主键区 `"1"`；`0x100 | code` 表示 E0 扩展键，如 `0x11D`→`RCTRL`，`0x11C`→`NUMENTER`）；其余报 `LUA_UNKNOWN_SCANCODE`（与 `KeyRef::ScanCode` 的任意 1..=255 直通规则区分，ADR 0002/0003）。
 - `map_ghub_event_arg_to_trigger_mouse(arg) -> Result<PhysicalMouseButton, Diagnostic>`（1左/2右/3中/4X1/5X2）与 `map_ghub_action_button(n)` / `map_ghub_action_button_with_map(n, Option<&[MacroMouseButton]>) -> Result<MacroMouseButton, Diagnostic>`（1左/2中/3右/4X1/5X2，可用 5 元素覆盖表），两者返回不同类型，越界报 `LUA_BAD_API_ARG`。
 
 ### 6.3 诊断、编码、哈希（冷路径共享）
@@ -225,10 +260,30 @@ const unlisten = await listenEvent(EVENT_NAMES.profileChanged, (p) => {
   - Agent A/B 在 `parse` 接收的是已解码的 `SourceInput.text`：只需调 `check_source_text_size(&input.text)`（检查 UTF-16 码元 ≤ 2 Mi，超限 `INPUT_TOO_LARGE`）。
 - `hashing::source_sha256_hex(text) -> String`：规范化（`\r\n`、`\r` → `\n`，去末尾 `\n`，保留空格）后 SHA-256 小写 hex。
 
+#### 冷路径共享取消注册表（`core_types::cancel`，ADR 0003）
+
+以下符号均已 re-export 到 `core_types` 根命名空间：
+
+- `CancellationRegistry`（线程安全，内部 `Mutex<HashSet<String>>`）：`new()`、`request_cancel(&str)`（幂等）、`is_cancelled(&str) -> bool`、`clear(&str)`、`clear_all()`、`len()`、`is_empty()`。
+- 全局单例便捷函数（Agent A/B 在 `parse` 中直接用）：
+  - `request_parse_cancel(request_id: &str)`：`cancel_request` 命令登记取消。
+  - `is_parse_cancelled(request_id: &str) -> bool`：`parse` 检查点查询。
+  - `clear_parse_cancel(request_id: &str)`：清除标记（一般由 `CancelFlagGuard` 自动完成）。
+  - `global_cancellation_registry() -> &'static CancellationRegistry`。
+- `cancelled_outcome(adapter_id: &str, adapter_version: &str) -> ParseOutcome`：生成 `candidates: []`、`diagnostics` 含一条 Error `REQUEST_CANCELLED` 的标准取消结果。
+- `cancelled_diagnostic() -> Diagnostic`、`is_cancelled_outcome(outcome: &ParseOutcome) -> bool`：供 `app-service` 判断并映射为 `ApiError`。
+- `CancelFlagGuard`：`CancelFlagGuard::new(Option<String>)`（**不清除已有标记**），Drop 时自动清除对应 `request_id` 标记（正常/异常退出均不泄漏）；`request_id()`、`is_cancelled()`。
+
 ### 6.4 Trait 与跨平台/引擎数据结构
 
-- `MacroSourceAdapter: Send + Sync`：`id()`、`display_name()`、`version()`（默认 `"1.0.0"`）、`detect(&SourceInput)`、`parse(&SourceInput, &ParseOptions) -> ParseOutcome`。输入输出类型全部可 serde。
+- `MacroSourceAdapter: Send + Sync`：`id()`、`display_name()`、`version()`（默认 `"1.0.0"`）、`detect(&SourceInput)`、`parse(&SourceInput, &ParseOptions) -> ParseOutcome`。输入输出类型全部可 serde。取消检查协议见 2.2（使用 `is_parse_cancelled` + `cancelled_outcome`）。
 - `InputSink: Send`：`send_batch(&mut self, &[InputAction], SendMeta) -> Result<(), BackendError>`，默认 `capabilities() -> BackendCapabilities`。
+  - **键盘发送优先级（冻结，ADR 0003，Agent D 实现 `WinSendInputBackend` 必须严格遵守）**：
+    1. `InputAction::KeyDown { key: KeyRef::ScanCode { code, extended } }` 与对应 `KeyUp`：**永远按扫描码发送**，即 `KEYBDINPUT { wVk: 0, wScan: code, dwFlags: KEYEVENTF_SCANCODE | (if *extended { KEYEVENTF_EXTENDEDKEY } else { 0 }) | (if is_up { KEYEVENTF_KEYUP } else { 0 }), ... }`（或等价的 `MapVirtualKey` 不覆盖逻辑——**不得因 `keyboard_mode == VirtualKey` 改成 VK 发送**）。`code` 恒在 `1..=255`（校验器已保证）。
+    2. `KeyRef::Named` / `KeyRef::VirtualKey`：先 `resolve_key_ref(key)`，按 `SendMeta.keyboard_mode`：
+       - `KeyboardMode::VirtualKey`：按 VK 发送（`wVk = resolved.vk`，`extended = resolved.extended` 时加 `KEYEVENTF_EXTENDEDKEY`）。若 `KeyRef::VirtualKey` 本身 `vk` 不在 `is_extended_vk` 内但 `resolved.extended` 为 true（如 `NUMENTER`），尊重 `resolved.extended`。
+       - `KeyboardMode::ScanCode`：`resolved.scan_code > 0` 时用 `KEYEVENTF_SCANCODE` + `wScan = resolved.scan_code` + `resolved.extended` 扩展位；`resolved.scan_code == 0`（如 `F13..F24`、`PAUSE`、`PRTSCN`）回退 VK 发送并记一次性 Warning（后端用内部小集合记录已警告过的 `KeyRef`/名称避免刷屏）。
+  - 所有注入事件 `dwExtraInfo` 必须等于 `EXTRA_INFO_MAGIC`（`SELF_INJECT_EXTRA_INFO_MAGIC`）。
 - `Clock: Send + Sync`：`now_micros(&self) -> u64`。
 - `InputAction`（`type` snake_case 标签）：`key_down { key }`、`key_up { key }`、`mouse_down { button }`、`mouse_up { button }`、`mouse_move_relative { dx, dy }`、`mouse_move_absolute { x, y, space }`、`mouse_wheel_vertical { clicks }`（单位格，后端乘 120）、`mouse_wheel_horizontal { clicks }`、`type_char { ch }`（引擎把 `type_text` 拆成每字符一个 `TypeChar`，速率桶每动作计 1 令牌即满足 PRD 10.5）。后端连续多个 `KeyDown`/`KeyUp` 可合并为单次 `SendInput` 调用发送，但传给 `InputSink` 的切片顺序必须严格等于动作顺序（Mock 断言也依赖这个顺序）。
 - `HookEvent`（`#[repr(C)]` 24 字节，serde `camelCase`）：`timestampMicros: u64`、`code: u16`（键盘 VK 或鼠标 VK_LBUTTON 等）、`scanCode: u16`、`kind: HookEventKind`、`flags: u8`（`HOOK_FLAG_INJECTED`、`HOOK_FLAG_SELF_INJECTED`、`HOOK_FLAG_EXTENDED`）、`extraData: i32`（滚轮原始 delta，其余为 0）。
@@ -245,10 +300,35 @@ const unlisten = await listenEvent(EVENT_NAMES.profileChanged, (p) => {
 ### 7.1 `source-xmbc`（Agent A）
 
 - 保留现有 `ADAPTER_ID`（`"xmbc.simkeys"`）、`ADAPTER_VERSION`（`"1.0.0"`）、`check_input_size`。
-- `pub struct XmbcAdapter;`（实现 `core_types::MacroSourceAdapter`，可 `Default`/`new()` 构造），`detect` 置信度规则需使 XMBC 明显文本得 ≥60 且与 Lua 差距符合 14.2。
-- `pub fn export_xmbc(ir: &core_types::IrProgram) -> core_types::ExportResult`（PRD 8.4）。
-  - 导出上限：`repeat_times` 展开后预计字符数 ≤ 1 MiB 且叶子步骤 ≤ 20,000 才展开；超限 `ok=false` 报 `XMBC_EXPORT_EXPAND_LIMIT`；不支持的裸跨步 `key_down` 保持或相对位移等报 `XMBC_EXPORT_UNSUPPORTED` 并在 `Diagnostic` 带 `nodePath`。
-  - 导出默认可信格式：修饰键/短点击可输出标准标签，但为确定性建议忠实输出 `Down/Up/WAITMS` 或 `key_tap` 展开 `{KEY}` / `key_down`+`{WAITMS:hold}`+`key_up` 形式；`export_xmbc` 输出必须能被自家解析器再解析（往返语义等价，PRD 20.2）。
+- `pub struct XmbcAdapter;`（实现 `core_types::MacroSourceAdapter`，可 `Default`/`new()` 构造），`detect` 置信度规则需使 XMBC 明显文本（如含 `{CTRL}`/`{LMB}`/`{WAITMS:` 等标签且无 `function OnEvent`）得 ≥60，与 Lua 同时出现时差距规则满足 PRD 14.2（可参考：含标签置信度 80～90，`function OnEvent` 给负向扣分使 Lua 胜出时差距 ≥25）。
+- **取消检查**：`parse` 开始解析时及长输入扫描循环（每处理一个标签或每扫描 1024 字符）按 2.2 协议检查 `is_parse_cancelled`，命中返回 `cancelled_outcome(ADAPTER_ID, ADAPTER_VERSION)`。补 1 个预取消单测（`options.request_id = Some(id)` 且预先调用 `request_parse_cancel(id)` 后调用 `parse` 立即返回取消 `ParseOutcome`，测试末尾清理该 id）。
+- `pub fn export_xmbc(ir: &core_types::IrProgram) -> core_types::ExportResult`（PRD 8.4 + **ADR 0003 修订**）：
+  - 纯逻辑无副作用、不解析运行时状态；`ok=false` 时 `text` 必须为 `None`，`diagnostics` 含 `Severity::Error`（`XMBC_EXPORT_UNSUPPORTED` 或 `XMBC_EXPORT_EXPAND_LIMIT`）并带精确 `nodePath`（格式同 `core_types` 路径约定：根 `""`、子项 `"0"`、`"2.0"`），**绝不截断或只导出一半**。
+  - **导出上限**：`repeat_times` 展开前用饱和算术预估展开后的叶子步骤数与输出文本字符数：仅当展开后叶子步骤数 ≤ **20,000** 且展开文本总字符数 ≤ **1 MiB（1,048,576 字符）** 时才展开；超限立即返回 `ok=false` 报 `XMBC_EXPORT_EXPAND_LIMIT`（不得截断）。
+  - **导出节点映射表（确定性输出格式）**：
+    - `sequence`：顺序拼接子节点导出片段；对 `sequence.steps` 数组从左到右先做下述 **peephole** 匹配（匹配中则消费 3 个节点，跳过指针 +3，否则处理当前单节点）。
+    - **精确 Peephole（ADR 0003 第 3 条，必须实现）**：若 `steps[i]` 为 `key_down { key: m }`、`steps[i+1]` 为 `key_tap { key: k, hold_ms }`、`steps[i+2]` 为 `key_up { key: m2 }`，同时满足：
+      1. `m` 与 `m2` 为同一修饰键（`m == m2` 或 `resolve_key_ref` 的 `vk` 相同）；
+      2. `resolve_key_ref(m)` 的 `canonical_name` 属于 8 个修饰键 `["LCTRL","RCTRL","LALT","RALT","LSHIFT","RSHIFT","LWIN","RWIN"]`；
+      3. `k` **不是**上述 8 个修饰键（即 `resolve_key_ref(k)` 的 `canonical_name` 不在该集合内，防止 K 被当作修饰状态而非被点击键）；
+      则导出 `{M标签}{HOLDMS:h}` + `key_label(k)`，其中 `h = hold_ms.unwrap_or(DEFAULT_CLICK_HOLD_MS)`（**绝不省略 `HOLDMS`**），`M标签` 固定映射：`LCTRL→{CTRL}`、`RCTRL→{RCTRL}`、`LALT→{ALT}`、`RALT→{RALT}`、`LSHIFT→{SHIFT}`、`RSHIFT→{RSHIFT}`、`LWIN→{LWIN}`、`RWIN→{RWIN}`（**严禁输出 `{LCTRL}`/`{LALT}`/`{LSHIFT}`/`{LWIN}`**，这些不在官方标签白名单，否则导出自家文本会被自家解析器拒绝！）。再解析这段导出文本将得到与这 3 步完全相同的 IR 节点（`key_down(Named(LCTRL)), key_tap(...), key_up(Named(LCTRL))`）。
+      - 验证种子第 1 条：`{CTRL}C` 生成的 IR `key_down(LCTRL), key_tap(C,10), key_up(LCTRL)` → 导出 `{CTRL}{HOLDMS:10}C`，接后续 `{WAITMS:50}{LMBD}{WAITMS:80}{LMBU}` 拼成完整合法 XMBC，`exportOk` 自然为 `true`（无需改种子）。
+    - 独立 `key_tap { key, hold_ms }`（未进入 peephole 时）：导出 `{HOLDMS:h}` + `key_label(key)`（`h = hold_ms.unwrap_or(10)`）。
+    - 其余一切裸 `key_down` / `key_up`（未配对、跨多步、或 K/M 不满足 peephole 条件的残余 down/up）：报 `XMBC_EXPORT_UNSUPPORTED`（带该节点 `nodePath`）。
+    - `key_label(key: &KeyRef) -> String`（返回**可点击目标**片段，绝不返回裸修饰标签）：
+      - `KeyRef::Named { name }`（先经 `canonical_named_key_name` 取规范名）：`"A".."Z"` → 裸大写字母（如 `"C"`）；`"0".."9"` → 裸数字；具名标签映射：`SPACE→{SPACE}`、`RETURN→{RETURN}`、`ESCAPE→{ESCAPE}`、`TAB→{TAB}`、`BACKSPACE→{BACKSPACE}`、`DEL→{DEL}`、`INS→{INS}`、`PGUP→{PGUP}`、`PGDN→{PGDN}`、`HOME→{HOME}`、`END→{END}`、`UP→{UP}`、`DOWN→{DOWN}`、`LEFT→{LEFT}`、`RIGHT→{RIGHT}`、`CAPSLOCK→{CAPSLOCK}`、`NUMLOCK→{NUMLOCK}`、`SCROLLLOCK→{SCROLLLOCK}`、`BREAK→{BREAK}`、`CTRLBREAK→{CTRLBREAK}`、`PRTSCN→{PRTSCN}`、`PAUSE→{PAUSE}`、`APPS→{APPS}`、`NUM0..NUM9→{NUM0}..{NUM9}`、`NUMADD→{NUM+}`、`NUMSUB→{NUM-}`、`NUMMUL→{NUM*}`、`NUMDEC→{NUM.}`、`NUMDIV→{NUM/}`、`NUMENTER→{NUMENTER}`、`F1..F24→{F1}..{F24}`；其余命名键（含 8 个修饰键及 `MINUS` 等标点键名）→ `{VKC:vk}`（如 `{VKC:160}`），保证作为 `{HOLDMS:h}` 后续目标时可被正常点击消费而不触发 dangling modifier。
+      - `KeyRef::VirtualKey { code }` → `{VKC:code}`。
+      - `KeyRef::ScanCode { code, extended }` → `{SC:code}`（`extended=false`）或 `{SCE:code}`（`extended=true`）。
+    - 鼠标与延迟/移动/滚轮：
+      - `mouse_down` → `{LMBD}`/`{RMBD}`/`{MMBD}`/`{MB4D}`/`{MB5D}`（按 Left/Right/Middle/X1/X2 顺序对应，注意 `MacroMouseButton` 枚举是 Left/Middle/Right/X1/X2，用 match 不要按下标错配！）。
+      - `mouse_up` → `{LMBU}`/`{RMBU}`/`{MMBU}`/`{MB4U}`/`{MB5U}`。
+      - `mouse_click { button, hold_ms }` → `{HOLDMS:h}` + 对应单击标签 `{LMB}`/`{RMB}`/`{MMB}`/`{MB4}`/`{MB5}`（`h = hold_ms.unwrap_or(10)`）。
+      - `delay_ms { ms }` → `{WAITMS:ms}`；`random_delay_ms { min_ms, max_ms }` → `{WAITMS:min_ms-max_ms}`（解析器保证 `0<=min<=max<=600000` 含相等值均可解析回 `random_delay_ms`）。
+      - `mouse_move_relative { dx, dy }` → **`{MADD:dx,dy}`**（ADR 0003 删除“相对位移不可导出”旧约定）。
+      - `mouse_wheel_vertical { clicks }` → 重复输出 `|clicks|` 次 `{MWUP}`（正）或 `{MWDN}`（负）；`mouse_wheel_horizontal { clicks }` → 重复输出 `|clicks|` 次 `{TILTR}`（正）或 `{TILTL}`（负）；`clicks == 0` 报 `XMBC_EXPORT_UNSUPPORTED`。滚轮往返按**语义等价**（`|clicks|` 个单格滚轮动作）验证。
+    - `type_text { text }`：仅当 `text` 非空且所有字符均为**非 ASCII 且不是 `{` / `}`**（例如纯中文文本）时原样输出 `text`（往返精确还原 `type_text`）；否则报 `XMBC_EXPORT_UNSUPPORTED`（含 ASCII 字母会被误当按键敲出，必须拒绝导出）。
+    - `mouse_move_absolute` 与 `release_modifiers`：无纯 XMBC 等价标签，报 `XMBC_EXPORT_UNSUPPORTED`（带 `nodePath`）。
+  - 往返要求（PRD 20.2）：对纯标签线性宏与导出结果做 **IR → XMBC → IR** 测试；对无裸跨步 `key_down` 的非滚轮宏断言再解析后的 `program.root` 与原 `program.root` **结构相等**（因 `HOLDMS` 显式保留）。
 
 ### 7.2 `source-ghub-lua`（Agent B）
 
@@ -257,7 +337,8 @@ const unlisten = await listenEvent(EVENT_NAMES.profileChanged, (p) => {
 - 错误与候选规则（冻结约定）：
   1. **整体/语法级阻塞**：源码超 2 Mi 字符、单行超 32 KiB（`LUA_LINE_TOO_LONG`）、AST 节点超 100,000（`LUA_AST_NODE_LIMIT_EXCEEDED`）、`LUA_SYNTAX_ERROR`、`LUA_NO_ON_EVENT`、`LUA_DUPLICATE_ON_EVENT`、顶层含表构造 `LUA_UNSUPPORTED_TABLE`、顶层直接动作 `LUA_TOP_LEVEL_ACTION`、顶层 `require`/`loadstring`/`os.*`/`io.*` 等非法语句 → 写入 `ParseOutcome.diagnostics`（`Severity::Error`），`candidates` 置空。
   2. **候选键**：`"pressed:1"`…`"pressed:5"` 与 `"released:1"`…`"released:5"`。仅产生包含动作/延迟的候选，空分支写入 `skippedBranches`（`reason` 含“仅包含配置/日志，已跳过”）。
-  3. **部分分支受阻**：某 `(event, arg)` 分支求值遇 Error 时，该候选**仍保留在 `candidates`**（带 `candidateKey`、`triggerHint`、`diagnostics` 含具体 Error，`program` 可为出错前已编译部分或空 `sequence`），其 `defaultBindingSuggestion` 照常给出以便展示；同时在 `ParseOutcome.diagnostics` 追加**一条**汇总 **Warning**（`code = "LUA_PARTIAL_BRANCH_BLOCKED"`，message 说明部分分支未通过但其余分支可导入）。**绝不在 `ParseOutcome.diagnostics` 放分支级 Error**，以免前端误判为全局不可用。`save_macro_candidate(s)` 会拒绝任何 `has_errors()` 候选导入。
+  3. **部分分支受阻（ADR 0003 收紧，替代旧“可保留部分 IR”表述）**：某 `(event, arg)` 分支求值遇 Error 时，该候选**仍保留在 `candidates`**，带正确的 `candidateKey`、`suggestedName`、`triggerHint`、`defaultBindingSuggestion` 与 `suggestBlockOriginal`（如果此前分支已调用 `CancelDefaultEvent`），**`program` 一律为空 `sequence`、`preview_steps` 为空、`estimated_leaf_actions = 0`、`xmbc_preview.exportable = false`（无 `preview_text`）**，具体 Error 与 `SuggestedFix` **只放该候选的 `diagnostics`**（禁止把出错前已编译的半截 IR 放进 `program` 供预览或保存）。直接调用 `candidate.mark_blocked()` 即可保证该形态。同时在 `ParseOutcome.diagnostics` 追加**一条**汇总 **Warning**（`code = "LUA_PARTIAL_BRANCH_BLOCKED"`，message 说明部分分支未通过但其余分支可导入）。**绝不在 `ParseOutcome.diagnostics` 放分支级 Error**。`save_macro_candidate(s)` 会拒绝任何 `has_errors()` 候选导入。
+  - **XMBC 预览职责（`xmbc_preview` 字段）**：`source-ghub-lua` **不得依赖 `source-xmbc` crate**（遵守 PRD 6.2 依赖方向，禁止在 `source-ghub-lua/Cargo.toml` 添加 `source-xmbc`）。非受阻候选在 `source-ghub-lua` 内可填占位 `ExportPreviewStatus { exportable: false, preview_text: None, message: Some("XMBC 预览将在后端汇总时由导出器生成".into()), diagnostics: vec![] }`（或用 Rust 简写构造，字段需为 `pub` 可用值）；阶段 2 `app-service` 会在 `parse_source` 返回前统一调用 `source_xmbc::export_xmbc(&cand.program)` 覆盖刷新所有非受阻候选的 `xmbc_preview`（见 7.7）。
   4. **`triggerHint` 与播放建议一致性**：`triggerHint` = `{ mouseButton: 物理键, event: "pressed"|"released", playbackMode: 建议模式 }`；`defaultBindingSuggestion.mode` 必须等于 `triggerHint.playbackMode`（普通 PRESSED → `onPress`；执行提取循环体 fix 后 → `holdRepeat`）。
   5. **`CancelDefaultEvent()`**：设 `suggest_block_original = true` 并把 `default_binding_suggestion.block_original = true`，加 Info 诊断；不产生 IR 节点。
   6. **`Sleep(ms)`** / **`math.random(a,b)`**：`Sleep` 仅接受常量整数 `0..=600000`；`Sleep(math.random(a,b))` 转 `random_delay_ms`（校验 `0 <= a <= b <= 600000`）；其他动态参数报 `LUA_BAD_API_ARG`。
@@ -267,18 +348,88 @@ const unlisten = await listenEvent(EVENT_NAMES.profileChanged, (p) => {
      - `extract_loop_body_as_hold_repeat`：把匹配到的可线性化 `repeat ... until` / `while IsMouseButtonPressed` 循环体编译为 IR（去掉条件），建议模式设为 `holdRepeat`，并向 `candidate.downgrade_notes` 追加常量 `core_types::DOWNGRADE_NOTE_LOOP_AS_HOLD_REPEAT`（原文：`"原始脚本循环条件被移除，改由软件触发模式接管循环"`）。若循环体含非静态动作仍需正常报错，绝不静默丢步骤。
      - `ignore_peripheral_effects`（或 `options.ignore_peripheral_effects = true`）：忽略 `OutputLCDMessage`/`SetBacklightColor` 并给 Warning，向 `downgrade_notes` 记录已忽略外设灯效指令。默认不勾选忽略时这两个 API 报 `LUA_UNSUPPORTED_API`（message 附函数名）。
   10. `PressAndReleaseKey`/`PressAndReleaseMouseButton` 的 IR `key_tap`/`mouse_click` **显式写 `hold_ms: Some(options.click_hold_ms)`**；显式 `key_down` 不带延迟。
+  11. **取消检查（ADR 0003 / 2.2 节）**：`parse` 在开始解析时、10 个候选 `(event, arg)` 每个分支开始之前、以及 AST 静态求值主循环内（建议每执行 128 个 AST 求值步或每 32 次语句/内联调用检查一次 `options.request_id`）调用 `core_types::is_parse_cancelled(id)`；一旦为 true 立即 `return core_types::cancelled_outcome(ADAPTER_ID, ADAPTER_VERSION)`（返回前先清理内部临时状态即可，注册表标记由 `app-service` 的 `CancelFlagGuard` 清理）。单元测试中必须补预取消用例（预先 `request_parse_cancel(id)` 再 `parse` 验证立即取消且 `candidates.is_empty()`、含 `REQUEST_CANCELLED` Error，测完清理 `id`）。
+  12. **数量与质量门槛**：单元测试（`cargo test -p source-ghub-lua -- --list` 计数的独立 `#[test]` 项）**≥ 120 个**（用户指定目标，高于 PRD 20.2 的 80），并在 `fixtures/ghub-lua/cases.json` 中保留原 4 条预期不变并扩充至 **≥ 40 条**高质量 Fixture（含固定种子 `options` 与完整 `expect`）。PRD 20.2 要求的 `proptest` **至少 10,000 个随机/畸形输入**不 panic、不超预算死循环、不产生文件/进程副作用必须落实（用 `ProptestConfig::with_cases(10_000)`，随机源限制合理长度如 ≤ 1024 字节，确保常规 debug 测试在可接受时间内完成；该属性测试计 1 个 `#[test]` 名额，不拿它凑 120 数）。
 
-### 7.3 XMBC 候选与显式 `holdMs` 约定（Agent A 同步遵守）
+### 7.3 XMBC 候选、标签白名单与显式 `holdMs` 约定（Agent A 完整执行规范，ADR 0003 修订）
 
-- 成功解析时 `candidates` 恰好 1 项，`candidate_key = "xmbc:main"`，`trigger_hint` 为 `None`（XMBC 文本本身不含绑定触发信息），`default_binding_suggestion` 用 `BindingDefaults::for_mode_and_trigger(PlaybackMode::OnPress, None)`（UI 默认绑定建议交给用户选键，`block_original` 默认建议 `false` 或由 UI 槽位默认覆盖）。
-- 解析失败时 `candidates` 为空，具体 Error 放 `ParseOutcome.diagnostics`（带精确 `span` 和 `sourceExcerpt`）。`XmbcFixtureCase.expect.errorCode` 断言在全局 `diagnostics` 中出现该 Error code。
-- `key_tap` 与 `mouse_click` 的 `hold_ms` **一律写 `Some(生效保持毫秒)`**（无 `{HOLD}`/`{HOLDMS}` 时取 `options.click_hold_ms` 默认 10；有 `{HOLDMS:n}`/`{HOLD:s}` 时取对应值且校验 ≤600,000），使 IR 快照形状确定。`{LMB}` 也是 `mouse_click(button, hold_ms)` 而非 `mouse_down`+`mouse_up`（PRD 8.2 C）。
-- 未闭合修饰符 `XMBC_DANGLING_MODIFIER`、`{RUN:}` `XMBC_RUN_DISABLED`、`{CB:}` 与未实现媒体标签 `XMBC_UNSUPPORTED_TAG`、未核验 `{PRESS}`/`{RELEASE}` `XMBC_UNVERIFIED_TAG`、裸括号不匹配 `XMBC_MALFORMED_BRACE`、参数不合法 `XMBC_BAD_PARAM` —— 必须严格区分错误码，绝不当作普通文本敲出去。
-- 换行处理：默认只忽略首尾换行符（`\r\n`/`\n`），普通空格保留（`trimWhitespace` 为 true 时才去除首尾空格与制表符）。
+#### 候选与失败输出
+
+- 输入大小预检：`check_source_text_size(&input.text)` 超限报 Error `INPUT_TOO_LARGE`（`candidates: []`）。
+- **成功解析（无 Error 且未取消）时 `candidates` 恰好 1 项**：`candidate_key = "xmbc:main"`，`suggested_name` 给合理默认名（如 `"XMBC 导入宏"`），`trigger_hint = None`（XMBC 文本本身不含绑定触发信息），`suggest_block_original = false`，`default_binding_suggestion` 用 `BindingDefaults::for_mode_and_trigger(PlaybackMode::OnPress, None)`（`block_original = false`）。`xmbc_preview` 用 `ExportPreviewStatus::from_export(&export_xmbc(&program))` 真实计算。
+- 单候选 fail-fast：解析遇到**首个 Error** 即终止编译，返回 `candidates: []`，具体 Error 放 `ParseOutcome.diagnostics`（带精确 `span`（`.with_source(&input.text, start, end)` 生成 `span` 与 `sourceExcerpt`）与可操作建议 `.with_suggestion(...)`），`enable_primary_mouse_button_events = None`。绝不把出错的花括号当普通文本敲出，也不生成部分可导入候选。
+- `key_tap` 与 `mouse_click` 的 `hold_ms` **一律写 `Some(生效保持毫秒)`**（默认取 `options.click_hold_ms`（若调用方传入超 600,000 则按 `XMBC_BAD_PARAM` 或 clamp 前校验拒绝：`options.click_hold_ms > 600_000` 报 `XMBC_BAD_PARAM` 并提示），有 `{HOLDMS:n}`/`{HOLD:s}` 时取对应值且校验 ≤ 600,000）。`{LMB}` 是 `mouse_click(button, hold_ms)` 而非 `mouse_down`+`mouse_up`。
+- **数量与 Fixture 门槛**：`cargo test -p source-xmbc -- --list` 统计的独立 `#[test]` 项 **≥ 100 个**（禁止一个 `#[test]` 循环 100 次冒充 100 个测试）；`fixtures/xmbc/cases.json` **保留现有 12 条（含 6 条原种子 + 6 条补丁新增种子）原预期完全不变**并扩充至 **≥ 60 条**；`fixtures/xmbc/official-tags.md` 保留已核验内容，在末尾“实现覆盖与单测对应表”补实现对应单测与未覆盖风险。
+- **取消单测**：必须包含预取消测试（预登记 `request_parse_cancel(id)` 后 `parse` 返回 `candidates` 空、`diagnostics` 含 `REQUEST_CANCELLED` Error）与解析中途取消测试（可在测试辅助接口或独立用例验证检查点确实被调用）。
+
+#### 标签识别与解析优先级（大小写规则）
+
+- 花括号标签名**不区分大小写**（如 `{ctrl}`、`{Ctrl}`、`{waitms:50}` 都合法，标签头统一转大写再查表；`NUM+`/`NUM-`/`NUM/`/`MWUP` 等符号大小写转换不影响）。普通裸字符 `a-z`/`A-Z` 按字母键处理（见下）。
+- 花括号内容扫描规则：
+  - 遇到 `{` 向后找第一个 `}`；若未找到 `}`，或在 `}` 之前遇到第二个嵌套 `{`，报 `XMBC_MALFORMED_BRACE`（span 从 `{` 起）。
+  - 遇到文本中孤立的裸 `}`（未被任何标签消费）报 `XMBC_MALFORMED_BRACE`（PRD 8.3 未实现花括号转义字面量前裸 `}` 报错）。因此**文本中不支持裸 `{` 或裸 `}` 字符输入**（`type_text` 如需花括号只能来自其他来源 IR，XMBC 解析不转义）。
+  - 标签头提取：若 `{...}` 内含 `:`，取第一个 `:` 之前部分 trim 后转大写为 `tag_head`，其余部分（trim 后）为 `arg_raw`（可为空）；若不含 `:`，取整个内容 trim 后转大写为 `tag_head`，`has_colon = false`（`NUM+`、`NUM-`、`VOL+` 等整体作 `tag_head`）。
+
+#### 完整标签分类表与错误码（严格区分）
+
+1. **修饰标签（无参数；若写 `{CTRL:...}` 等带参数一律报 `XMBC_BAD_PARAM`）**：进入 `pending_modifiers` 集合（按下方固定顺序去重保存），不立即生成 IR：
+   - `{CTRL}`→`"LCTRL"`、`{RCTRL}`→`"RCTRL"`、`{ALT}`→`"LALT"`、`{RALT}`→`"RALT"`、`{SHIFT}`→`"LSHIFT"`、`{RSHIFT}`→`"RSHIFT"`、`{LWIN}`→`"LWIN"`、`{RWIN}`→`"RWIN"`。
+   - 按下固定全序数组：`["LCTRL", "RCTRL", "LALT", "RALT", "LSHIFT", "RSHIFT", "LWIN", "RWIN"]`（用该数组顺序遍历当前 `pending_modifiers` 生成 `key_down`，**逆序**该数组生成 `key_up`）。种子 `{CTRL}{SHIFT}A` 得到 LCTRL 先 down、LSHIFT 后 down、LSHIFT 先 up、LCTRL 后 up，与种子 IR 完全一致。
+   - **不支持 `{LCTRL}`、`{LALT}`、`{LSHIFT}`**（官方未列出）→ 走下面 `XMBC_UNKNOWN_TAG`。
+2. **可点击键盘目标标签（消费 `pending_modifiers` 与 `pending_hold_ms`，生成包裹后的 `key_tap`）**：
+   - `{APPS}` → `APPS`（菜单键作普通点击目标，**不进入** `pending_modifiers`）。
+   - 编辑/控制：`DEL`、`INS`、`PGUP`、`PGDN`、`HOME`、`END`、`RETURN`、`ESCAPE`、`BACKSPACE`、`TAB`、`SPACE`（→ 同名 `KeyRef::named`）。
+   - 锁定/系统：`CAPSLOCK`、`NUMLOCK`、`SCROLLLOCK`、`BREAK`、`CTRLBREAK`、`PRTSCN`、`PAUSE`（→ 同名 `KeyRef::named`；其中 `PAUSE`/`PRTSCN` 的 `KeyRef` 是 `Named`，`scan_code=0` 回退由后端处理）。
+   - 方向：`UP`、`DOWN`、`LEFT`、`RIGHT`。
+   - 功能键：`F1`～`F24`（严格匹配 `F` 后跟 `1..=24` 整数且无前导零要求限制——`F01` 不属于规范标签，报 `XMBC_UNKNOWN_TAG`；实现直接生成 24 项白名单映射表最稳）。
+   - 小键盘：`NUM0`～`NUM9` → 同名；`NUM+`→`NUMADD`、`NUM-`→`NUMSUB`、`NUM*`→`NUMMUL`、`NUM.`→`NUMDEC`、**`NUM/`→`NUMDIV`**（ADR 0003 新增）、`NUMENTER`→`NUMENTER`。
+   - 码值标签（参数标签，必须带 `:` 与合法参数）：
+     - `{VKC:n}`：`n` 整数 `1..=254` → `KeyRef::virtual_key(n)`；非法/超范围报 `XMBC_BAD_PARAM`。
+     - `{EXT:n}`：`n` 整数 `1..=254` → `KeyRef::virtual_key(n)`（`EXT` 与 `VKC` 都映射为 `VirtualKey`，因为 IR `VirtualKey` 在扩展键上由 `resolve_key_ref`/`is_extended_vk` 处理扩展位）；非法报 `XMBC_BAD_PARAM`。
+     - **`{SC:n}`**：`n` 整数 **`1..=255`** → **`KeyRef::scan_code(n, false)`**；`0`、`256`、负数、空、非整数报 `XMBC_BAD_PARAM`。
+     - **`{SCE:n}`**：`n` 整数 **`1..=255`** → **`KeyRef::scan_code(n, true)`**；非法报 `XMBC_BAD_PARAM`。
+3. **鼠标标签**：
+   - 单击：`{LMB}`（Left）、`{RMB}`（Right）、`{MMB}`（Middle）、`{MB4}`（X1）、`{MB5}`（X2）→ `mouse_click(button, Some(h))`（`h = pending_hold_ms.take().unwrap_or(options.click_hold_ms)`）。鼠标单击**不消费 `pending_modifiers`**（若之前有 `{CTRL}` 则留着作用于后面的键盘键，直到文本结束仍未消费则报 `XMBC_DANGLING_MODIFIER`）。
+   - 按下/松开：`{LMBD}`/`{LMBU}`、`{RMBD}`/`{RMBU}`、`{MMBD}`/`{MMBU}`、`{MB4D}`/`{MB4U}`、`{MB5D}`/`{MB5U}` → `mouse_down`/`mouse_up`（不消费 `pending_modifiers` 与 `pending_hold_ms`）。注意 `MacroMouseButton` 枚举顺序是 `Left, Middle, Right, X1, X2` 而名称映射按语义一一对应，严禁按下标猜！
+   - 兼容别名（来自官方 `{MB4/XMB1}`、`{MB5/XMB2}` 并列写法）：`{XMB1}`（X1）、`{XMB2}`（X2）及 `{XMB1D}`、`{XMB1U}`、`{XMB2D}`、`{XMB2U}` 支持，解析后在全局 `outcome.diagnostics` 加一条 **`Severity::Info`**（code `"XMBC_ALIAS_NOTE"` 或固定 `"XMBC_COMPAT_ALIAS"`，message 建议改用规范标签 `{MB4}`/`{MB5}`）——**是 Info 不是 Warning**，保证 `warningsContain: []` 类断言不受影响。
+   - 滚轮：`{MWUP}`→`mouse_wheel_vertical { clicks: 1 }`、`{MWDN}`→`mouse_wheel_vertical { clicks: -1 }`、`{TILTL}`→`mouse_wheel_horizontal { clicks: -1 }`、`{TILTR}`→`mouse_wheel_horizontal { clicks: 1 }`（不消费 `pending_modifiers` 与 `pending_hold_ms`）。
+4. **延迟、保持与移动标签（参数标签）**：
+   - `{WAIT:n}`：`n` 非负整数秒，`0..=600`（`n * 1000 <= 600000`）→ `delay_ms(n * 1000)`；非法报 `XMBC_BAD_PARAM`（不接受小数秒与负数）。
+   - `{WAITMS:n}`：`n` 整数 `0..=600000` → `delay_ms(n)`；**或** `{WAITMS:x-y}`：`x-y` 两个非负整数（只允许一个 `-` 分隔符且两侧都是 `0..=600000` 整数、`x <= y`，允许 `x == y`）→ `random_delay_ms(min_ms: x, max_ms: y)`。空参数、负数、非数字、`x > y`、超上限报 `XMBC_BAD_PARAM`。
+   - `{HOLD:n}`：`n` 非负整数秒 `0..=600` → 设 `pending_hold_ms = Some(n * 1000)`；非法或超 600 秒报 `XMBC_BAD_PARAM`。
+   - `{HOLDMS:n}`：`n` 整数 `0..=600000` → 设 `pending_hold_ms = Some(n)`；非法或超上限报 `XMBC_BAD_PARAM`。
+   - `pending_hold_ms` 仅被下一个 `key_tap`（含普通 ASCII 字符点击）或 `mouse_click` 消费，或被新的 `{HOLD}`/`{HOLDMS}` 覆盖；到文本结束仍未消费直接丢弃（不产生 Error 或 Warning）。
+   - **`{MADD:x,y}`**（ADR 0003 新增）：`arg_raw` 按英文逗号 `,` 分割**必须恰好 2 段**，每段 trim 后解析为 `i64` 整数且绝对值 ≤ `1_000_000`（`±1,000,000` 允许，负号允许，`+10` 可允许或拒绝均按 Rust `i64::from_str` 支持），转 `i32` 生成 `mouse_move_relative { dx, dy }`（不消费 `pending_modifiers` 与 `pending_hold_ms`）。格式错/缺逗号/非整数/超范围报 `XMBC_BAD_PARAM`。
+   - **`{CLEAR}`**：**只清空 `pending_modifiers`，不生成任何 IR 节点（绝不生成 `release_modifiers`），不清除 `pending_hold_ms`**。断言 `"{CTRL}{CLEAR}A"` 的 IR 与普通 `"A"` **完全相等**，`"{CTRL}{CLEAR}"` 不报错且生成空 `steps`。
+5. **特殊错误码标签（优先于普通参数校验匹配）**：
+   - 标签头为 `RUN`（`{RUN:...}` 或裸 `{RUN}`）→ **`XMBC_RUN_DISABLED`**（message 写明“MVP 为防止粘贴恶意宏自动执行程序而禁用启动外部程序标签（{RUN}）”）。
+   - 标签头为 `PRESS` 或 `RELEASE`（`{PRESS}`、`{RELEASE}` 或带参数形式）→ **`XMBC_UNVERIFIED_TAG`**（message 如实说明：官方 2.20.5 字符串已确认存在，但因作用域动态语义未做官方真机行为测试，MVP 保守拒绝）。
+   - 标签头为 `CB`（`{CB:...}`）→ `XMBC_UNSUPPORTED_TAG`（剪贴板覆盖风险，MVP 不支持）。
+   - 标签头或全名属于官方存在但 MVP 不实现的标签集合：`VOL+`、`VOL-`、`MUTE`、`BRIGHTNESS+`、`BRIGHTNESS-`、`MXADD`、`MYADD`、`MXSET`、`MYSET`、`NUMLOCKON`、`NUMLOCKOFF`、`CAPSLOCKON`、`CAPSLOCKOFF`、`SCROLLLOCKON`、`SCROLLLOCKOFF` → **`XMBC_UNSUPPORTED_TAG`**（message 说明官方有此标签但 MVP 范围不支持，绝不静默忽略）。
+6. **缺失冒号与未知标签**：
+   - 已知参数标签头 `WAIT`、`WAITMS`、`HOLD`、`HOLDMS`、`VKC`、`EXT`、`SC`、`SCE`、`MADD` **未带 `:` 冒号**（如 `{WAITMS}`）→ 报 `XMBC_BAD_PARAM`（提示缺少参数与冒号）；但若标签头是 `{WAITMS100}` 这种整体不是已知标签头的（`tag_head == "WAITMS100"`）→ **`XMBC_UNKNOWN_TAG`**（官方示例漏冒号笔误，不支持无冒号语法）。
+   - 不在以上任何白名单/分类中的标签（`{FOO}`、`{ENTER}`、`{ESC}`、`{LCTRL}`、`{LALT}`、`{LSHIFT}`、`{A}`、`{F25}`、`{F00}`、`{NUM0..}` 等）→ **`XMBC_UNKNOWN_TAG`**。
+
+#### 裸字符与空白处理
+
+- `'a'..='z'` 与 `'A'..='Z'`（ASCII 字母）：映射为 `K = KeyRef::named(大写字母)`，按可点击键展开 `key_tap(K, Some(h))`（消费 `pending_modifiers` 与 `pending_hold_ms`），**不自动附加 `LSHIFT`**。依据：官方原文示例 `{CTRL}A{CTRL}S` 即发送 Ctrl+A、Ctrl+S，且冻结种子 `xmbc-prd24-1` 与 `xmbc-pending-modifiers-only-next-key` 的 IR 快照明确要求裸 `C`/`B` 无额外 `LSHIFT`（要 Shift 请显式写 `{SHIFT}` 或 `{LSHIFT}`）。
+- `'0'..='9'`：`KeyRef::named(数字字符串)` 按可点击键处理。
+- `' '`（半角空格）：`KeyRef::named("SPACE")` 按可点击键处理（消费 `pending_modifiers` 与 `pending_hold_ms`）。
+- 文本中间的 `'\t'`：`KeyRef::named("TAB")` 按可点击键处理。
+- 其余 ASCII 可打印标点（`ascii_char_to_stroke(ch)` 返回 `Some` 且 `ch` 非字母数字空格花括号）：
+  - `stroke.shift == false`：按可点击键 `stroke.key` 正常消费 pending 展开。
+  - `stroke.shift == true`（如 `'!'`）：把 `LSHIFT` 并入本次临时修饰集合（与 `pending_modifiers` 取并集后按 8 键固定顺序去重排序）生成 `key_down` 列表 + `key_tap(stroke.key, Some(h))` + 逆序 `key_up` 列表，消费 `pending_modifiers` 与 `pending_hold_ms`。
+- **非 ASCII 字符**（如中文、`é`、`中`）：将连续的非 ASCII 普通字符（不含 `{`、`}`、`\r`、`\n`）合并为一个 `IrNode::TypeText { text }`（**不消费 `pending_modifiers` 与 `pending_hold_ms`**），并给全局 `outcome.diagnostics` 汇总**一条 Info**（code `"XMBC_NON_ASCII_TEXT"`，message 说明非 ASCII 内容已转为 Unicode 文本输入 `type_text` 且不受当前输入法影响）。
+- **换行与首尾空白**：文本中间的 `\r`、`\n` 一律跳过（不生成动作、不消费 `pending_modifiers`）；输入预处理：
+  - 默认 `options.trim_whitespace == false`：仅去除首尾的 `\r` 和 `\n` 字符（普通空格保留）。
+  - `options.trim_whitespace == true`：去除首尾所有空白（`' '`、`'\t'`、`'\r'`、`'\n'`），中间空格仍保留为 `SPACE` 动作。
+- 解析结束（遇到输入末尾）若 `pending_modifiers` 非空：报 Error **`XMBC_DANGLING_MODIFIER`**（message 指出未消费的修饰键名并建议补目标按键或用 `{CLEAR}` 取消），`candidates: []`。
 
 ### 7.4 `engine`（Agent C）
 
-- 保留 `engine::test_support::{MockClock, MockInputSink}` 公开路径与现有方法签名。
+- 保留 `engine::test_support::{MockClock, MockInputSink}` 公开路径与现有方法签名（现有 2 个测试模块可继续保留）。
+- **数量门槛**：独立 `#[test]` 测试项（`cargo test -p engine -- --list` 计数）**≥ 60 个**（不含 data-driven 循环内部子断言凑数），同时 `fixtures/engine/scenarios.json` 保留现有 2 条原场景不变并扩充至 **≥ 20 条**数据驱动场景（写 1 个 `#[test]` 遍历 `scenarios.json` 全部场景调用 `run_fixture_scenario`，并再写独立的语义单测覆盖边界）。
+- 注意 ADR 0003：`KeyRef::ScanCode` 可能有 `vk=0`（未知扫描码），它作为 IR 键盘动作键是合法的，`display_key` 会输出 `SC(code)` 或 `SC(E0,code)`，引擎按原 `KeyRef` 传给 `InputSink` 即可（**发送优先级由 `InputSink` 后端处理，引擎不要自行把 `ScanCode` 转成 `VirtualKey`**）；键盘热键触发路由表 `lookup_keyboard` 的键来自 `HotkeyLookupKey.vk`（钩子事件 `ev.code`），均为非 0 VK。
 - 实现 `core_types::MacroEngine` 的主结构（建议名 `EngineCore`），构造签名供 `app-service` 调用：
   ```rust
   pub fn new(
@@ -330,12 +481,14 @@ const unlisten = await listenEvent(EVENT_NAMES.profileChanged, (p) => {
 
 集成约定入口（供 `app-service` 调用，公开模块名/类型名稳定）：
 - `clock::QpcClock`：实现 `core_types::Clock`（`QueryPerformanceCounter`/`Frequency` 单调微秒，启动时缓存频率）。
-- `send_input_backend::WinSendInputBackend`：实现 `core_types::InputSink` 与 `capabilities()`；支持 `SendMeta.keyboard_mode`（VK / ScanCode + 扩展键 `KEYEVENTF_EXTENDEDKEY` / 扫描码 E0 处理 + 无扫描码键回退 VK 一次性 Warning）、`TypeChar` 用 `KEYEVENTF_UNICODE`（非 BMP 字符转 UTF-16 代理对两次输入保持完整）、鼠标绝对坐标用 `coord` 模块转换 + `MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_MOVE | MOUSEEVENTF_VIRTUALDESK`、所有事件设置 `dwExtraInfo = EXTRA_INFO_MAGIC`；`SendInput` 返回数小于预期时读 `GetLastError()` 返回 `BackendError::send_partial`（code `INPUT_SEND_PARTIAL`）。提供 `release_stuck_common_inputs()` 兜底释放常见修饰键与 5 鼠标键（托盘“解除按键卡死”菜单调用）。
+- `send_input_backend::WinSendInputBackend`：实现 `core_types::InputSink` 与 `capabilities()`；**键盘发送优先级严格按 6.4 节 ADR 0003 规则**（显式 `KeyRef::ScanCode` 永远按 `KEYEVENTF_SCANCODE` 发送并带 `extended` 扩展位，不受 `SendMeta.keyboard_mode` 覆盖；`Named`/`VirtualKey` 才按 `keyboard_mode` 发送，`ScanCode` 模式下 `scan_code == 0` 如 `PAUSE`/`PRTSCN`/`F13` 回退 VK 并记一次性 Warning）、`TypeChar` 用 `KEYEVENTF_UNICODE`（非 BMP 字符转 UTF-16 代理对 down/up 两对输入保持完整）、鼠标绝对坐标用 `coord` 模块转换 + `MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_MOVE | MOUSEEVENTF_VIRTUALDESK`、所有事件设置 `dwExtraInfo = EXTRA_INFO_MAGIC`；`SendInput` 返回数小于预期时读 `GetLastError()` 返回 `BackendError::send_partial`（code `INPUT_SEND_PARTIAL`）。提供 `release_stuck_common_inputs()`（自由函数或关联函数，供托盘“解除按键卡死”菜单与异常兜底调用）兜底释放常见修饰键（L/R CTRL、ALT、SHIFT、L/R WIN）与 5 个鼠标键（Left/Middle/Right/X1/X2）。
+  - **可测性要求**：把 `KeyRef` + `SendMeta.keyboard_mode` → `KEYBDINPUT` 参数决策（`dwFlags`、`wVk`、`wScan`、是否回退 VK）抽成**纯函数**（不调用 `SendInput`），单元测试覆盖：ScanCode KeyRef 在 `VirtualKey` 模式下仍走扫描码、扩展扫描码 E0 标志、PAUSE/PRTSCN/F13 在扫描码模式回退 VK 且 PAUSE 绝不使用 0x45、`TypeChar` UTF-16 代理对拆分、`INPUT` 大小 40 字节、`dwExtraInfo` 魔数注入。
 - `dpi` / 权限模块：`init_dpi_awareness_per_monitor_v2()`（幂等安全，若 Tauri 已设置忽略冲突）、`is_elevated() -> bool`（`TokenElevation`）、`system_ansi_encoding() -> Option<&'static encoding_rs::Encoding>`（`GetACP()` 映射常用代码页：936→GBK、950→BIG5、932→SHIFT_JIS、949→EUC_KR、1252→WINDOWS_1252 等，必要时在 `win-platform/Cargo.toml` 加 `encoding_rs.workspace = true`）、`restart_process_as_admin(exe_path) -> Result<(), ApiError>`（`ShellExecuteW` `"runas"`；取消 UAC 错误码 `1223` `ERROR_CANCELLED` 返回 `UAC_CANCELLED`）。
 - `timer::HighResWaitTimer`：高精度可等待定时器（`CreateWaitableTimerExW` + `CREATE_WAITABLE_TIMER_HIGH_RESOLUTION`）+ 唤醒通知句柄（`SetEvent` 供外部推消息后唤醒），供 `app-service` 引擎宿主线程在 `next_deadline_micros()` 上无忙轮询挂起（超时或收到新消息均唤醒）。回退路径若用 `timeBeginPeriod(1)` 必须 RAII `timeEndPeriod(1)`。
 - `hook` 模块：专用 OS 线程同时安装 `WH_MOUSE_LL` 和 `WH_KEYBOARD_LL` 并运行 `GetMessage`/`PeekMessage` 消息泵；回调内只做 O(1) 无锁操作（读 `ArcSwap` 路由快照、过滤自有注入、维护线程本地 `suppressedPhysicalMouse` 位掩码与键盘修饰状态快照、决定吞键返回非零、写紧凑 `HookEvent` 到 Release 专用队列或普通队列、统计回调耗时供 P99 指标）；退出时 `PostThreadMessageW(WM_QUIT)` + 超时内 `UnhookWindowsHookEx`。提供自检离散事件通道（仅在自检开启时发送按键/鼠标 down/up）。
 - `hotkey` 模块：`RegisterHotKey` 注册全局控制热键（默认 `prev Ctrl+Alt+P`、`next Ctrl+Alt+N`、`direct 1..9 Ctrl+Alt+1..9` 前 3 个、`master Ctrl+Alt+M`、`emergency Ctrl+Alt+Shift+F12`），热键状态变化发到 `CONTROL_CHANNEL_CAPACITY` 高优先级通道（动作枚举建议 `HotkeyAction { PrevProfile, NextProfile, DirectProfile(usize), ToggleMaster, EmergencyStop }`）；冲突返回 `HOTKEY_CONFLICT` 并指出冲突组合。键盘热键绑定走 `WH_KEYBOARD_LL`（由引擎 `lookup_keyboard` 匹配）。
 - 单实例命名 Mutex 与“解除按键卡死”菜单动作支持函数。
+- **阶段 1 测试安全边界（重要）**：本机是用户正在使用的工作桌面，阶段 1 单元测试**严禁默认执行真实 `SendInput` 点击/键盘注入、真实安装全局钩子后触发宏、真实 `ShellExecuteW("runas")` 弹 UAC、或 `RegisterHotKey` 抢占用户正在使用的组合键**。钩子线程生命周期、`WinSendInputBackend`、`HotkeyManager` 等必须完整实现并通过编译与纯逻辑单测；涉及真实 OS 副作用的集成测试必须标 `#[ignore]`（附中文说明“需阶段 3 真机 UAT 手动运行”）或仅在独立特性/显式环境变量开启时运行。非侵入纯逻辑（如 `QpcClock` 单调递增、`is_elevated()` 返回布尔、`GetACP` 编码映射纯函数、吞键配对状态机、热键冲突计算、坐标换算、VK/Scan 转换纯函数）正常单测覆盖。
 
 ### 7.6 `profile-store`（Agent E）
 
@@ -344,11 +497,31 @@ const unlisten = await listenEvent(EVENT_NAMES.profileChanged, (p) => {
 - 原子写流程：序列化 → 写同目录 `config.json.tmp` → `File::sync_all()`（`FlushFileBuffers`）→ 已存在目标时先把旧目标有效副本复制到 `.bak` → `std::fs::rename(tmp, target)`（Windows `MoveFileExW(MOVEFILE_REPLACE_EXISTING)`，同目录同卷原子）→ 清理临时文件。若 `.bak` 更新策略需严格用 `ReplaceFileW`，可协调 `win-platform` 提供窄封装（不得让 `profile-store` 依赖 `windows` crate）。
 - 加载顺序：读 `config.json` → `ensure_supported_schema_version`（高版本报错/只读，**绝不覆盖**）→ serde 反序列化 `AppConfig` → 引用完整性处理（悬空 `macroId` 绑定按 PRD 12.1 禁用或移除并给 Warning 诊断，不得 panic；若需保持不破坏文件可内存禁用并 Warning，回写时先持久化干净副本需用户确认或默认配置保护——阶段 0 选定：内存中移除悬空绑定并给 Warning，持久化遵循正常原子保存流程，保留 `.bak` 与原文件备份不丢用户数据）→ `validate`。主文件失败时先把原损坏文件复制到 `config.corrupt.<ts>.json`（绝不直接覆盖），再尝试 `.bak`；`.bak` 成功则恢复并返回“已从备份恢复”诊断；两者皆失败返回默认新配置 + 明确诊断，损坏原文件已另存证据。
 - Schema 迁移器为纯函数 `migrate(value: serde_json::Value) -> Result<serde_json::Value, ApiError>`（当前仅 v1，写框架便于 V1.1 扩展，测试高版本拒绝）。
-- 配置包：导出 `ConfigBundle`（`core_types::ConfigBundle`），导入纯函数 `merge_bundle(config: &mut AppConfig, bundle: &ConfigBundle, resolution: &ImportResolutionDto) -> Result<ImportMergeSummary, ApiError>`（先在克隆的 `AppConfig` 上执行，校验通过后才交给原子保存落盘，实现内存与磁盘同事务生效；重复 ID 重映射时同步改写 `activeProfileId` 以外被导入方案引用的 `macroId` 映射；不覆盖现有同名方案，名称用 `unique_name` 追加序号；导入方案默认不改 `active_profile_id`）。
+- 配置包：导出 `ConfigBundle`（`core_types::ConfigBundle`，用 `ConfigBundle::new(macros, profiles, now_iso)` 构造并 `validate_header` 校验；导出不包含本机日志/临时状态），导入纯函数 `merge_bundle(config: &mut AppConfig, bundle: &ConfigBundle, resolution: &ImportResolutionDto) -> Result<ImportMergeSummary, ApiError>`：
+  - 先在 `config` 的**克隆副本**上执行，完成 `AppConfig::validate(true)`（或合并后非破坏性校验）全部通过后才把结果写回 `config`（保证失败时原 `config` 一个字节都不变）；`app-service` 再原子落盘并热更新内存路由，实现内存与磁盘同事务生效。
+  - `bundle.validate_header()` 失败（`BUNDLE_FORMAT_INVALID` / `BUNDLE_VERSION_UNSUPPORTED`）直接拒绝。
+  - 重复 ID 处理：`regenerate_ids == true`（默认）为每个导入宏生成新 UUID 并同步改写导入方案绑定里的 `macroId` / `onPressMacroId` / `onReleaseMacroId` 引用映射；若导入绑定引用了一个不在 `bundle.macros` 中的外部 `macroId`，且该 `macroId` 已存在于当前 `config.macros`（本机已有该宏），则保留引用（属 `resolvableExternalMacroRefs`）；若既不在包内也不在本机（`missingMacroRefs`），按引用完整性规则移除该绑定（`pressReleasePair` 两支全失则移除整条绑定）并在 `ImportMergeSummary` 记录 Warning 诊断，绝不留下悬空引用。
+  - 若 `regenerate_ids == false` 且某 `macroId` 与现有冲突：生成新 ID 避免覆盖现有宏本体（保守不覆盖用户已有宏）。
+  - 名称冲突用 `core_types::unique_name` 追加 ` (2)` 序号，不覆盖现有同名方案；导入方案 `order` 排在现有方案之后（`0..n-1` 保持现有顺序，新方案顺序递增）；新绑定生成新绑定 UUID。
+  - 导入方案默认**不修改** `config.active_profile_id`（仅当 `resolution.switch_to_imported_profile == true` 且确实有导入方案时，把 `config.active_profile_id` 改为首个导入方案的新 ID）；**不改变 `config.master_enabled`**，所有导入宏与方案都不自动运行。
+  - `ImportMergeSummary` 公开字段至少含：`pub imported_macro_ids: Vec<String>`、`pub imported_profile_ids: Vec<String>`、`pub imported_binding_count: u32`、`pub remapped_macro_count: u32`、`pub diagnostics: Vec<Diagnostic>`（`derive(Debug, Clone, PartialEq, Serialize, Deserialize)`）。
+- 供阶段 2 直接调用的存储门面（公开函数签名保持稳定，供 `app-service` 对接）：
+  - `pub fn load_from_dir(dir: &std::path::Path) -> Result<LoadOutcome, ApiError>` 与 `pub fn save_to_dir(dir: &std::path::Path, config: &AppConfig) -> Result<(), ApiError>`，以及基于默认 `%APPDATA%\MacroBridge` 的便捷封装（`app_data_dir() -> PathBuf`）。
+  - `pub struct LoadOutcome { pub config: AppConfig, pub diagnostics: Vec<Diagnostic>, pub recovered_from_backup: bool, pub read_only: bool }`（`derive(Debug, Clone)`）。
+  - `save_to_dir` **每次写入前都先读取磁盘上已存在的 `config.json`**：若存在且其 `schemaVersion > CURRENT_SCHEMA_VERSION`，立即返回 `Err(ApiError(code="CONFIG_VERSION_TOO_NEW"))` **绝不覆盖高版本文件**（即使调用方未检查 `read_only` 也安全）。
+  - 默认配置目录读写不写死真实 `%APPDATA%` 在单测中执行（单测全部传 `tempfile::tempdir()` 路径，绝不污染用户真实配置目录！）。
+- 预览 Token 缓存（PRD 20.2 要求测“预览 token 一致性”，放在本 crate 便于充分单测，`app-service` 直接持有并调用）：
+  - `pub struct ImportPreviewCache`：`pub fn new(capacity: usize, ttl: std::time::Duration) -> Self`（并提供 `Default`：容量 16、TTL 10 分钟）；内部 `Mutex` 保护。
+  - `pub fn insert(&self, bundle: ConfigBundle) -> String`：生成新 UUIDv4 token 存快照（超容量或清理过期项时淘汰最旧项）。
+  - `pub fn peek(&self, token: &str) -> Result<ConfigBundle, ApiError>`：只读获取快照（过期或不存在报 `IMPORT_PREVIEW_NOT_FOUND`）。
+  - `pub fn take(&self, token: &str) -> Result<ConfigBundle, ApiError>`：消费型取出（取出即删除，第二次用同 token 调用报 `IMPORT_PREVIEW_NOT_FOUND`，保证一次性提交）。
+  - 语义保证：预览后即便磁盘原文件被修改/删除，只要通过 `peek`/`take` 拿到缓存快照去 `merge_bundle`，导入的就是预览时的那份快照内容（配合 `app-service` 只传 `previewToken` 不重读文件满足 PRD 16.2 防替换攻击）。
 
 ### 7.7 `app-service` 与 `src-tauri`（阶段 2 集成 Agent）
 
 - `AdapterRegistry` 内置注册 `Arc<XmbcAdapter>`、`Arc<GhubLuaAdapter>`；`detect_source` 批量调 `detect` 并按 `core_types::choose_auto_adapter_id` 标记 `recommended`。
+- **`parse_source` 编排细则（ADR 0003）**：在工作线程闭包第一行创建 `CancelFlagGuard::new(options.request_id.clone())` → 按 4.1 规则选择适配器调用 `parse` → 若 `is_cancelled_outcome(&outcome)` 则返回 `Err(ApiError::from_diagnostics(outcome.diagnostics))`（`code = "REQUEST_CANCELLED"`）→ 否则对所有 `!cand.has_errors()` 的候选调用 `source_xmbc::export_xmbc(&cand.program)` 并用 `ExportPreviewStatus::from_export(&...)` 覆盖 `cand.xmbc_preview`（Lua 候选由此获得真实 XMBC 预览）→ 返回 `Ok(outcome)`。`cancel_request` 命令直接调用 `core_types::request_parse_cancel(&args.request_id)` 返回 `Ok(())`。
+- **`ProfilesStateDto` 构造统一入口**：`list_profiles`、`delete_profile`、`reorder_profiles` 以及任何需要返回 `ProfilesStateDto` 的地方，其 `master_enabled` **一律从引擎实时快照 `engine.runtime_stats().master_enabled`（经引擎线程同步查询/快照共享读取）填充**，与 `get_engine_status` 的 `masterEnabled` 完全一致，绝不读 `config.master_enabled` 字段填充。
 - 引擎线程宿主循环（`app-service` 内）：
   1. 拥有唯一 `EngineCore` 实例（其 `Box<dyn InputSink>` 为 `WinSendInputBackend` 或测试 Sink）。
   2. 每轮先 `try_recv` 排空**高优先级控制通道**（来自 `RegisterHotKey` 的 `HotkeyAction`、UI IPC 发送的 `EngineControlCommand`、托盘命令），逐个调用 `engine.handle_control`。
@@ -413,7 +586,7 @@ const unlisten = await listenEvent(EVENT_NAMES.profileChanged, (p) => {
    - `errorCodesContain`：要求这些 Error code 在 diagnostics 中出现。
 2. **`fixtures/ghub-lua/cases.json` → `GhubLuaFixtureCase`**：
    - `expectCandidates` 对 `outcome.candidates` 的 `candidateKey` 集合做**精确相等匹配**（数量相等、无多余候选、无缺失候选，遍历顺序按 `candidateKey` 排序后比较或按键查找）。对期望项逐字段断言非 `None` 项：`triggerMouseButton`（比对 `trigger_hint.mouse_button`）、`triggerEvent`（比对 `trigger_hint.event`）、`playbackMode`（比对 `default_binding_suggestion.mode`）、`suggestBlockOriginal`、`programIrSnapshot`（规则同 `irSnapshot`）、`irNodeTypesContain`（树中存在 `node.kind_str() == tag`）、`diagnosticCodesContain`（候选 `diagnostics` 中出现这些 code）、`warningsContain`、`expectErrorCodes`（候选 `diagnostics` 中含对应 `Severity::Error` code，即该候选 blocked）、`downgradeNotesContain`（候选 `downgrade_notes` 包含子串或精确匹配项）、`suggestedFixKindsContain`（候选 `diagnostics` 的 `suggested_fix.kind` 包含对应枚举值）。
-   - 含 `expectErrorCodes` 的 blocked 候选**默认校验不允许导入**：可顺带验证其 `has_errors()` 为 true。
+   - 含 `expectErrorCodes` 的 blocked 候选**默认校验不允许导入**：除验证 `has_errors()` 为 true 外，还应顺带断言其 `program` 为空 `sequence`（`root` 是 `sequence` 且 `steps.is_empty()`）且 `preview_steps.is_empty()`（ADR 0003），确保 Lua 适配器确实调用了 `mark_blocked()` 或等价逻辑。
    - `expectGlobalErrors`：这些 code 必须在 `outcome.diagnostics` 中以 `Severity::Error` 出现（分支级错误不放进这里，用 `expectErrorCodes`）。`expectSkippedBranches`：断言 `skipped_branches` 包含这些 `candidateKey`。
 3. **`fixtures/engine/scenarios.json` → `EngineScenario`**：见 7.4 节执行语义。Agent C 在 `engine` 测试中写循环读取该 JSON 调用 `run_fixture_scenario`，断言全部 Ok（失败打印 `id`）。
 4. **`fixtures/config/`**：
@@ -462,3 +635,5 @@ pnpm --dir apps/desktop build
 ```
 
 > 若 Agent 新增了 `core-types` 类型但未经审批直接跑 `pnpm api:check`，脚本会报错提示 `api.ts` 与 Rust 不一致——这正是阶段 0 设立的冻结保护机制（PRD 16.1 / 21.1）。
+
+**阶段 1 并行期间注意**：上面 `--all` / `--workspace` 命令**只供总指挥在阶段 0/2/3 统一执行**。阶段 1 各子 Agent 并行开发时严格使用 1.2 节规定的**包级命令**（`fmt -p <pkg>`、`clippy -p <pkg> --all-targets -- -D warnings`、`test -p <pkg>`）；前端 Agent F 跑 `pnpm --dir apps/desktop typecheck`、`lint`、`build`。

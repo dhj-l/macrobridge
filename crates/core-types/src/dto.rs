@@ -238,6 +238,8 @@ pub struct SaveCandidatesRequest {
 pub struct ProfilesStateDto {
     pub profiles: Vec<ProfileDto>,
     pub active_profile_id: String,
+    /// 引擎运行时 `master_enabled`（与 `get_engine_status` 的 `masterEnabled` 完全一致），
+    /// **不是**持久化的 `AppConfig.masterEnabled`（持久化偏好默认 true，而启动后运行时默认 false）。
     pub master_enabled: bool,
 }
 

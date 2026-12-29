@@ -86,6 +86,12 @@ pub fn display_key(key: &KeyRef) -> String {
     }
 }
 
+/// 发送元数据。键盘发送优先级（冻结契约 ADR 0003）：
+/// - 显式 `KeyRef::ScanCode`：**永远**按扫描码发送（`KEYEVENTF_SCANCODE` + `wScan = code` + `extended`
+///   决定是否加 `KEYEVENTF_EXTENDEDKEY`），**不受 `keyboard_mode` 为 `VirtualKey` 覆盖**。
+/// - `KeyRef::Named` / `KeyRef::VirtualKey`：按 `keyboard_mode` 发送：
+///   `VirtualKey` 模式用 VK（扩展键带 `KEYEVENTF_EXTENDEDKEY`）；`ScanCode` 模式优先用 `scan_code`，
+///   当 `scan_code == 0`（如 F13..F24、PAUSE、PRTSCN）时回退 VK 并记一次性 Warning。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct SendMeta {
@@ -171,6 +177,9 @@ impl Default for BackendCapabilities {
 }
 
 /// 模拟输入后端 Trait（PRD 14.1）。
+///
+/// 键盘优先级约束（实现者必须遵守，详见 `SendMeta`）：`KeyRef::ScanCode` 显式扫描码不受全局
+/// `keyboard_mode` 影响，始终按 `KEYEVENTF_SCANCODE` 发送并尊重其 `extended` 标志。
 pub trait InputSink: Send {
     fn send_batch(&mut self, actions: &[InputAction], meta: SendMeta) -> Result<(), BackendError>;
 

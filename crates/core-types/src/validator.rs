@@ -544,4 +544,44 @@ mod tests {
                 .is_err()
         );
     }
+
+    #[test]
+    fn scancode_1_to_255_passes_validator_without_named_table_hit() {
+        for code in [1u16, 0x76, 255] {
+            let p = ok_root(vec![
+                IrNode::KeyDown {
+                    key: KeyRef::scan_code(code, false),
+                },
+                IrNode::KeyUp {
+                    key: KeyRef::scan_code(code, true),
+                },
+            ]);
+            assert!(
+                ProgramValidator::validate(&p).is_ok(),
+                "code={code} 应通过校验"
+            );
+        }
+        for code in [0u16, 256] {
+            let p = ok_root(vec![IrNode::KeyTap {
+                key: KeyRef::scan_code(code, false),
+                hold_ms: Some(10),
+            }]);
+            assert!(
+                ProgramValidator::validate(&p).is_err(),
+                "code={code} 必须拒绝"
+            );
+        }
+        // PAUSE 与 PRTSCN 在 IR 中合法（VK 回退）
+        assert!(ProgramValidator::validate(&ok_root(vec![
+            IrNode::KeyTap {
+                key: key("PAUSE"),
+                hold_ms: Some(10),
+            },
+            IrNode::KeyTap {
+                key: key("PRTSCN"),
+                hold_ms: Some(10),
+            },
+        ]))
+        .is_ok());
+    }
 }
