@@ -1955,7 +1955,7 @@ export function createMockTransport(): IpcTransport {
         return structuredClone(state.config.settings);
       }
       case "restart_as_admin":
-        pushLog("info", "Mock 环境：真实环境将先安全停止宏与释放按键，再通过 UAC 启动管理员实例");
+        pushLog("info", "Mock 环境：真实环境将先通过 UAC 启动管理员实例，成功后再安全停宏释放按键并退出旧实例（取消 UAC 时旧实例继续运行）");
         return null;
       case "export_config_bundle": {
         const a = args as CommandArgs<"export_config_bundle">;

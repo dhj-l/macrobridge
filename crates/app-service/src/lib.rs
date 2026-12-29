@@ -1,6 +1,8 @@
-//! 对 Tauri 暴露的应用服务门面（阶段 2 由集成 Agent 实现编排逻辑）。
+//! 对 Tauri 暴露的应用服务门面（阶段 2 集成实现）。
 //!
-//! 阶段 0 提供数据目录解析等纯辅助函数；所有 Tauri command 仅做参数校验与 DTO 转换后调用本 crate。
+//! - 编排适配器解析与取消协议、宏库/方案/绑定事务持久化、配置包原子导入导出与预览 Token 缓存；
+//! - 独占引擎宿主 OS 线程驱动 `EngineCore`，桥接钩子队列与热键到高精度定时器唤醒；
+//! - 同步路由 `ArcSwap` 快照、日志环形缓冲与 200ms/50 条批量事件、5 事件节流推送与输入自检。
 
 #![forbid(unsafe_code)]
 #![cfg_attr(
@@ -9,6 +11,16 @@
 )]
 
 use std::path::PathBuf;
+
+mod adapter_registry;
+mod engine_host;
+mod live_test;
+mod logging;
+mod service;
+mod state;
+
+pub use service::{AppService, AppServiceOptions, SINGLE_INSTANCE_MUTEX_NAME};
+pub use state::{AppEvent, EventSink, NoopEventSink, NoopShellHooks, ShellHooks};
 
 /// 根据 `APPDATA` 环境变量解析 `%APPDATA%\MacroBridge` 路径（纯函数便于单测）。
 pub fn app_data_dir_from_env(appdata: Option<&str>) -> PathBuf {

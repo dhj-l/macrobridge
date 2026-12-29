@@ -207,6 +207,61 @@ fn register_entries_strict(entries: &[NamedEntry]) -> Result<Vec<i32>, ApiError>
     Ok(registered)
 }
 
+/// 纯函数：把急停热键排到最前，供启动容错优先注册急停热键（ADR 0004 阶段 2 真机冒烟改进）。
+fn emergency_first_order(entries: &[NamedEntry]) -> Vec<&NamedEntry> {
+    let mut out: Vec<&NamedEntry> = Vec::with_capacity(entries.len());
+    for e in entries.iter().filter(|e| e.0 == HOTKEY_ID_EMERGENCY) {
+        out.push(e);
+    }
+    for e in entries.iter().filter(|e| e.0 != HOTKEY_ID_EMERGENCY) {
+        out.push(e);
+    }
+    out
+}
+
+/// 启动容错注册：急停热键最优先且失败即报错；其余热键逐项尽力注册，被占用项记入 `skipped` 返回而不连带弄丢急停。
+fn register_entries_startup_resilient(
+    entries: &[NamedEntry],
+) -> Result<(Vec<i32>, Vec<String>), ApiError> {
+    let mut ok_ids = Vec::with_capacity(entries.len());
+    let mut skipped = Vec::new();
+    for (id, label, combo, _action) in emergency_first_order(entries) {
+        let is_emergency = *id == HOTKEY_ID_EMERGENCY;
+        let Some(lookup) = combo.lookup_key() else {
+            if is_emergency {
+                return Err(ApiError::new(
+                    codes::EMERGENCY_HOTKEY_REQUIRED,
+                    "急停热键无法解析出有效 VK，拒绝启动",
+                ));
+            }
+            skipped.push(format!("{label}（无法解析 VK）"));
+            continue;
+        };
+        let id_i32 = i32::try_from(*id).unwrap_or(0);
+        match win32::hotkey::register_hot_key(
+            id_i32,
+            combo_modifiers_mod_flags(combo),
+            u32::from(lookup.vk),
+        ) {
+            Ok(()) => ok_ids.push(id_i32),
+            Err(os_err) => {
+                if is_emergency {
+                    unregister_registered(&ok_ids);
+                    return Err(ApiError::new(
+                        codes::HOTKEY_CONFLICT,
+                        format!(
+                            "急停热键（{}）注册失败（Win32 错误码 {os_err}），请更换急停热键或关闭占用程序",
+                            combo.display_label()
+                        ),
+                    ));
+                }
+                skipped.push(format!("{label}（{}）", combo.display_label()));
+            }
+        }
+    }
+    Ok((ok_ids, skipped))
+}
+
 /// 回滚时尽力恢复旧的可用热键（逐项尝试，不因某一项仍被占用而放弃其余可用热键，尤其尽量保住急停）。
 fn register_entries_best_effort(entries: &[NamedEntry]) -> Vec<i32> {
     let mut ok_ids = Vec::with_capacity(entries.len());
@@ -260,6 +315,7 @@ fn drain_hotkey_commands(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn run_hotkey_message_pump(
     initial_hotkeys: HotkeySettings,
     action_tx: Sender<HotkeyAction>,
@@ -268,19 +324,34 @@ fn run_hotkey_message_pump(
     done_tx: mpsc::SyncSender<()>,
     alive: &AtomicBool,
     stop_requested: &AtomicBool,
+    skipped_labels: &std::sync::Arc<std::sync::Mutex<Vec<String>>>,
 ) {
     let tid = win32::msg::current_thread_id();
     // Win32 经典要求：调用 RegisterHotKey(None, ...) 前必须先通过 PeekMessage/GetMessage 创建本线程消息队列。
     win32::msg::force_create_message_queue();
 
-    let mut registered_ids = match register_entries_strict(&named_entries(&initial_hotkeys)) {
-        Ok(ids) => ids,
-        Err(err) => {
-            let _ = ready_tx.send(Err(err));
-            let _ = done_tx.send(());
-            return;
-        }
-    };
+    let (mut registered_ids, skipped) =
+        match register_entries_strict(&named_entries(&initial_hotkeys)) {
+            Ok(ids) => (ids, Vec::new()),
+            Err(strict_err) => {
+                match register_entries_startup_resilient(&named_entries(&initial_hotkeys)) {
+                    Ok(pair) => pair,
+                    Err(fatal) => {
+                        let final_err = if fatal.code == codes::HOTKEY_CONFLICT {
+                            fatal
+                        } else {
+                            strict_err
+                        };
+                        let _ = ready_tx.send(Err(final_err));
+                        let _ = done_tx.send(());
+                        return;
+                    }
+                }
+            }
+        };
+    if let Ok(mut guard) = skipped_labels.lock() {
+        *guard = skipped;
+    }
     let mut current_hotkeys = initial_hotkeys;
 
     alive.store(true, Ordering::Release);
@@ -337,6 +408,7 @@ pub struct GlobalHotkeyManager {
     done_rx: mpsc::Receiver<()>,
     alive: Arc<AtomicBool>,
     stop_requested: Arc<AtomicBool>,
+    skipped_labels: Arc<std::sync::Mutex<Vec<String>>>,
 }
 
 impl GlobalHotkeyManager {
@@ -367,6 +439,8 @@ impl GlobalHotkeyManager {
         let tid_slot = Arc::new(AtomicU64::new(0));
         let tid_slot_thread = Arc::clone(&tid_slot);
         let initial = hotkeys.clone();
+        let skipped_labels = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let skipped_thread = skipped_labels.clone();
 
         let join_handle = std::thread::Builder::new()
             .name("macrobridge-hotkeys".to_string())
@@ -382,6 +456,7 @@ impl GlobalHotkeyManager {
                     done_tx,
                     &alive_thread,
                     &stop_thread,
+                    &skipped_thread,
                 );
             })
             .map_err(|e| {
@@ -399,6 +474,7 @@ impl GlobalHotkeyManager {
                 done_rx,
                 alive,
                 stop_requested,
+                skipped_labels,
             }),
             Ok(Err(err)) => {
                 let _ = join_handle.join();
@@ -420,6 +496,14 @@ impl GlobalHotkeyManager {
 
     pub fn is_alive(&self) -> bool {
         self.alive.load(Ordering::Acquire)
+    }
+
+    /// 启动容错跳过的非急停热键列表（格式 `标签（组合）`）；急停热键只要成功注册绝不进入此列表。
+    pub fn skipped_hotkey_labels(&self) -> Vec<String> {
+        self.skipped_labels
+            .lock()
+            .map(|g| g.clone())
+            .unwrap_or_default()
     }
 
     /// 热更新全局控制热键：同步等待热键线程结果（最长 2s 防死等）。
@@ -457,7 +541,14 @@ impl GlobalHotkeyManager {
         let _ = win32::msg::post_thread_message(self.thread_id, WM_APP_HOTKEY_COMMAND, 0, 0);
 
         match reply_rx.recv_timeout(HOTKEY_UPDATE_TIMEOUT) {
-            Ok(result) => result,
+            Ok(result) => {
+                if result.is_ok() {
+                    if let Ok(mut guard) = self.skipped_labels.lock() {
+                        guard.clear();
+                    }
+                }
+                result
+            }
             Err(_) => Err(ApiError::new(
                 "HOTKEY_UPDATE_TIMEOUT",
                 "热键重注册请求响应超时（2 秒），请检查热键线程状态",
@@ -500,6 +591,16 @@ impl Drop for GlobalHotkeyManager {
 mod tests {
     use super::*;
     use core_types::KeyRef;
+
+    #[test]
+    fn emergency_first_order_puts_emergency_id_before_others() {
+        let hk = HotkeySettings::default();
+        let entries = named_entries(&hk);
+        let ordered = emergency_first_order(&entries);
+        assert_eq!(ordered.len(), entries.len());
+        assert_eq!(ordered[0].0, HOTKEY_ID_EMERGENCY);
+        assert_eq!(ordered[0].3, HotkeyAction::EmergencyStop);
+    }
 
     #[test]
     fn modifier_flags_include_norepeat_and_each_modifier_bit() {

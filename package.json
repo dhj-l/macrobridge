@@ -8,6 +8,7 @@
     "api:check": "node scripts/check-api-sync.mjs",
     "typecheck": "pnpm --dir apps/desktop typecheck",
     "lint": "pnpm --dir apps/desktop lint",
+    "test:ui": "pnpm --dir apps/desktop test:ui",
     "build": "pnpm --dir apps/desktop build",
     "test:rs": "cargo test --workspace",
     "clippy": "cargo clippy --workspace --all-targets -- -D warnings"

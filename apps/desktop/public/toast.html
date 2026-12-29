@@ -1,0 +1,53 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="UTF-8" />
+    <title>MacroBridge 提示</title>
+    <style>
+      html,
+      body {
+        margin: 0;
+        padding: 0;
+        height: 100%;
+        overflow: hidden;
+        background: transparent;
+        font-family: "Microsoft YaHei UI", "Segoe UI", system-ui, sans-serif;
+        user-select: none;
+      }
+      .box {
+        height: 100vh;
+        box-sizing: border-box;
+        display: flex;
+        align-items: center;
+        gap: 12px;
+        padding: 0 18px;
+        border-radius: 10px;
+        background: rgba(24, 28, 34, 0.94);
+        color: #f3f4f6;
+        border: 1px solid rgba(74, 222, 128, 0.45);
+        box-shadow: 0 6px 20px rgba(0, 0, 0, 0.35);
+      }
+      .dot {
+        width: 10px;
+        height: 10px;
+        border-radius: 999px;
+        background: #4ade80;
+        flex-shrink: 0;
+      }
+      #msg {
+        font-size: 14px;
+        line-height: 1.4;
+        overflow: hidden;
+        text-overflow: ellipsis;
+        white-space: nowrap;
+      }
+    </style>
+  </head>
+  <body>
+    <div class="box">
+      <span class="dot"></span>
+      <span id="msg"></span>
+    </div>
+    <script src="toast.js"></script>
+  </body>
+</html>
