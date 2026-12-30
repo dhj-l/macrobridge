@@ -1,4 +1,4 @@
-//! `AppService` 应用服务门面：实现全部命令（42 个冻结命令 + 阶段 2 增补 `set_key_flash_enabled`）对应的业务逻辑与后台线程生命周期管理。
+//! `AppService` 应用服务门面：实现全部命令（42 个冻结命令 + 阶段 2 增补 `set_key_flash_enabled`、`set_mouse_identification_mode`）对应的业务逻辑与后台线程生命周期管理。
 //!
 //! 本结构为纯服务层（不依赖 Tauri），`src-tauri` 的 command 仅做参数透传与 `spawn_blocking` 包装。
 
@@ -65,6 +65,8 @@ pub struct AppServiceOptions {
     pub shell_hooks: Arc<dyn ShellHooks>,
     /// 返回主窗口是否“可见且前台聚焦”（由壳层查询真实 HWND/窗口状态，测试注入可切换布尔）。
     pub main_window_foreground_check: Arc<dyn Fn() -> bool + Send + Sync>,
+    /// 覆盖 `EngineStatusDto.ui_access` 的真实令牌查询（仅测试/Mock 注入用；生产为 `None` 走 `has_ui_access()`）。
+    pub ui_access_override: Option<bool>,
 }
 
 impl AppServiceOptions {
@@ -83,6 +85,7 @@ impl AppServiceOptions {
             event_sink,
             shell_hooks,
             main_window_foreground_check,
+            ui_access_override: None,
         }
     }
 }
@@ -106,6 +109,8 @@ pub struct AppService {
     raw_hotkey_tx: Sender<HotkeyAction>,
     self_test_tx: Sender<HookEvent>,
     input_switches: Arc<InputEventSwitches>,
+    /// 方案页按键识别模式最后心跳时间（单调时钟，用于 20 秒超时自动关闭兜底）。
+    ident_heartbeat: Arc<Mutex<Instant>>,
     preview_cache: ImportPreviewCache,
     live_test: Arc<LiveTestShared>,
     sim_sessions: Arc<Mutex<Vec<(String, Instant)>>>,
@@ -124,14 +129,15 @@ fn lock_or_poison<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|p| p.into_inner())
 }
 
-/// 自检面板与鼠标按键位置高亮共享的钩子离散事件开关（两者标志完全独立，钩子侧始终按并集开启）。
+/// 自检面板、鼠标按键位置高亮与方案页按键识别模式共享的钩子离散事件开关（三者标志完全独立，钩子侧按并集开启）。
 ///
-/// `sync_lock` 保证“更新标志 → 计算并集 → 同步 `hook.set_self_test_enabled`”两步原子执行，
-/// 避免两个命令并发时一个刚算出 `true` 另一个随后写入 `false` 的竞态。
+/// `sync_lock` 保证“更新标志 → 计算并集/识别标志 → 同步 `hook.set_self_test_enabled` 与
+/// `hook.set_mouse_identification_enabled`”原子执行，避免多个命令并发时互相覆盖的竞态。
 #[derive(Default)]
 pub(crate) struct InputEventSwitches {
     panel_active: AtomicBool,
     key_flash_active: AtomicBool,
+    identification_active: AtomicBool,
     sync_lock: Mutex<()>,
 }
 
@@ -140,19 +146,21 @@ impl InputEventSwitches {
         Self::default()
     }
 
-    /// 在临界区内先执行 `mutate` 更新标志，再把两者并集交给 `sync` 同步到钩子句柄。
+    /// 在临界区内先执行 `mutate` 更新标志，再把（自检/高亮并集，识别模式标志）交给 `sync` 同步到钩子句柄。
     fn apply<M, S>(&self, mutate: M, sync: S)
     where
         M: FnOnce(&Self),
-        S: FnOnce(bool),
+        S: FnOnce(bool, bool),
     {
         let _guard = lock_or_poison(&self.sync_lock);
         mutate(self);
-        sync(self.union_unlocked());
+        sync(self.union_unlocked(), self.identification_active());
     }
 
     fn union_unlocked(&self) -> bool {
-        self.panel_active.load(Ordering::Relaxed) || self.key_flash_active.load(Ordering::Relaxed)
+        self.panel_active.load(Ordering::Relaxed)
+            || self.key_flash_active.load(Ordering::Relaxed)
+            || self.identification_active.load(Ordering::Relaxed)
     }
 
     fn panel_active(&self) -> bool {
@@ -163,10 +171,95 @@ impl InputEventSwitches {
         self.key_flash_active.load(Ordering::Relaxed)
     }
 
-    /// 钩子离散事件通道当前是否应开启（自检面板或按键高亮任一开启即开启）。
+    fn identification_active(&self) -> bool {
+        self.identification_active.load(Ordering::Relaxed)
+    }
+
+    /// 钩子离散事件通道当前是否应开启（自检面板、按键高亮或按键识别模式任一开启即开启）。
     fn hook_enabled(&self) -> bool {
         self.union_unlocked()
     }
+}
+
+/// 按键识别模式心跳超时阈值：超过 20 秒未续期自动关闭并恢复鼠标默认行为。
+pub(crate) const IDENTIFICATION_HEARTBEAT_TIMEOUT: Duration = Duration::from_secs(20);
+
+/// 纯时间判定：识别模式开启且距上次心跳超过 20 秒即超时。
+pub(crate) fn identification_heartbeat_expired(
+    active: bool,
+    last_heartbeat: Instant,
+    now: Instant,
+) -> bool {
+    active && now.saturating_duration_since(last_heartbeat) > IDENTIFICATION_HEARTBEAT_TIMEOUT
+}
+
+/// 在 `input_switches.sync_lock` 内同步两个钩子原子布尔（锁顺序固定：先 `sync_lock`，后 `hook_handle`）。
+pub(crate) fn sync_hook_switches(
+    hook_handle: &Mutex<Option<HookHandle>>,
+    union_self_test: bool,
+    identification_active: bool,
+) {
+    let guard = lock_or_poison(hook_handle);
+    if let Some(h) = guard.as_ref() {
+        h.set_self_test_enabled(union_self_test);
+        h.set_mouse_identification_enabled(identification_active);
+    }
+}
+
+/// 无条件立即关闭识别模式（同步钩子两个原子布尔并 `clear_suppression()`），供急停/切方案/总开关/热键/退出等路径共用。
+pub(crate) fn disable_identification_now(
+    switches: &InputEventSwitches,
+    hook_handle: &Mutex<Option<HookHandle>>,
+    log_hub: &LogHub,
+    reason: &str,
+) {
+    let mut was_active = false;
+    switches.apply(
+        |s| {
+            was_active = s.identification_active.swap(false, Ordering::Relaxed);
+        },
+        |union, ident| sync_hook_switches(hook_handle, union, ident),
+    );
+    {
+        let guard = lock_or_poison(hook_handle);
+        if let Some(h) = guard.as_ref() {
+            h.clear_suppression();
+        }
+    }
+    if was_active {
+        log_hub.info(format!(
+            "已自动关闭鼠标按键识别模式（{reason}），已恢复鼠标默认行为"
+        ));
+    }
+}
+
+/// 心跳超时兜底（监控线程每 2 秒调用一次）：超时则关闭识别标志、同步钩子、清空吞键掩码并写一条 Warning 日志。
+pub(crate) fn enforce_identification_timeout(
+    switches: &InputEventSwitches,
+    last_heartbeat: &Mutex<Instant>,
+    hook_handle: &Mutex<Option<HookHandle>>,
+    log_hub: &LogHub,
+    now: Instant,
+) -> bool {
+    let last = *lock_or_poison(last_heartbeat);
+    if !identification_heartbeat_expired(switches.identification_active(), last, now) {
+        return false;
+    }
+    switches.apply(
+        |s| s.identification_active.store(false, Ordering::Relaxed),
+        |union, ident| sync_hook_switches(hook_handle, union, ident),
+    );
+    {
+        let guard = lock_or_poison(hook_handle);
+        if let Some(h) = guard.as_ref() {
+            h.clear_suppression();
+        }
+    }
+    log_hub.warn(
+        Some("MOUSE_IDENTIFICATION_TIMEOUT"),
+        "鼠标按键识别模式超过 20 秒未收到心跳续期，已自动关闭并恢复鼠标默认行为",
+    );
+    true
 }
 
 /// 仅当热键集合真的发生变化时才调用 OS 热键重注册；未变化时直接跳过，返回是否触发了重注册。
@@ -337,13 +430,17 @@ impl AppService {
             self_injected_filtered_count: 0,
         };
         let is_admin = win_platform::permissions::is_elevated();
+        let ui_access = options
+            .ui_access_override
+            .unwrap_or_else(win_platform::permissions::has_ui_access);
         let hook_status = if options.enable_os_hooks {
             HookStatus::Reconnecting
         } else {
             HookStatus::Normal
         };
-        let initial_status =
+        let mut initial_status =
             EngineStatusDto::from_runtime(&initial_stats, hook_status, is_admin, None);
+        initial_status.ui_access = ui_access;
         let status_arcswap = Arc::new(ArcSwap::from(Arc::new(initial_status)));
         let tasks_arcswap: Arc<ArcSwap<Vec<RunningTaskDto>>> =
             Arc::new(ArcSwap::from(Arc::new(Vec::new())));
@@ -357,6 +454,7 @@ impl AppService {
         let queues = create_hook_event_queues();
         let (self_test_tx, self_test_rx) = crossbeam_channel::bounded::<HookEvent>(1_024);
         let input_switches = Arc::new(InputEventSwitches::new());
+        let ident_heartbeat = Arc::new(Mutex::new(Instant::now()));
         let hook_senders = HookSenderSet::new(
             queues.normal_tx.clone(),
             queues.release_tx.clone(),
@@ -462,7 +560,9 @@ impl AppService {
             timer: timer.clone(),
             hook_handle: hook_handle.clone(),
             hook_status_code: hook_status_code.clone(),
+            input_switches: input_switches.clone(),
             is_admin,
+            ui_access,
             win_sink,
             live_test: live_test.clone(),
             log_hub: log_hub.clone(),
@@ -531,6 +631,7 @@ impl AppService {
                 hook_senders.clone(),
                 routing_arcswap.clone(),
                 input_switches.clone(),
+                ident_heartbeat.clone(),
                 hook_status_code.clone(),
                 timer.clone(),
                 monitor_stop_rx,
@@ -558,6 +659,7 @@ impl AppService {
             raw_hotkey_tx,
             self_test_tx,
             input_switches,
+            ident_heartbeat,
             preview_cache: ImportPreviewCache::default(),
             live_test,
             sim_sessions: Arc::new(Mutex::new(Vec::new())),
@@ -625,6 +727,7 @@ impl AppService {
             true,
         );
         self.live_test.mark_shutdown();
+        self.force_disable_mouse_identification("退出流程");
 
         // 2. 置停机标志并唤醒所有挂起中的线程。
         self.shutdown.store(true, Ordering::Release);
@@ -1546,6 +1649,7 @@ impl AppService {
             true,
         )?;
         self.persist_runtime_flag_best_effort(|c| c.active_profile_id = id.to_string());
+        self.force_disable_mouse_identification("切换方案");
         self.clear_hook_suppression();
         Ok(status)
     }
@@ -1583,6 +1687,7 @@ impl AppService {
             true,
         )?;
         self.persist_runtime_flag_best_effort(|c| c.master_enabled = enabled);
+        self.force_disable_mouse_identification("切换总开关");
         self.clear_hook_suppression();
         Ok(status)
     }
@@ -1596,6 +1701,7 @@ impl AppService {
         )?;
         self.live_test.cancel_active("急停取消了真实测试");
         self.persist_runtime_flag_best_effort(|c| c.master_enabled = false);
+        self.force_disable_mouse_identification("急停");
         self.clear_hook_suppression();
         Ok(status)
     }
@@ -2015,17 +2121,14 @@ impl AppService {
         Ok(())
     }
 
-    /// 在 `input_switches` 临界区内把并集目标同步到当前钩子句柄（锁顺序固定：先 switches，后 hook_handle）。
-    fn apply_hook_self_test_enabled(&self, enabled: bool) {
-        let hook = lock_or_poison(&self.hook_handle);
-        if let Some(h) = hook.as_ref() {
-            h.set_self_test_enabled(enabled);
-        }
+    /// 在 `input_switches` 临界区内把并集与识别标志同步到当前钩子句柄（锁顺序固定：先 switches，后 hook_handle）。
+    fn apply_hook_switches(&self, self_test_enabled: bool, identification_active: bool) {
+        sync_hook_switches(&self.hook_handle, self_test_enabled, identification_active);
     }
 
     fn update_input_switches<M: FnOnce(&InputEventSwitches)>(&self, mutate: M) {
-        self.input_switches.apply(mutate, |target| {
-            self.apply_hook_self_test_enabled(target);
+        self.input_switches.apply(mutate, |union, ident| {
+            self.apply_hook_switches(union, ident)
         });
     }
 
@@ -2066,7 +2169,7 @@ impl AppService {
                 changed = s.key_flash_active.load(Ordering::Relaxed) != enabled;
                 s.key_flash_active.store(enabled, Ordering::Relaxed);
             },
-            |target| self.apply_hook_self_test_enabled(target),
+            |union, ident| self.apply_hook_switches(union, ident),
         );
         if changed {
             if enabled {
@@ -2077,6 +2180,69 @@ impl AppService {
             }
         }
         Ok(())
+    }
+
+    /// 方案页「按键识别模式」开关（幂等，第 44 个命令）：
+    /// 开启时右键/中键/X1/X2 只高亮识别，屏蔽系统默认行为且不投递引擎（绝不触发宏）；左键永不屏蔽。
+    /// 每次 `enabled=true` 调用都刷新心跳（兼作 5 秒续期）；绝不发引擎控制命令或阻塞等待引擎线程。
+    pub fn set_mouse_identification_mode(&self, enabled: bool) -> Result<(), ApiError> {
+        if enabled {
+            *lock_or_poison(&self.ident_heartbeat) = Instant::now();
+        }
+        let mut changed = false;
+        self.input_switches.apply(
+            |s| {
+                changed = s.identification_active.load(Ordering::Relaxed) != enabled;
+                s.identification_active.store(enabled, Ordering::Relaxed);
+            },
+            |union, ident| self.apply_hook_switches(union, ident),
+        );
+        if changed {
+            if enabled {
+                self.log_hub.info(
+                    "已开启鼠标按键识别模式（右键/中键/X1/X2 仅高亮识别：屏蔽系统默认行为且不触发宏，左键保持正常）",
+                );
+            } else {
+                self.log_hub
+                    .info("已关闭鼠标按键识别模式，已恢复鼠标默认行为");
+            }
+        }
+        if !enabled {
+            // 显式关闭：无条件清空吞键/识别掩码，保证物理 Up 全部放行给系统。
+            self.clear_hook_suppression();
+        }
+        Ok(())
+    }
+
+    /// 当前是否处于鼠标按键识别模式（供壳层/测试查询）。
+    pub fn mouse_identification_active(&self) -> bool {
+        self.input_switches.identification_active()
+    }
+
+    /// 最近一次识别模式心跳时间（单调时钟；测试可基于它注入未来时间点验证 20 秒超时，无需真 sleep）。
+    pub fn mouse_identification_heartbeat(&self) -> Instant {
+        *lock_or_poison(&self.ident_heartbeat)
+    }
+
+    /// 在指定单调时间点执行一次心跳超时检查（监控线程每 2 秒用 `Instant::now()` 调用；返回是否触发自动关闭）。
+    pub fn enforce_mouse_identification_timeout_at(&self, now: Instant) -> bool {
+        enforce_identification_timeout(
+            &self.input_switches,
+            &self.ident_heartbeat,
+            &self.hook_handle,
+            &self.log_hub,
+            now,
+        )
+    }
+
+    /// 急停/切方案/总开关/退出/隐藏到托盘等路径无条件强制关闭识别模式并清空吞键掩码（幂等、不重复刷日志）。
+    fn force_disable_mouse_identification(&self, reason: &str) {
+        disable_identification_now(
+            &self.input_switches,
+            &self.hook_handle,
+            &self.log_hub,
+            reason,
+        );
     }
 
     pub fn test_simulate_mouse_action(&self, button_number: u8) -> Result<(), ApiError> {
@@ -2584,6 +2750,7 @@ fn spawn_hook_monitor(
     senders: HookSenderSet,
     routing: Arc<ArcSwap<RuntimeRoutingTable>>,
     input_switches: Arc<InputEventSwitches>,
+    ident_heartbeat: Arc<Mutex<Instant>>,
     hook_status_code: Arc<AtomicU8>,
     timer: Arc<HighResWaitTimer>,
     stop_rx: Receiver<()>,
@@ -2603,6 +2770,14 @@ fn spawn_hook_monitor(
                 if shutdown.load(Ordering::Acquire) {
                     break;
                 }
+                // 方案页按键识别模式心跳超时兜底：超过 20 秒未续期自动关闭并恢复鼠标默认行为。
+                enforce_identification_timeout(
+                    &input_switches,
+                    &ident_heartbeat,
+                    &hook_handle,
+                    &log_hub,
+                    Instant::now(),
+                );
                 let alive = {
                     let guard = lock_or_poison(&hook_handle);
                     guard.as_ref().map(|h| h.is_alive()).unwrap_or(false)
@@ -2616,18 +2791,19 @@ fn spawn_hook_monitor(
                     continue;
                 }
 
-                // 移除已失效句柄并尝试重新安装；重装后按“自检面板 || 按键高亮”并集恢复离散事件开关。
+                // 移除已失效句柄并尝试重新安装；重装后按“自检面板 || 按键高亮 || 识别模式”恢复离散事件与识别标志。
                 if let Some(old) = lock_or_poison(&hook_handle).take() {
                     old.stop();
                 }
                 match HookHandle::start(routing.clone(), senders.clone()) {
                     Ok(new_h) => {
-                        // 在 switches 临界区内设置并集并替换句柄（锁顺序：switches → hook_handle），
-                        // 确保重连后若“鼠标按键位置指示”仍开着，高亮能自动继续工作。
+                        // 在 switches 临界区内设置并集与识别标志并替换句柄（锁顺序：switches → hook_handle），
+                        // 确保重连后若“鼠标按键位置指示/按键识别模式”仍开着，高亮与屏蔽能自动继续工作。
                         input_switches.apply(
                             |_| {},
-                            |target| {
-                                new_h.set_self_test_enabled(target);
+                            |union, ident| {
+                                new_h.set_self_test_enabled(union);
+                                new_h.set_mouse_identification_enabled(ident);
                                 lock_or_poison(&hook_handle).replace(new_h);
                             },
                         );
@@ -2697,42 +2873,93 @@ mod tests {
     }
 
     #[test]
-    fn input_event_switches_keep_panel_and_key_flash_independent_and_sync_union() {
+    fn input_event_switches_keep_three_flags_independent_and_sync_union_and_ident() {
         let switches = InputEventSwitches::new();
         let targets = std::cell::RefCell::new(Vec::new());
         let set_panel = |on: bool| {
             switches.apply(
                 |s| s.panel_active.store(on, Ordering::Relaxed),
-                |target| targets.borrow_mut().push(target),
+                |union, ident| targets.borrow_mut().push((union, ident)),
             );
         };
         let set_flash = |on: bool| {
             switches.apply(
                 |s| s.key_flash_active.store(on, Ordering::Relaxed),
-                |target| targets.borrow_mut().push(target),
+                |union, ident| targets.borrow_mut().push((union, ident)),
+            );
+        };
+        let set_ident = |on: bool| {
+            switches.apply(
+                |s| s.identification_active.store(on, Ordering::Relaxed),
+                |union, ident| targets.borrow_mut().push((union, ident)),
             );
         };
 
         set_panel(true);
         assert!(switches.panel_active() && !switches.key_flash_active());
         set_flash(true);
-        assert!(switches.panel_active() && switches.key_flash_active());
         set_panel(false);
-        assert!(!switches.panel_active() && switches.key_flash_active());
+        // 仅识别模式开启时，钩子离散事件并集也必须为 true（识别事件只走 self_test_tx）。
+        set_ident(true);
+        assert!(switches.identification_active() && switches.hook_enabled());
         set_flash(false);
-        assert!(!switches.panel_active() && !switches.key_flash_active());
+        assert!(
+            !switches.panel_active()
+                && !switches.key_flash_active()
+                && switches.identification_active()
+        );
+        assert!(
+            switches.hook_enabled(),
+            "识别模式开启时钩子自检通道仍须开启"
+        );
+        set_ident(false);
+        assert!(!switches.hook_enabled());
         set_flash(true);
         set_panel(true);
-        set_flash(false);
-        assert!(switches.panel_active() && !switches.key_flash_active());
-        set_panel(false);
+        set_ident(true);
+        assert!(switches.hook_enabled());
 
         assert_eq!(
             *targets.borrow(),
-            vec![true, true, true, false, true, true, true, false],
-            "钩子侧 set_self_test_enabled 目标必须始终是面板自检与按键高亮的并集"
+            vec![
+                (true, false),
+                (true, false),
+                (true, false),
+                (true, true),
+                (true, true),
+                (false, false),
+                (true, false),
+                (true, false),
+                (true, true),
+            ],
+            "每次变更都须在同一临界区内同步（自检/高亮/识别并集, 识别标志）"
         );
+        set_flash(false);
+        set_panel(false);
+        set_ident(false);
         assert!(!switches.hook_enabled());
+        assert!(!switches.identification_active());
+    }
+
+    #[test]
+    fn identification_heartbeat_expires_only_after_20_seconds() {
+        let base = Instant::now();
+        assert!(!identification_heartbeat_expired(
+            false,
+            base,
+            base + Duration::from_secs(100)
+        ));
+        assert!(!identification_heartbeat_expired(
+            true,
+            base,
+            base + Duration::from_secs(20)
+        ));
+        assert!(identification_heartbeat_expired(
+            true,
+            base,
+            base + Duration::from_secs(20) + Duration::from_millis(1)
+        ));
+        assert!(!identification_heartbeat_expired(true, base, base));
     }
 
     #[test]

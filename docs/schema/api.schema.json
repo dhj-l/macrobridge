@@ -850,6 +850,22 @@
           ],
           "type": "object"
         },
+        "set_mouse_identification_mode": {
+          "additionalProperties": false,
+          "properties": {
+            "args": {
+              "$ref": "#/definitions/SetMouseIdentificationModeArgs"
+            },
+            "result": {
+              "type": "null"
+            }
+          },
+          "required": [
+            "args",
+            "result"
+          ],
+          "type": "object"
+        },
         "start_input_self_test": {
           "additionalProperties": false,
           "properties": {
@@ -1038,7 +1054,8 @@
         "stop_input_self_test",
         "test_simulate_mouse_action",
         "cancel_request",
-        "set_key_flash_enabled"
+        "set_key_flash_enabled",
+        "set_mouse_identification_mode"
       ],
       "type": "object"
     },
@@ -1413,6 +1430,11 @@
           "format": "uint64",
           "minimum": 0,
           "type": "integer"
+        },
+        "uiAccess": {
+          "default": false,
+          "description": "当前进程是否真正持有 Windows `UIAccess` 特权（`TokenUIAccess` 非 0；阶段 2 追加字段，默认 false）。",
+          "type": "boolean"
         }
       },
       "required": [
@@ -3400,6 +3422,19 @@
     },
     "SetMasterEnabledArgs": {
       "additionalProperties": false,
+      "properties": {
+        "enabled": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "enabled"
+      ],
+      "type": "object"
+    },
+    "SetMouseIdentificationModeArgs": {
+      "additionalProperties": false,
+      "description": "方案页「按键识别模式」：开启后仅识别右键/中键/X1/X2 并高亮，屏蔽系统默认行为且不触发宏（幂等，兼作心跳续期）。",
       "properties": {
         "enabled": {
           "type": "boolean"

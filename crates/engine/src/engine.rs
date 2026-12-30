@@ -1303,6 +1303,13 @@ impl MacroEngine for EngineCore {
                 let ptk = PhysicalTriggerKey::Key { vk };
                 // PRD 12.4：物理 Release 在总开关关闭/急停状态下也必须清理物理快照与屏障。
                 self.release_barrier.remove(&ptk);
+                if event.is_injected()
+                    && (self.settings.ignore_third_party_injected_triggers
+                        || self.routing.ignore_third_party_injected_triggers)
+                {
+                    // 第三方注入过滤对称性：忽略第三方注入触发时，其假松开不得打断物理按住的 holdRepeat/成对宏。
+                    return;
+                }
                 self.handle_hold_release_for_trigger(&ptk, out);
                 self.start_pair_release_for_trigger(&ptk, out);
             }
@@ -1341,6 +1348,13 @@ impl MacroEngine for EngineCore {
                 self.physically_pressed_mouse.remove(&button);
                 let ptk = PhysicalTriggerKey::Mouse { button };
                 self.release_barrier.remove(&ptk);
+                if event.is_injected()
+                    && (self.settings.ignore_third_party_injected_triggers
+                        || self.routing.ignore_third_party_injected_triggers)
+                {
+                    // 第三方注入过滤对称性：忽略第三方注入触发时，其假松开不得打断物理按住的 holdRepeat/成对宏。
+                    return;
+                }
                 self.handle_hold_release_for_trigger(&ptk, out);
                 self.start_pair_release_for_trigger(&ptk, out);
             }

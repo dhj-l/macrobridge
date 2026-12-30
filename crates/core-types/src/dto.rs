@@ -282,6 +282,9 @@ pub struct EngineStatusDto {
     pub profile_generation: u64,
     pub hook_status: HookStatus,
     pub is_admin: bool,
+    /// 当前进程是否真正持有 Windows `UIAccess` 特权（`TokenUIAccess` 非 0；阶段 2 追加字段，默认 false）。
+    #[serde(default)]
+    pub ui_access: bool,
     pub active_task_count: u32,
     pub max_concurrent_tasks: u32,
     pub today_trigger_count: u64,
@@ -311,6 +314,7 @@ impl EngineStatusDto {
             profile_generation: stats.profile_generation,
             hook_status,
             is_admin,
+            ui_access: false,
             active_task_count: stats.active_task_count,
             max_concurrent_tasks: stats.max_concurrent_tasks,
             today_trigger_count: stats.today_trigger_count,

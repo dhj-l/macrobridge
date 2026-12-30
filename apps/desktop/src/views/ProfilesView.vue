@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed, nextTick, onBeforeUnmount, onMounted, reactive, ref } from "vue";
-import { useRouter } from "vue-router";
+import { onBeforeRouteLeave, useRouter } from "vue-router";
 import {
   NAlert,
   NButton,
@@ -16,6 +16,7 @@ import {
 import { invokeCommand, toApiError, type Binding, type HotkeyCombo, type PhysicalMouseButton, type Profile, type TriggerSpec } from "../api";
 import { useEngineStore } from "../stores/engine";
 import { triggerEquivalenceKey } from "../utils/bindingRules";
+import { attachContextMenuGuard } from "../utils/mouseIdentification";
 import {
   PLAYBACK_MODE_LABELS,
   hotkeyComboLabel,
@@ -153,7 +154,34 @@ async function onIndicatorConfigure(button: PhysicalMouseButton): Promise<void> 
   openSlotEditor(button);
 }
 
+// ===== 方案配置页按键识别模式：根容器 contextmenu 兜底拦截 + 路由离开/卸载强制关闭 =====
+const pageRootEl = ref<HTMLElement | null>(null);
+const identActive = ref(false);
+let disposeContextMenuGuard: (() => void) | null = null;
+
+function onIdentModeChange(active: boolean): void {
+  identActive.value = active;
+}
+
+async function forceStopIdentification(): Promise<void> {
+  identActive.value = false;
+  try {
+    await invokeCommand("set_mouse_identification_mode", { enabled: false });
+  } catch {
+    // 离开页面/卸载时尽力而为：后端重复关闭幂等，失败不打断导航
+  }
+}
+
+onBeforeRouteLeave(() => {
+  identActive.value = false;
+  void forceStopIdentification();
+  return true;
+});
+
 onBeforeUnmount(() => {
+  disposeContextMenuGuard?.();
+  disposeContextMenuGuard = null;
+  void forceStopIdentification();
   for (const timer of slotFlashTimers.values()) clearTimeout(timer);
   slotFlashTimers.clear();
   slotCardRefs.clear();
@@ -176,6 +204,9 @@ function selectProfile(p: Profile) {
 }
 
 onMounted(async () => {
+  if (pageRootEl.value) {
+    disposeContextMenuGuard = attachContextMenuGuard(pageRootEl.value, () => identActive.value);
+  }
   if (!engineStore.initialized && !engineStore.initializing) {
     await engineStore.init();
   }
@@ -395,7 +426,7 @@ function onKeyboardCaptured(combo: HotkeyCombo | null) {
 </script>
 
 <template>
-  <div>
+  <div ref="pageRootEl" class="profiles-page">
     <div class="page-header">
       <div>
         <h1 class="page-title">方案配置</h1>
@@ -576,6 +607,7 @@ function onKeyboardCaptured(combo: HotkeyCombo | null) {
             :macros="engineStore.macros"
             @configure="onIndicatorConfigure"
             @flash-card="onIndicatorFlash"
+            @ident-mode="onIdentModeChange"
           />
           <div class="slot-grid">
             <MouseSlotCard

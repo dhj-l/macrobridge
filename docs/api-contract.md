@@ -104,9 +104,9 @@
 
 ---
 
-## 4. Tauri Command 清单（42 个冻结 + 阶段 2 增补 `set_key_flash_enabled`，共 43 个）
+## 4. Tauri Command 清单（42 个冻结 + 阶段 2 增补 `set_key_flash_enabled`、`set_mouse_identification_mode`，共 44 个）
 
-> 说明：阶段 2 增补 1 个幂等命令 `set_key_flash_enabled`（鼠标按键位置实时高亮开关），仅新增命令常量/入参类型，不改动原有 42 个命令签名与结构体字段；其余 42 个命令保持冻结不变。
+> 说明：阶段 2 增补 2 个幂等命令 `set_key_flash_enabled`（鼠标按键位置实时高亮开关）与 `set_mouse_identification_mode`（方案页按键识别模式开关）；`EngineStatusDto` 追加 `uiAccess: boolean`（默认 false，真实 `TokenUIAccess` 检测值）。其余 42 个命令签名保持冻结不变。
 
 以下参数键名与 `src/types/api.ts` 的 `CommandContractMap` 一一对应（`api.ts` 为准）。
 
@@ -153,7 +153,7 @@
 
 | Command | `args` 键名与类型 | 返回 | 规则 |
 |---|---|---|---|
-| `get_engine_status` | `{}` | `EngineStatusDto` | 顶栏徽章完整数据（钩子状态、是否管理员、急停、运行态、限流统计等） |
+| `get_engine_status` | `{}` | `EngineStatusDto` | 顶栏徽章完整数据（钩子状态、是否管理员、`uiAccess` 真实 UIAccess 令牌状态、急停、运行态、限流统计等） |
 | `list_running_tasks` | `{}` | `RunningTaskDto[]` | 当前活动任务/会话快照，前端轮询或结合 `engine://tasks-changed` |
 | `stop_task` | `{ taskId: string }` | `null` | 取消指定任务并释放其账本持有输入（幂等：不存在也返回成功） |
 | `dry_run_macro` | `{ id: string, skipDelays?: boolean }`（`skipDelays` 默认 `true`） | `DryRunTraceDto` | 在 `engine` 纯 DryRun 推演器运行（不触真实 `SendInput`），`actions` 最多 `MAX_DRY_RUN_TRACE_ITEMS = 10000` 条，超出 `truncated=true` 且 `actionCount` 记录真实动作计数 |
@@ -177,6 +177,7 @@
 | `test_simulate_mouse_action` | `{ buttonNumber: number }` | `null` | **仅自检会话处于开启状态且主窗口前台可见时允许**，否则返回 `CONFIG_SCHEMA_INVALID`（说明需先开启自检）。`buttonNumber` 为 **G HUB 动作编号 1..=5**（经 `ghubActionButtonMap` 映射），模拟一次 `PressAndRelease` 单击（含 `clickHoldMs` 间隔后松开，绝不只按不放） |
 | `cancel_request`（PRD 16.1 明确提及） | `{ requestId: string }` | `null` | 置取消标记（幂等） |
 | `set_key_flash_enabled`（阶段 2 增补） | `{ enabled: boolean }` | `null` | 幂等开启/关闭 `engine://key-flash` 鼠标按键位置高亮推送（旁路观察）：只切换独立 `key_flash_active` 标志并按并集同步钩子离散事件开关；绝不改 `self_test_active`、不取消自检模拟会话、不发引擎控制命令、不动宏总开关、不写配置持久化；仅状态变化时记一条 Info 日志 |
+| `set_mouse_identification_mode`（阶段 2 增补，第 44 个命令） | `{ enabled: boolean }` | `null` | 方案页「按键识别模式」：开启后右键 / 中键 / X1 / X2 只识别并高亮（`engine://key-flash`），屏蔽系统默认行为且不投递引擎（绝不触发宏），左键永不屏蔽。切换独立 `identification_active` 标志并在同一 `sync_lock` 内同步 `hook.set_self_test_enabled(panel \|\| flash \|\| ident)` 与 `hook.set_mouse_identification_enabled(ident)`；`enabled=true` 每次调用刷新心跳（前端每 5 秒续期，后端监控线程超过 20 秒自动关闭并写 Warning 日志）；`enabled=false`、急停、`set_master_enabled`、方案切换成功、隐藏托盘/退出均强制关闭并 `clear_suppression()`；绝不阻塞等待引擎线程，仅状态翻转时写一条 Info 日志 |
 
 ---
 
@@ -487,7 +488,7 @@ const unlisten = await listenEvent(EVENT_NAMES.profileChanged, (p) => {
 - `clock::QpcClock`：实现 `core_types::Clock`（`QueryPerformanceCounter`/`Frequency` 单调微秒，启动时缓存频率）。
 - `send_input_backend::WinSendInputBackend`：实现 `core_types::InputSink` 与 `capabilities()`；**键盘发送优先级严格按 6.4 节 ADR 0003 规则**（显式 `KeyRef::ScanCode` 永远按 `KEYEVENTF_SCANCODE` 发送并带 `extended` 扩展位，不受 `SendMeta.keyboard_mode` 覆盖；`Named`/`VirtualKey` 才按 `keyboard_mode` 发送，`ScanCode` 模式下 `scan_code == 0` 如 `PAUSE`/`PRTSCN`/`F13` 回退 VK 并记一次性 Warning）、`TypeChar` 用 `KEYEVENTF_UNICODE`（非 BMP 字符转 UTF-16 代理对 down/up 两对输入保持完整）、鼠标绝对坐标用 `coord` 模块转换 + `MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_MOVE | MOUSEEVENTF_VIRTUALDESK`、所有事件设置 `dwExtraInfo = EXTRA_INFO_MAGIC`；`SendInput` 返回数小于预期时读 `GetLastError()` 返回 `BackendError::send_partial`（code `INPUT_SEND_PARTIAL`）。提供 `release_stuck_common_inputs()`（自由函数或关联函数，供托盘“解除按键卡死”菜单与异常兜底调用）兜底释放常见修饰键（L/R CTRL、ALT、SHIFT、L/R WIN）与 5 个鼠标键（Left/Middle/Right/X1/X2）。
   - **可测性要求**：把 `KeyRef` + `SendMeta.keyboard_mode` → `KEYBDINPUT` 参数决策（`dwFlags`、`wVk`、`wScan`、是否回退 VK）抽成**纯函数**（不调用 `SendInput`），单元测试覆盖：ScanCode KeyRef 在 `VirtualKey` 模式下仍走扫描码、扩展扫描码 E0 标志、PAUSE/PRTSCN/F13 在扫描码模式回退 VK 且 PAUSE 绝不使用 0x45、`TypeChar` UTF-16 代理对拆分、`INPUT` 大小 40 字节、`dwExtraInfo` 魔数注入。
-- `dpi` / 权限模块：`init_dpi_awareness_per_monitor_v2()`（幂等安全，若 Tauri 已设置忽略冲突）、`is_elevated() -> bool`（`TokenElevation`）、`system_ansi_encoding() -> Option<&'static encoding_rs::Encoding>`（`GetACP()` 映射常用代码页：936→GBK、950→BIG5、932→SHIFT_JIS、949→EUC_KR、1252→WINDOWS_1252 等，必要时在 `win-platform/Cargo.toml` 加 `encoding_rs.workspace = true`）、`restart_process_as_admin(exe_path) -> Result<(), ApiError>`（`ShellExecuteW` `"runas"`；取消 UAC 错误码 `1223` `ERROR_CANCELLED` 返回 `UAC_CANCELLED`）。
+- `dpi` / 权限模块：`init_dpi_awareness_per_monitor_v2()`（幂等安全，若 Tauri 已设置忽略冲突）、`is_elevated() -> bool`（`TokenElevation`）、`has_ui_access() -> bool`（`GetTokenInformation(TokenUIAccess=26)` 非 0 DWORD 即持有 UIAccess 豁免；任何失败安全返回 false）、`system_ansi_encoding() -> Option<&'static encoding_rs::Encoding>`（`GetACP()` 映射常用代码页：936→GBK、950→BIG5、932→SHIFT_JIS、949→EUC_KR、1252→WINDOWS_1252 等，必要时在 `win-platform/Cargo.toml` 加 `encoding_rs.workspace = true`）、`restart_process_as_admin(exe_path) -> Result<(), ApiError>`（`ShellExecuteW` `"runas"`；取消 UAC 错误码 `1223` `ERROR_CANCELLED` 返回 `UAC_CANCELLED`）。
 - `timer::HighResWaitTimer`：高精度可等待定时器（`CreateWaitableTimerExW` + `CREATE_WAITABLE_TIMER_HIGH_RESOLUTION`）+ 唤醒通知句柄（`SetEvent` 供外部推消息后唤醒），供 `app-service` 引擎宿主线程在 `next_deadline_micros()` 上无忙轮询挂起（超时或收到新消息均唤醒）。回退路径若用 `timeBeginPeriod(1)` 必须 RAII `timeEndPeriod(1)`。
 - `hook` 模块：专用 OS 线程同时安装 `WH_MOUSE_LL` 和 `WH_KEYBOARD_LL` 并运行 `GetMessage`/`PeekMessage` 消息泵；回调内只做 O(1) 无锁操作（读 `ArcSwap` 路由快照、过滤自有注入、维护线程本地 `suppressedPhysicalMouse` 位掩码与键盘修饰状态快照、决定吞键返回非零、写紧凑 `HookEvent` 到 Release 专用队列或普通队列、统计回调耗时供 P99 指标）；退出时 `PostThreadMessageW(WM_QUIT)` + 超时内 `UnhookWindowsHookEx`。提供自检离散事件通道（仅在自检开启时发送按键/鼠标 down/up）。
 - `hotkey` 模块：`RegisterHotKey` 注册全局控制热键（默认 `prev Ctrl+Alt+P`、`next Ctrl+Alt+N`、`direct 1..9 Ctrl+Alt+1..9` 前 3 个、`master Ctrl+Alt+M`、`emergency Ctrl+Alt+Shift+F12`），热键状态变化发到 `CONTROL_CHANNEL_CAPACITY` 高优先级通道（动作枚举建议 `HotkeyAction { PrevProfile, NextProfile, DirectProfile(usize), ToggleMaster, EmergencyStop }`）；冲突返回 `HOTKEY_CONFLICT` 并指出冲突组合。键盘热键绑定走 `WH_KEYBOARD_LL`（由引擎 `lookup_keyboard` 匹配）。
@@ -551,6 +552,12 @@ const unlisten = await listenEvent(EVENT_NAMES.profileChanged, (p) => {
 - **单泵双路分发**：只保留 `macrobridge-self-test-pump` 一个 `self_test_rx` 消费者。每收到事件先无条件更新 Ctrl/Alt/Shift/Win 修饰键快照；`panel_active` 为真时按原有 50ms/32 条合批规则推送 `AppEvent::SelfTest`；`key_flash_active` 为真时对通过过滤的物理鼠标事件**立即**推送 `AppEvent::KeyFlash`（低延迟，不进入 50ms 合批缓冲）。过滤规则：仅保留 `!is_self_injected() && !is_injected()` 的 `MouseDown`/`MouseUp` 且能解析出 `PhysicalMouseButton` 的事件；滚轮、键盘与注入事件一律忽略。
 - **钩子重装恢复开关**：`spawn_hook_monitor` 重装新 `HookHandle` 时，在同一 `InputEventSwitches::sync_lock` 临界区内计算并集并调用 `new_h.set_self_test_enabled(target)` 后再替换 `hook_handle`，确保钩子异常重连后若按键高亮仍开启则高亮自动继续工作。
 - **前端**：`apps/desktop/src/utils/keyFlash.ts` 提供纯逻辑 `KeyFlashController`（5 槽位独立状态与定时器、最短可见高亮 220ms、长按松开立即熄灭、连点/多键互不覆盖、`dispose()` 清理）、事件过滤/分发与 `createKeyFlashLifecycle`（开启先订阅再启用、停止先取消订阅再关闭；重复调用幂等、竞态不留幽灵订阅）；「方案配置」页「鼠标按键位置指示」卡片通过组件局部 `listenEvent` 监听 `engine://key-flash`，不使用 `engineStore` 全局累积事件数组。浏览器 Mock 的 `set_key_flash_enabled` 在开启时挂 `window` 的 `mousedown`/`mouseup` 并映射 DOM `button` 0/1/2/3/4 → Left/Middle/Right/X1/X2，关闭时移除监听并清理定时器，重复调用幂等。
+
+#### 阶段 2 增补：方案页按键识别模式与 UIAccess 免管理员游戏输入（ADR 0006）
+
+- **按键识别模式**：`SuppressionState` 新增独立字段 `ident_suppressed_mouse_mask`（绝不与 `suppressed_mouse_mask` 混用）；识别模式开启且非自有注入时仅处理 `Right / Middle / X1 / X2`（Down 置位并吞、Up 仅在已置位时清位并吞，未配对 Up 放行；左键永不屏蔽）；`clear_all_suppression()` 同步清零识别掩码；自有注入绕过识别模式照旧进 `normal_tx` 供引擎计数。被识别模式消费的事件设 `should_swallow=true` 且只投 `self_test_tx`（引擎完全收不到，绝不触发宏）。`InputEventSwitches` 新增第三标志 `identification_active`，`sync_lock` 内同步 `set_self_test_enabled(panel || flash || ident)` 与 `set_mouse_identification_enabled(ident)`；心跳超过 20 秒由钩子监控线程自动关闭并写 Warning；`enabled=false` / 急停 / `set_master_enabled` / 方案切换成功 / 隐藏到托盘 / 退出流程均强制关闭并 `clear_suppression()`。前端 `utils/mouseIdentification.ts` 管理 5 秒续期心跳与 `contextmenu` 守卫；`ProfilesView.vue` / `MouseKeyIndicator.vue` 路由离开与卸载显式关闭。
+- **UIAccess 全链路**：新增自定义清单 `apps/desktop/src-tauri/windows/app.manifest`（保留 Common-Controls v6、`requestedExecutionLevel level="asInvoker" uiAccess="true"`、Win10/11 compatibility；不写 dpiAware），`build.rs` 用 `tauri_build::Attributes::windows_attributes(WindowsAttributes::new().app_manifest(...))` 接入；因本机实测 Windows 会拒绝启动未签名/根链未受信任的 `uiAccess="true"` 可执行文件（错误 740），debug/test 构建改用 `windows/app.dev.manifest`（`uiAccess="false"`，同样保留 Common-Controls 与 `asInvoker`），仅 `PROFILE=release` 嵌入正式 `uiAccess="true"` 清单。NSIS `installMode = "perMachine"` 安装到 `%ProgramFiles%\MacroBridge`。本机自签名证书（`CN=MacroBridge Local Code Signing (dhj-local)`，私钥 NonExportable 留在 `CurrentUser\My`，仅导出公钥 `.cer`）与 `scripts/` 下建证/信任导入/回滚/签名/清单校验/构建脚本配套；`signCommand` 未写入 `tauri.conf.json`（因签名脚本默认在根证书未信任时按设计非零退出），由 `scripts/build-signed-release.ps1` 两阶段构建并在 NSIS 打包前签名主 exe、打包后签名安装包。`EngineStatusDto.uiAccess` 由 `win_platform::permissions::has_ui_access()` 填充（测试可用 `AppServiceOptions.ui_access_override` 注入），顶栏按「管理员 / 普通权限 · UIAccess 已启用 / 普通权限 · 未开启 UIAccess」展示，手动提权仅保留为兜底。
+- **运行诊断日志**：真实物理触发启动非 LiveTest 宏任务时写 Info 日志（同绑定 500ms 节流）：`宏任务已启动：宏「<名称>」由 <触发键> 触发（模式=<中文模式名>），当前运行权限=<管理员|UIAccess豁免|普通权限>`；`MACRO_RUN_FINISHED` 结束日志追加中文结果解释，`CancelledByRelease` 且 `HoldRepeat` 时追加改为「单击执行一次 onPress」建议。引擎 `KeyUp`/`MouseUp` 在 `ignore_third_party_injected_triggers` 开启时跳过注入假松开的取消/成对释放处理（保留物理按下集与 release_barrier 清理）。
 
 ---
 

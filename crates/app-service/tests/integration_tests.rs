@@ -60,6 +60,18 @@ impl RecordingEventSink {
             .filter(|e| matches!(e, AppEvent::Logs(_)))
             .count()
     }
+
+    fn status_events(&self) -> Vec<core_types::EngineStatusDto> {
+        self.events
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .iter()
+            .filter_map(|e| match e {
+                AppEvent::Status(s) => Some(s.clone()),
+                _ => None,
+            })
+            .collect()
+    }
 }
 
 struct Harness {
@@ -91,6 +103,7 @@ fn start_harness(dir: tempfile::TempDir) -> Harness {
         event_sink: events.clone(),
         shell_hooks: Arc::new(app_service::NoopShellHooks),
         main_window_foreground_check: Arc::new(move || fg_clone.load(Ordering::SeqCst)),
+        ui_access_override: None,
     })
     .expect("start app-service with mock sink");
     Harness {
@@ -169,15 +182,16 @@ fn read_disk_config(dir: &std::path::Path) -> serde_json::Value {
     serde_json::from_slice(&bytes).expect("parse config.json json")
 }
 
-// ===== 1. 43 命令注册（42 冻结 + 阶段 2 增补 set_key_flash_enabled）与主路径全覆盖冒烟 =====
+// ===== 1. 44 命令注册（42 冻结 + 阶段 2 增补 set_key_flash_enabled / set_mouse_identification_mode）与主路径全覆盖冒烟 =====
 
 #[test]
-fn contract_has_exactly_43_command_names() {
-    assert_eq!(core_types::ipc::ALL_COMMAND_NAMES.len(), 43);
+fn contract_has_exactly_44_command_names() {
+    assert_eq!(core_types::ipc::ALL_COMMAND_NAMES.len(), 44);
     let unique: std::collections::HashSet<&&str> =
         core_types::ipc::ALL_COMMAND_NAMES.iter().collect();
-    assert_eq!(unique.len(), 43);
+    assert_eq!(unique.len(), 44);
     assert!(core_types::ipc::ALL_COMMAND_NAMES.contains(&"set_key_flash_enabled"));
+    assert!(core_types::ipc::ALL_COMMAND_NAMES.contains(&"set_mouse_identification_mode"));
     assert_eq!(core_types::EVENT_KEY_FLASH, "engine://key-flash");
 }
 
@@ -1328,6 +1342,222 @@ fn key_flash_pump_emits_low_latency_and_filters_injected_wheel_and_keyboard() {
     s.stop_input_self_test().unwrap();
 }
 
+// ===== 5.x 方案页按键识别模式（第 44 命令）与 ui_access 快照 =====
+
+#[test]
+fn mouse_identification_mode_is_idempotent_and_logs_only_on_state_flip() {
+    let h = new_harness();
+    let s = &h.service;
+
+    s.set_mouse_identification_mode(true).unwrap();
+    assert!(s.mouse_identification_active());
+    s.set_mouse_identification_mode(true).unwrap(); // 幂等兼作心跳续期，不重复写日志
+    assert!(s.mouse_identification_active());
+    let logs = s.get_recent_logs(500).unwrap();
+    assert_eq!(
+        logs.iter()
+            .filter(|l| l.message.contains("已开启鼠标按键识别模式"))
+            .count(),
+        1,
+        "重复开启幂等，只应在状态翻转时写一条说明性 Info 日志"
+    );
+
+    s.set_mouse_identification_mode(false).unwrap();
+    assert!(!s.mouse_identification_active());
+    s.set_mouse_identification_mode(false).unwrap(); // 重复关闭幂等不刷日志
+    let logs = s.get_recent_logs(500).unwrap();
+    assert_eq!(
+        logs.iter()
+            .filter(|l| l.message.contains("已关闭鼠标按键识别模式"))
+            .count(),
+        1
+    );
+}
+
+#[test]
+fn mouse_identification_heartbeat_timeout_auto_disables_without_sleeping_20s() {
+    let h = new_harness();
+    let s = &h.service;
+
+    s.set_mouse_identification_mode(true).unwrap();
+    let hb = s.mouse_identification_heartbeat();
+    assert!(
+        !s.enforce_mouse_identification_timeout_at(hb + Duration::from_secs(19)),
+        "19 秒未超时"
+    );
+    assert!(s.mouse_identification_active());
+    assert!(
+        s.enforce_mouse_identification_timeout_at(
+            hb + Duration::from_secs(20) + Duration::from_millis(1)
+        ),
+        "超过 20 秒必须自动关闭识别模式"
+    );
+    assert!(!s.mouse_identification_active());
+    let logs = s.get_recent_logs(500).unwrap();
+    assert!(
+        logs.iter().any(|l| l.level == core_types::LogLevel::Warning
+            && l.message.contains("超过 20 秒未收到心跳")),
+        "心跳超时必须写一条 Warning 日志"
+    );
+    let warn_count = logs
+        .iter()
+        .filter(|l| l.message.contains("超过 20 秒未收到心跳"))
+        .count();
+    assert!(
+        !s.enforce_mouse_identification_timeout_at(hb + Duration::from_secs(60)),
+        "已关闭后再次检查幂等返回 false"
+    );
+    assert_eq!(
+        s.get_recent_logs(500)
+            .unwrap()
+            .iter()
+            .filter(|l| l.message.contains("超过 20 秒未收到心跳"))
+            .count(),
+        warn_count,
+        "重复检查不得刷日志"
+    );
+}
+
+#[test]
+fn emergency_stop_switch_profile_and_master_toggle_force_disable_identification() {
+    let h = new_harness();
+    let s = &h.service;
+    let p2 = s.create_profile("第二套".to_string(), None).unwrap();
+
+    s.set_mouse_identification_mode(true).unwrap();
+    s.set_master_enabled(true).unwrap();
+    assert!(
+        !s.mouse_identification_active(),
+        "set_master_enabled 必须强制关闭识别模式"
+    );
+
+    s.set_mouse_identification_mode(true).unwrap();
+    s.emergency_stop().unwrap();
+    assert!(
+        !s.mouse_identification_active(),
+        "emergency_stop 必须强制关闭识别模式"
+    );
+
+    s.set_mouse_identification_mode(true).unwrap();
+    s.switch_profile(p2.id.clone()).unwrap();
+    assert!(
+        !s.mouse_identification_active(),
+        "switch_profile 成功切换后必须强制关闭识别模式"
+    );
+
+    s.set_mouse_identification_mode(true).unwrap();
+    s.switch_profile_relative(1).unwrap();
+    assert!(
+        !s.mouse_identification_active(),
+        "switch_profile_relative 成功切换后必须强制关闭识别模式"
+    );
+}
+
+#[test]
+fn engine_status_snapshot_passes_through_ui_access_flag() {
+    // 注入 true 时快照与推送事件均透传。
+    let dir = tempfile::tempdir().unwrap();
+    let sink = MockInputSink::new();
+    let events = Arc::new(RecordingEventSink::default());
+    let service = AppService::start(AppServiceOptions {
+        data_dir: dir.path().to_path_buf(),
+        input_sink: Some(Box::new(sink)),
+        enable_os_hooks: false,
+        enable_os_hotkeys: false,
+        enable_disk_logging: false,
+        clock: None,
+        event_sink: events.clone(),
+        shell_hooks: Arc::new(app_service::NoopShellHooks),
+        main_window_foreground_check: Arc::new(|| true),
+        ui_access_override: Some(true),
+    })
+    .unwrap();
+    assert!(service.get_engine_status().unwrap().ui_access);
+    wait_until("状态事件透传 ui_access=true", 1_500, || {
+        let evs = events.status_events();
+        !evs.is_empty() && evs.iter().all(|s| s.ui_access)
+    });
+    service.shutdown();
+
+    // 默认走真实令牌查询：结果与 win_platform::permissions::has_ui_access() 一致。
+    let h = new_harness();
+    let st = h.service.get_engine_status().unwrap();
+    assert_eq!(st.ui_access, win_platform::permissions::has_ui_access());
+}
+
+#[test]
+fn macro_start_log_contains_macro_trigger_mode_and_runtime_permission() {
+    let h = new_harness();
+    let s = &h.service;
+    let mid = import_xmbc_macro(s, "{CTRL}C", Some("日志测试宏"));
+    let p0 = s.list_profiles().unwrap().active_profile_id;
+    bind_x1_macro(s, &p0, &mid, PlaybackMode::OnPress);
+    s.set_master_enabled(true).unwrap();
+    h.sink.clear_recorded();
+
+    s.inject_physical_event(HookEvent::mouse_button(
+        PhysicalMouseButton::X1,
+        true,
+        false,
+        false,
+        1_000,
+    ));
+    wait_until("真实物理触发宏启动日志", 1_500, || {
+        s.get_recent_logs(500)
+            .unwrap()
+            .iter()
+            .any(|l| l.message.contains("宏任务已启动"))
+    });
+    let logs = s.get_recent_logs(500).unwrap();
+    let start = logs
+        .iter()
+        .find(|l| l.message.contains("宏任务已启动"))
+        .unwrap();
+    assert!(
+        start.message.contains("宏「日志测试宏」"),
+        "{}",
+        start.message
+    );
+    assert!(start.message.contains("由 鼠标 X1"), "{}", start.message);
+    assert!(
+        start.message.contains("模式=单击执行一次 onPress"),
+        "{}",
+        start.message
+    );
+    assert!(
+        start.message.contains("当前运行权限=管理员")
+            || start.message.contains("当前运行权限=UIAccess豁免")
+            || start.message.contains("当前运行权限=普通权限"),
+        "{}",
+        start.message
+    );
+
+    // 松开触发键结束：结束日志保留 MACRO_RUN_FINISHED 标识并给出中文解释。
+    s.inject_physical_event(HookEvent::mouse_button(
+        PhysicalMouseButton::X1,
+        false,
+        false,
+        false,
+        2_000,
+    ));
+    wait_until("宏结束日志", 1_500, || {
+        s.get_recent_logs(500)
+            .unwrap()
+            .iter()
+            .any(|l| l.code.as_deref() == Some("MACRO_RUN_FINISHED"))
+    });
+    let logs = s.get_recent_logs(500).unwrap();
+    let fin = logs
+        .iter()
+        .find(|l| l.code.as_deref() == Some("MACRO_RUN_FINISHED"))
+        .unwrap();
+    assert!(
+        fin.message.contains("完整执行完毕") || fin.message.contains("触发键松开停止"),
+        "{}",
+        fin.message
+    );
+}
+
 // ===== 6. 方案删除边界、配置包原子导入、只读模式与隐私日志 =====
 
 #[test]
@@ -1578,6 +1808,7 @@ fn logs_never_contain_type_text_plaintext_and_batch_events_flow() {
         event_sink: events.clone(),
         shell_hooks: Arc::new(app_service::NoopShellHooks),
         main_window_foreground_check: Arc::new(|| true),
+        ui_access_override: None,
     })
     .unwrap();
     let secret = "机密密码敏感字符测试";

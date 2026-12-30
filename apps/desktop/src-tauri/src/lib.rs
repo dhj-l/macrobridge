@@ -1,4 +1,4 @@
-//! Tauri 2 桌面壳入口：注册 42 个冻结 command + 阶段 2 增补 `set_key_flash_enabled`、事件转发（含 `engine://key-flash`）、系统托盘、非抢焦点提示、单实例与 UAC 交接。
+//! Tauri 2 桌面壳入口：注册 42 个冻结 command + 阶段 2 增补 `set_key_flash_enabled`、`set_mouse_identification_mode`、事件转发（含 `engine://key-flash`）、系统托盘、非抢焦点提示、单实例与 UAC 交接。
 
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
@@ -146,6 +146,13 @@ pub fn run() {
                             if let Some(w) = app_for_close.get_webview_window("main") {
                                 let _ = w.hide();
                             }
+                            // 主窗口隐藏到托盘：best-effort 强制关闭方案页按键识别模式，绝不残留全局右键/侧键失灵。
+                            if let Some(svc) = app_for_close.try_state::<Arc<AppService>>() {
+                                let svc = Arc::clone(&svc);
+                                tauri::async_runtime::spawn_blocking(move || {
+                                    let _ = svc.set_mouse_identification_mode(false);
+                                });
+                            }
                             let notice_once = flags_close
                                 .close_to_tray_notice_shown
                                 .swap(true, std::sync::atomic::Ordering::SeqCst);
@@ -216,6 +223,7 @@ pub fn run() {
             commands::test_simulate_mouse_action,
             commands::cancel_request,
             commands::set_key_flash_enabled,
+            commands::set_mouse_identification_mode,
         ])
         .build(tauri::generate_context!())
         .expect("error while building MacroBridge Tauri application");
@@ -265,6 +273,30 @@ mod tests {
         assert_eq!(info["irVersion"], 1);
         assert_eq!(info["schemaVersion"], 1);
         assert_eq!(SINGLE_INSTANCE_RETRY_MAX_WAIT, Duration::from_millis(1_500));
+    }
+
+    #[test]
+    fn custom_windows_manifest_declares_uiaccess_and_common_controls() {
+        let manifest = include_str!("../windows/app.manifest");
+        assert!(manifest.contains(r#"uiAccess="true""#));
+        assert!(manifest.contains(r#"level="asInvoker""#));
+        assert!(manifest.contains("Microsoft.Windows.Common-Controls"));
+        assert!(
+            !manifest.contains("requireAdministrator"),
+            "日常双击启动不得弹 UAC（必须是 asInvoker）"
+        );
+        assert!(
+            manifest.contains("<trustInfo") && manifest.contains("<compatibility"),
+            "必须同时保留 trustInfo 与 Win10/11 compatibility 声明"
+        );
+
+        // debug/test 构建使用 uiAccess="false" 的开发清单（保留 Common-Controls 与 asInvoker），
+        // 避免未签名/根链未信任的测试可执行文件被 Windows 以错误 740 拒绝启动。
+        let dev_manifest = include_str!("../windows/app.dev.manifest");
+        assert!(dev_manifest.contains(r#"uiAccess="false""#));
+        assert!(dev_manifest.contains(r#"level="asInvoker""#));
+        assert!(dev_manifest.contains("Microsoft.Windows.Common-Controls"));
+        assert!(!dev_manifest.contains(r#"uiAccess="true""#));
     }
 
     #[test]

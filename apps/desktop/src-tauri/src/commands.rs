@@ -1,4 +1,4 @@
-//! Tauri Command 薄封装（42 个冻结命令 + 阶段 2 增补 `set_key_flash_enabled`；名称、参数 camelCase 映射与返回类型严格对齐 `api.ts`）。
+//! Tauri Command 薄封装（42 个冻结命令 + 阶段 2 增补 `set_key_flash_enabled`、`set_mouse_identification_mode`；名称、参数 camelCase 映射与返回类型严格对齐 `api.ts`）。
 //!
 //! 全部声明为 `async fn`；解析、文件 IO、引擎 request-reply 等待一律转入 `spawn_blocking`，
 //! 绝不在 Tauri 主线程或 WebView 回调线程执行长耗时操作。
@@ -413,6 +413,14 @@ pub async fn set_key_flash_enabled(s: ServiceState<'_>, enabled: bool) -> Result
     s.set_key_flash_enabled(enabled)
 }
 
+#[tauri::command]
+pub async fn set_mouse_identification_mode(
+    s: ServiceState<'_>,
+    enabled: bool,
+) -> Result<(), ApiError> {
+    s.set_mouse_identification_mode(enabled)
+}
+
 /// 供单元测试核对本文件命令函数数量与契约名称完全一致。
 #[cfg(test)]
 pub fn registered_command_names_in_source_order() -> Vec<&'static str> {
@@ -460,6 +468,7 @@ pub fn registered_command_names_in_source_order() -> Vec<&'static str> {
         "test_simulate_mouse_action",
         "cancel_request",
         "set_key_flash_enabled",
+        "set_mouse_identification_mode",
     ]
 }
 
@@ -468,7 +477,7 @@ mod tests {
     #[test]
     fn all_command_names_match_core_ipc_contract_exactly() {
         let ours = super::registered_command_names_in_source_order();
-        assert_eq!(ours.len(), 43);
+        assert_eq!(ours.len(), 44);
         let mut a = ours.clone();
         let mut b: Vec<&'static str> = core_types::ipc::ALL_COMMAND_NAMES.to_vec();
         a.sort_unstable();

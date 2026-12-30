@@ -54,6 +54,8 @@ fn modifier_bit_for_vk(vk: u16) -> Option<u16> {
 #[derive(Debug, Clone)]
 pub struct SuppressionState {
     suppressed_mouse_mask: u8,
+    /// 方案页「按键识别模式」独立吞键位掩码（仅 Right/Middle/X1/X2），绝不与 `suppressed_mouse_mask` 混用。
+    ident_suppressed_mouse_mask: u8,
     swallowed_keys: [u64; 4],
     modifier_bits: u16,
 }
@@ -62,6 +64,7 @@ impl SuppressionState {
     pub const fn new() -> Self {
         Self {
             suppressed_mouse_mask: 0,
+            ident_suppressed_mouse_mask: 0,
             swallowed_keys: [0; 4],
             modifier_bits: 0,
         }
@@ -73,11 +76,40 @@ impl SuppressionState {
     /// 修饰键四布尔状态**保留**，因为物理 Ctrl/Alt 等仍可能按在手指下，下一次组合键查表仍需真实修饰状态。
     pub fn clear_all_suppression(&mut self) {
         self.suppressed_mouse_mask = 0;
+        self.ident_suppressed_mouse_mask = 0;
         self.swallowed_keys = [0; 4];
     }
 
     pub fn suppressed_mouse_mask(&self) -> u8 {
         self.suppressed_mouse_mask
+    }
+
+    pub fn ident_suppressed_mouse_mask(&self) -> u8 {
+        self.ident_suppressed_mouse_mask
+    }
+
+    pub fn is_mouse_ident_suppressed(&self, button: PhysicalMouseButton) -> bool {
+        (self.ident_suppressed_mouse_mask & (1_u8 << button.index())) != 0
+    }
+
+    /// 按键识别模式纯状态机：只处理 `Right / Middle / X1 / X2`（左键永不屏蔽，保证界面始终可点）。
+    /// - Down：置识别位并吞（返回 true）；
+    /// - Up：仅在该位已置位时清位并吞（闭合配对），否则放行（返回 false）。
+    pub fn on_mouse_button_ident(&mut self, button: PhysicalMouseButton, is_down: bool) -> bool {
+        if button == PhysicalMouseButton::Left {
+            return false;
+        }
+        let mask = 1_u8 << button.index();
+        if is_down {
+            self.ident_suppressed_mouse_mask |= mask;
+            true
+        } else {
+            let was_suppressed = (self.ident_suppressed_mouse_mask & mask) != 0;
+            if was_suppressed {
+                self.ident_suppressed_mouse_mask &= !mask;
+            }
+            was_suppressed
+        }
     }
 
     pub fn is_mouse_suppressed(&self, button: PhysicalMouseButton) -> bool {
@@ -549,6 +581,74 @@ mod tests {
         assert!(s.on_keyboard(0x70, false, &r));
         assert_eq!(s.swallowed_keyboard_count(), 0);
         assert!(!s.on_mouse_wheel());
+    }
+
+    #[test]
+    fn ident_mode_swallows_right_middle_x1_x2_with_paired_up_and_never_left() {
+        let mut s = SuppressionState::new();
+        let routing = base_routing(true);
+        for button in [
+            PhysicalMouseButton::Right,
+            PhysicalMouseButton::Middle,
+            PhysicalMouseButton::X1,
+            PhysicalMouseButton::X2,
+        ] {
+            assert!(
+                s.on_mouse_button_ident(button, true),
+                "{button:?} Down 应被识别模式吞掉"
+            );
+            assert!(s.is_mouse_ident_suppressed(button));
+            assert!(
+                s.on_mouse_button_ident(button, false),
+                "{button:?} 配对 Up 应被吞掉"
+            );
+            assert!(!s.is_mouse_ident_suppressed(button));
+            assert!(
+                !s.on_mouse_button_ident(button, false),
+                "未配对的 Up 不得误吞"
+            );
+            // 识别掩码与正常 blockOriginal 掩码完全独立。
+            assert_eq!(s.suppressed_mouse_mask(), 0);
+            assert!(!s.on_mouse_button(button, true, &routing));
+        }
+        // 左键永不屏蔽。
+        assert!(!s.on_mouse_button_ident(PhysicalMouseButton::Left, true));
+        assert!(!s.is_mouse_ident_suppressed(PhysicalMouseButton::Left));
+        assert!(!s.on_mouse_button_ident(PhysicalMouseButton::Left, false));
+        assert_eq!(s.ident_suppressed_mouse_mask(), 0);
+    }
+
+    #[test]
+    fn ident_mask_is_independent_from_normal_mask_and_cleared_by_clear_all() {
+        let mut s = SuppressionState::new();
+        let mut r = base_routing(true);
+        r.mouse_routes[PhysicalMouseButton::X1.index()] = Some(make_route(
+            TriggerSpec::mouse(PhysicalMouseButton::X1),
+            true,
+        ));
+        // 正常吞键位与识别位互不干扰。
+        assert!(s.on_mouse_button(PhysicalMouseButton::X1, true, &r));
+        assert_eq!(
+            s.suppressed_mouse_mask(),
+            1 << PhysicalMouseButton::X1.index()
+        );
+        assert!(!s.on_mouse_button_ident(PhysicalMouseButton::X2, false));
+        assert!(s.on_mouse_button_ident(PhysicalMouseButton::Right, true));
+        assert_eq!(
+            s.ident_suppressed_mouse_mask(),
+            1 << PhysicalMouseButton::Right.index()
+        );
+        assert_eq!(
+            s.suppressed_mouse_mask(),
+            1 << PhysicalMouseButton::X1.index()
+        );
+
+        // 显式清理同时清空两个掩码：物理 Up 全部放行，不残留系统卡键。
+        s.clear_all_suppression();
+        assert_eq!(s.suppressed_mouse_mask(), 0);
+        assert_eq!(s.ident_suppressed_mouse_mask(), 0);
+        assert!(!s.on_mouse_button_ident(PhysicalMouseButton::Right, false));
+        assert!(!s.on_mouse_button(PhysicalMouseButton::X1, false, &r));
     }
 
     #[test]

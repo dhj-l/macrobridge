@@ -527,6 +527,7 @@ const hotkeyBasicFields = [
               <NRadio value="scanCode">扫描码 ScanCode（按物理位置扫描码注入）</NRadio>
             </NRadioGroup>
             <span class="setting-desc">
+              提示：若个别游戏对扫描码响应更好，可将键盘模拟发送模式切为 scanCode（非强制，默认 VirtualKey 即可）。<br />
               注意：宏中显式指定的扫描码步骤（XMBC <span class="mono">{SC:n}</span> / <span class="mono">{SCE:n}</span> 对应的 KeyRef::ScanCode）始终按扫描码发送，不受此模式覆盖。扫描码模式下个别特殊键（如 PAUSE/PRTSCN/F13 等扫描码为 0 的键）会自动回退 VK 并记录一次性 Warning。
             </span>
           </div>

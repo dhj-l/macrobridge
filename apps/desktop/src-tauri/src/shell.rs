@@ -371,6 +371,8 @@ fn handle_tray_menu_event(app: &AppHandle, event: tauri::menu::MenuEvent) {
             tauri::async_runtime::spawn_blocking(move || {
                 // 停机（含引擎 request-reply 与线程 join）只在后台工作线程执行，主线程绝不等待。
                 if let Some(svc) = app2.try_state::<Arc<AppService>>() {
+                    // 退出流程 best-effort 关闭方案页按键识别模式并恢复鼠标默认行为（幂等）。
+                    let _ = svc.set_mouse_identification_mode(false);
                     svc.shutdown();
                 }
                 if let Some(f) = &flags_arc {

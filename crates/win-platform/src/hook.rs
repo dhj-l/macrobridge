@@ -149,13 +149,16 @@ fn hook_flags(injected: bool, self_injected: bool) -> u8 {
 }
 
 /// 单次事件评估结果：`should_swallow` 只决定给系统返回 1 还是调用 `CallNextHookEx`；`event` 独立投递引擎。
+/// `ident_consumed` 为真表示本次物理按键事件被方案页「按键识别模式」消费：只投自检/高亮通道，
+/// 绝不投 `normal_tx` / `release_tx`（引擎完全看不到）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct HookEvaluation {
     pub event: Option<HookEvent>,
     pub should_swallow: bool,
+    pub ident_consumed: bool,
 }
 
-/// 纯函数：评估一次鼠标钩子输入（自有注入过滤、吞键配对状态机、滚轮构造、忽略鼠标移动）。
+/// 纯函数：评估一次鼠标钩子输入（自有注入过滤、按键识别模式、吞键配对状态机、滚轮构造、忽略鼠标移动）。
 #[allow(clippy::too_many_arguments)]
 pub fn evaluate_mouse_event(
     state: &mut SuppressionState,
@@ -165,16 +168,18 @@ pub fn evaluate_mouse_event(
     extra_info: usize,
     is_injected_flag: bool,
     timestamp_micros: u64,
+    ident_enabled: bool,
 ) -> HookEvaluation {
     match classify_mouse_message(message, mouse_data) {
         MouseHookInput::Ignore => HookEvaluation {
             event: None,
             should_swallow: false,
+            ident_consumed: false,
         },
         MouseHookInput::Button { button, is_down } => {
             let is_self = (extra_info as u64) == EXTRA_INFO_MAGIC;
             if is_self {
-                // 自有注入绝不进入吞键状态机（不置掩码、不改状态），直接放行并投递引擎统计。
+                // 自有注入绝不进入吞键/识别状态机（不置掩码、不改状态），直接放行并投递引擎统计。
                 return HookEvaluation {
                     event: Some(HookEvent::mouse_button(
                         button,
@@ -184,6 +189,22 @@ pub fn evaluate_mouse_event(
                         timestamp_micros,
                     )),
                     should_swallow: false,
+                    ident_consumed: false,
+                };
+            }
+            if ident_enabled && button != PhysicalMouseButton::Left {
+                // 按键识别模式：右键/中键/X1/X2 只高亮、屏蔽系统默认行为且不投递引擎；左键始终正常放行。
+                let should_swallow = state.on_mouse_button_ident(button, is_down);
+                return HookEvaluation {
+                    event: Some(HookEvent::mouse_button(
+                        button,
+                        is_down,
+                        is_injected_flag,
+                        false,
+                        timestamp_micros,
+                    )),
+                    should_swallow,
+                    ident_consumed: true,
                 };
             }
             let should_swallow = state.on_mouse_button(button, is_down, routing);
@@ -196,6 +217,7 @@ pub fn evaluate_mouse_event(
                     timestamp_micros,
                 )),
                 should_swallow,
+                ident_consumed: false,
             }
         }
         MouseHookInput::Wheel { delta } => {
@@ -210,6 +232,7 @@ pub fn evaluate_mouse_event(
                     extra_data: delta,
                 }),
                 should_swallow: false,
+                ident_consumed: false,
             }
         }
     }
@@ -230,6 +253,7 @@ pub fn evaluate_keyboard_event(
         return HookEvaluation {
             event: None,
             should_swallow: false,
+            ident_consumed: false,
         };
     };
     let extended = (kb_flags & LLKHF_EXTENDED.0) != 0;
@@ -249,6 +273,7 @@ pub fn evaluate_keyboard_event(
                 timestamp_micros,
             )),
             should_swallow: false,
+            ident_consumed: false,
         };
     }
 
@@ -264,6 +289,7 @@ pub fn evaluate_keyboard_event(
             timestamp_micros,
         )),
         should_swallow,
+        ident_consumed: false,
     }
 }
 
@@ -272,8 +298,24 @@ pub fn evaluate_keyboard_event(
 /// - Release 优先 `release_tx`，满则兜底 `normal_tx`；非 Release 投 `normal_tx`；
 /// - 自检开启且非自有注入时，仅离散按键/鼠标 down/up 额外 `try_send` 到 `self_test_tx`（滚轮与移动绝不进自检）。
 pub fn deliver_hook_event(event: HookEvent, senders: &HookSenderSet, self_test_enabled: bool) {
+    deliver_hook_event_ex(event, senders, self_test_enabled, false);
+}
+
+/// 带识别模式分流标记的投递策略：`ident_consumed=true` 时**只**投 `self_test_tx`（引擎完全看不到）；
+/// 其余行为与 `deliver_hook_event` 完全一致。
+pub fn deliver_hook_event_ex(
+    event: HookEvent,
+    senders: &HookSenderSet,
+    self_test_enabled: bool,
+    ident_consumed: bool,
+) {
     if event.is_self_injected() {
         let _ = senders.normal_tx.try_send(event);
+        return;
+    }
+
+    if ident_consumed {
+        let _ = senders.self_test_tx.try_send(event);
         return;
     }
 
@@ -303,6 +345,7 @@ struct HookShared {
     senders: HookSenderSet,
     clock: QpcClock,
     self_test_enabled: AtomicBool,
+    mouse_identification_enabled: AtomicBool,
     alive: AtomicBool,
     stop_requested: AtomicBool,
     clear_requested: AtomicBool,
@@ -358,12 +401,16 @@ extern "system" fn mouse_ll_hook_proc(code: i32, w_param: WPARAM, l_param: LPARA
                 raw.extra_info,
                 (raw.flags & LLMHF_INJECTED) != 0,
                 start_us,
+                ctx.shared
+                    .mouse_identification_enabled
+                    .load(Ordering::Relaxed),
             );
             if let Some(ev) = eval.event {
-                deliver_hook_event(
+                deliver_hook_event_ex(
                     ev,
                     &ctx.shared.senders,
                     ctx.shared.self_test_enabled.load(Ordering::Relaxed),
+                    eval.ident_consumed,
                 );
             }
             let end_us = ctx.shared.clock.now_micros();
@@ -523,6 +570,7 @@ impl HookHandle {
             senders,
             clock: QpcClock::new(),
             self_test_enabled: AtomicBool::new(false),
+            mouse_identification_enabled: AtomicBool::new(false),
             alive: AtomicBool::new(false),
             stop_requested: AtomicBool::new(false),
             clear_requested: AtomicBool::new(false),
@@ -668,6 +716,19 @@ impl HookHandle {
         self.shared.self_test_enabled.load(Ordering::Relaxed)
     }
 
+    /// 开启/关闭方案页「按键识别模式」（右键/中键/X1/X2 只识别高亮，屏蔽系统默认行为且不投递引擎）。
+    pub fn set_mouse_identification_enabled(&self, enabled: bool) {
+        self.shared
+            .mouse_identification_enabled
+            .store(enabled, Ordering::Relaxed);
+    }
+
+    pub fn is_mouse_identification_enabled(&self) -> bool {
+        self.shared
+            .mouse_identification_enabled
+            .load(Ordering::Relaxed)
+    }
+
     pub fn is_alive(&self) -> bool {
         self.shared.alive.load(Ordering::Acquire)
     }
@@ -754,11 +815,12 @@ mod tests {
             classify_mouse_message(WM_MOUSEMOVE, 0),
             MouseHookInput::Ignore
         );
-        let ev = evaluate_mouse_event(&mut state, &routing, WM_MOUSEMOVE, 0, 0, false, 1);
+        let ev = evaluate_mouse_event(&mut state, &routing, WM_MOUSEMOVE, 0, 0, false, 1, false);
         assert!(ev.event.is_none());
         assert!(!ev.should_swallow);
+        assert!(!ev.ident_consumed);
 
-        let unknown = evaluate_mouse_event(&mut state, &routing, 0x7FFF, 0, 0, false, 2);
+        let unknown = evaluate_mouse_event(&mut state, &routing, 0x7FFF, 0, 0, false, 2, false);
         assert!(unknown.event.is_none());
         assert!(!unknown.should_swallow);
         assert_eq!(state.suppressed_mouse_mask(), 0);
@@ -816,7 +878,16 @@ mod tests {
             true,
         ));
         let neg_data = ((-120_i16 as u16) as u32) << 16;
-        let neg = evaluate_mouse_event(&mut state, &routing, WM_MOUSEWHEEL, neg_data, 0, false, 9);
+        let neg = evaluate_mouse_event(
+            &mut state,
+            &routing,
+            WM_MOUSEWHEEL,
+            neg_data,
+            0,
+            false,
+            9,
+            false,
+        );
         assert!(!neg.should_swallow);
         let ev = neg.event.unwrap();
         assert_eq!(ev.kind, HookEventKind::Wheel);
@@ -825,7 +896,16 @@ mod tests {
         assert!(!ev.is_release());
 
         let pos_data = (240_u32) << 16;
-        let pos = evaluate_mouse_event(&mut state, &routing, WM_MOUSEWHEEL, pos_data, 0, false, 10);
+        let pos = evaluate_mouse_event(
+            &mut state,
+            &routing,
+            WM_MOUSEWHEEL,
+            pos_data,
+            0,
+            false,
+            10,
+            false,
+        );
         assert_eq!(pos.event.unwrap().extra_data, 240);
         assert_eq!(state.suppressed_mouse_mask(), 0);
 
@@ -855,8 +935,10 @@ mod tests {
             EXTRA_INFO_MAGIC as usize,
             true,
             11,
+            false,
         );
         assert!(!down.should_swallow);
+        assert!(!down.ident_consumed);
         let d_ev = down.event.unwrap();
         assert!(d_ev.is_self_injected() && d_ev.is_injected());
         assert_eq!(
@@ -1131,6 +1213,7 @@ mod tests {
             0,
             false,
             10,
+            false,
         );
         let u = evaluate_mouse_event(
             &mut state,
@@ -1140,6 +1223,7 @@ mod tests {
             0,
             false,
             20,
+            false,
         );
         assert!(d.should_swallow && u.should_swallow);
         assert!(d.event.is_some() && u.event.as_ref().is_some_and(HookEvent::is_release));
@@ -1164,14 +1248,14 @@ mod tests {
             true,
         ));
         assert!(
-            evaluate_mouse_event(&mut state, &routing, WM_MBUTTONDOWN, 0, 0, false, 1)
+            evaluate_mouse_event(&mut state, &routing, WM_MBUTTONDOWN, 0, 0, false, 1, false)
                 .should_swallow
         );
 
         // 模拟总开关关闭 + clear_suppression
         routing.triggers_enabled = false;
         state.clear_all_suppression();
-        let up = evaluate_mouse_event(&mut state, &routing, WM_MBUTTONUP, 0, 0, false, 2);
+        let up = evaluate_mouse_event(&mut state, &routing, WM_MBUTTONUP, 0, 0, false, 2, false);
         assert!(!up.should_swallow, "显式清空后物理 Up 放行给系统防卡键");
         assert!(up.event.as_ref().is_some_and(HookEvent::is_release));
 
@@ -1232,6 +1316,7 @@ mod tests {
             0x9999, // 非本软件魔数（第三方注入）
             true,
             10,
+            false,
         );
         assert!(
             d.should_swallow,
@@ -1240,6 +1325,103 @@ mod tests {
         let ev = d.event.unwrap();
         assert!(ev.is_injected() && !ev.is_self_injected());
         assert!(state.is_mouse_suppressed(PhysicalMouseButton::X2));
+    }
+
+    #[test]
+    fn ident_mode_consumes_right_middle_x1_x2_only_for_self_test_and_never_engine() {
+        let mut state = SuppressionState::new();
+        let mut routing = base_routing(true);
+        // 总开关开启且 X1 绑定 blockOriginal=true：识别模式下也绝不投递引擎/不触发。
+        routing.mouse_routes[PhysicalMouseButton::X1.index()] = Some(make_route(
+            TriggerSpec::mouse(PhysicalMouseButton::X1),
+            true,
+        ));
+        let down = evaluate_mouse_event(
+            &mut state,
+            &routing,
+            WM_XBUTTONDOWN,
+            u32::from(XBUTTON1) << 16,
+            0,
+            false,
+            10,
+            true,
+        );
+        let up = evaluate_mouse_event(
+            &mut state,
+            &routing,
+            WM_XBUTTONUP,
+            u32::from(XBUTTON1) << 16,
+            0,
+            false,
+            20,
+            true,
+        );
+        assert!(down.should_swallow && down.ident_consumed);
+        assert!(up.should_swallow && up.ident_consumed);
+        assert!(down.event.is_some() && up.event.is_some());
+        assert_eq!(state.suppressed_mouse_mask(), 0, "不得写入正常吞键掩码");
+        assert_eq!(state.ident_suppressed_mouse_mask(), 0);
+
+        // 左键永不屏蔽，仍走正常逻辑（未绑定 → 放行，不标记 ident_consumed）。
+        let left =
+            evaluate_mouse_event(&mut state, &routing, WM_LBUTTONDOWN, 0, 0, false, 30, true);
+        assert!(!left.should_swallow && !left.ident_consumed);
+
+        // 投递分流：识别消费事件只进 self_test_rx，不进 normal_rx / release_rx。
+        let (ntx, nrx) = bounded(8);
+        let (rtx, rrx) = bounded(8);
+        let (stx, srx) = bounded(8);
+        let senders = HookSenderSet::new(ntx, rtx, stx);
+        deliver_hook_event_ex(down.event.unwrap(), &senders, true, down.ident_consumed);
+        deliver_hook_event_ex(up.event.unwrap(), &senders, true, up.ident_consumed);
+        assert!(nrx.try_recv().is_err());
+        assert!(rrx.try_recv().is_err());
+        assert_eq!(srx.try_recv().unwrap().kind, HookEventKind::MouseDown);
+        assert_eq!(srx.try_recv().unwrap().kind, HookEventKind::MouseUp);
+    }
+
+    #[test]
+    fn ident_mode_unpaired_up_passes_through_system_but_still_not_to_engine() {
+        let mut state = SuppressionState::new();
+        let routing = base_routing(true);
+        let up = evaluate_mouse_event(&mut state, &routing, WM_RBUTTONUP, 0, 0, false, 5, true);
+        assert!(!up.should_swallow, "未置位 Up 放行给系统");
+        assert!(up.ident_consumed, "识别模式期间右键事件不投引擎");
+        let down = evaluate_mouse_event(&mut state, &routing, WM_RBUTTONDOWN, 0, 0, false, 6, true);
+        assert!(down.should_swallow);
+        assert!(state.is_mouse_ident_suppressed(PhysicalMouseButton::Right));
+        state.clear_all_suppression();
+        assert_eq!(state.ident_suppressed_mouse_mask(), 0);
+    }
+
+    #[test]
+    fn ident_mode_self_injected_still_passes_to_engine_count_only() {
+        let mut state = SuppressionState::new();
+        let routing = base_routing(true);
+        let down = evaluate_mouse_event(
+            &mut state,
+            &routing,
+            WM_RBUTTONDOWN,
+            0,
+            EXTRA_INFO_MAGIC as usize,
+            true,
+            7,
+            true,
+        );
+        assert!(!down.should_swallow && !down.ident_consumed);
+        let ev = down.event.unwrap();
+        assert!(ev.is_self_injected());
+        assert_eq!(state.ident_suppressed_mouse_mask(), 0);
+        let (ntx, nrx) = bounded(4);
+        let (rtx, _rrx) = bounded(4);
+        let (stx, srx) = bounded(4);
+        let senders = HookSenderSet::new(ntx, rtx, stx);
+        deliver_hook_event_ex(ev, &senders, true, down.ident_consumed);
+        assert!(
+            nrx.try_recv().is_ok(),
+            "自有注入照旧进 normal_tx 供引擎计数"
+        );
+        assert!(srx.try_recv().is_err());
     }
 
     #[test]

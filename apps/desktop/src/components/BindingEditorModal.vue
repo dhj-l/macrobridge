@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, reactive, ref, watch } from "vue";
+import { computed, onBeforeUnmount, reactive, ref, watch } from "vue";
 import {
   NAlert,
   NButton,
@@ -41,6 +41,10 @@ import {
   hotkeyComboLabel,
 } from "../utils/labels";
 import { extractDiagnostics } from "../utils/diagnostics";
+import {
+  estimateProgramDurationMs,
+  HOLD_REPEAT_WARNING_THRESHOLD_MS,
+} from "../utils/macroDuration";
 import HotkeyCaptureModal from "./HotkeyCaptureModal.vue";
 import DiagnosticList from "./DiagnosticList.vue";
 
@@ -75,6 +79,9 @@ const form = reactive<BindingFormState>({
 
 const saving = ref(false);
 const submitted = ref(false);
+const estimatedDurationMs = ref<number | null>(null);
+let durationFetchSeq = 0;
+let modalAlive = true;
 const serverError = ref<{ code: string; message: string; diagnostics: ReturnType<typeof extractDiagnostics> } | null>(null);
 const captureVisible = ref(false);
 let confirmedPrimaryButton = false;
@@ -194,6 +201,49 @@ watch(
   },
   { immediate: true },
 );
+
+// 异步获取所选宏 program 并估算完整执行耗时（带请求序号与卸载保护，防止竞态写回过期结果）。
+async function refreshEstimatedDuration(): Promise<void> {
+  const id = form.mode === "pressReleasePair" ? null : form.macroId;
+  const mySeq = ++durationFetchSeq;
+  if (!id) {
+    estimatedDurationMs.value = null;
+    return;
+  }
+  try {
+    const detail = await invokeCommand("get_macro", { id });
+    if (!modalAlive || mySeq !== durationFetchSeq) return;
+    estimatedDurationMs.value = estimateProgramDurationMs(detail.program);
+  } catch {
+    if (!modalAlive || mySeq !== durationFetchSeq) return;
+    estimatedDurationMs.value = null;
+  }
+}
+
+watch(
+  () => [props.show, form.mode, form.macroId] as const,
+  ([show]) => {
+    if (!show) return;
+    void refreshEstimatedDuration();
+  },
+  { immediate: true },
+);
+
+const showHoldRepeatDurationWarning = computed(
+  () =>
+    form.mode === "holdRepeat" &&
+    estimatedDurationMs.value !== null &&
+    estimatedDurationMs.value > HOLD_REPEAT_WARNING_THRESHOLD_MS,
+);
+
+function secondsText(ms: number | null): string {
+  return ((ms ?? 0) / 1000).toFixed(1);
+}
+
+onBeforeUnmount(() => {
+  modalAlive = false;
+  durationFetchSeq += 1;
+});
 
 function onBlockOriginalUpdate(val: boolean) {
   if (!val) {
@@ -345,6 +395,15 @@ async function saveBinding() {
           </div>
         </NRadioGroup>
       </div>
+
+      <NAlert
+        v-if="showHoldRepeatDurationWarning"
+        type="warning"
+        title="按住循环模式提示"
+        :bordered="false"
+      >
+        该宏完整执行约需 {{ secondsText(estimatedDurationMs) }} 秒，按住循环需一直按住，中途松开会立即停止；若是一次性连招建议选「单击执行一次」或「开关切换」。
+      </NAlert>
 
       <!-- 宏选择 -->
       <div v-if="form.mode !== 'pressReleasePair'" class="field-block" style="margin-bottom: 0">
