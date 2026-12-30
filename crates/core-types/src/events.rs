@@ -13,6 +13,8 @@ pub const EVENT_PROFILE_CHANGED: &str = "engine://profile-changed";
 pub const EVENT_TASKS_CHANGED: &str = "engine://tasks-changed";
 pub const EVENT_LOGS: &str = "engine://logs";
 pub const EVENT_SELF_TEST: &str = "engine://self-test";
+/// `engine://key-flash`：鼠标按键位置指示器实时高亮事件（阶段 2 增补，负载复用 `SelfTestEvent`）。
+pub const EVENT_KEY_FLASH: &str = "engine://key-flash";
 
 /// `engine://status` 负载：状态快照整体（总开关/急停/钩子/权限/激活方案变化时推送）。
 pub type EngineStatusEvent = EngineStatusDto;
@@ -56,6 +58,7 @@ pub enum SelfTestEventKind {
 }
 
 /// `engine://self-test` 负载：仅自检会话开启期间推送离散事件（绝不含鼠标移动）。
+/// 同时复用为 `engine://key-flash` 负载（阶段 2 按键位置高亮，仅含非注入物理鼠标按下/松开）。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct SelfTestEvent {

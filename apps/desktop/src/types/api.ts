@@ -170,8 +170,8 @@ export type LogLevel = "error" | "warning" | "info" | "debug";
 export type KeyboardMode = "virtualKey" | "scanCode";
 export type PrecisionMode = "balanced" | "extreme";
 export type TaskRunState = "running" | "stopping";
-export type ProfileSwitchSource = "hotkey" | "tray" | "ui" | "startup";
 export type SelfTestEventKind = "mouseDown" | "mouseUp" | "keyDown" | "keyUp";
+export type ProfileSwitchSource = "hotkey" | "tray" | "ui" | "startup";
 export type HookEventKind = "mouseDown" | "mouseUp" | "keyDown" | "keyUp" | "wheel";
 
 export interface CommandContractMap {
@@ -302,6 +302,10 @@ export interface CommandContractMap {
   save_macro_candidates: {
     args: SaveMacroCandidatesArgs;
     result: MacroDetailDto[];
+  };
+  set_key_flash_enabled: {
+    args: SetKeyFlashEnabledArgs;
+    result: null;
   };
   set_master_enabled: {
     args: SetMasterEnabledArgs;
@@ -797,6 +801,12 @@ export interface SaveCandidatesRequest {
   items: SaveCandidateItem[];
   options: ParseOptions;
 }
+/**
+ * 阶段 2 增补：开启/关闭鼠标按键位置实时高亮推送（幂等）。
+ */
+export interface SetKeyFlashEnabledArgs {
+  enabled: boolean;
+}
 export interface SetMasterEnabledArgs {
   enabled: boolean;
 }
@@ -821,11 +831,27 @@ export interface UpsertBindingArgs {
   profileId: string;
 }
 export interface EventContractMap {
+  "engine://key-flash": SelfTestEvent;
   "engine://logs": LogsBatchEvent;
   "engine://profile-changed": ProfileChangedEvent;
   "engine://self-test": SelfTestEvent;
   "engine://status": EngineStatusDto;
   "engine://tasks-changed": TasksChangedEvent;
+}
+/**
+ * `engine://self-test` 负载：仅自检会话开启期间推送离散事件（绝不含鼠标移动）。
+ * 同时复用为 `engine://key-flash` 负载（阶段 2 按键位置高亮，仅含非注入物理鼠标按下/松开）。
+ */
+export interface SelfTestEvent {
+  button?: PhysicalMouseButton | null;
+  isInjected: boolean;
+  isSelfInjected: boolean;
+  key?: KeyRef | null;
+  kind: SelfTestEventKind;
+  summary: string;
+  timestampMicros: number;
+  vk?: number | null;
+  wouldTrigger: boolean;
 }
 /**
  * `engine://logs` 负载：最多每 200ms 或累计 50 条推送一批。
@@ -841,20 +867,6 @@ export interface ProfileChangedEvent {
   name: string;
   profileId: string;
   source: ProfileSwitchSource;
-}
-/**
- * `engine://self-test` 负载：仅自检会话开启期间推送离散事件（绝不含鼠标移动）。
- */
-export interface SelfTestEvent {
-  button?: PhysicalMouseButton | null;
-  isInjected: boolean;
-  isSelfInjected: boolean;
-  key?: KeyRef | null;
-  kind: SelfTestEventKind;
-  summary: string;
-  timestampMicros: number;
-  vk?: number | null;
-  wouldTrigger: boolean;
 }
 /**
  * `engine://tasks-changed` 负载：合并后以最多 10Hz 推送一次的聚合快照。
@@ -925,6 +937,7 @@ export const EVENT_NAMES = {
   tasksChanged: "engine://tasks-changed",
   logs: "engine://logs",
   selfTest: "engine://self-test",
+  keyFlash: "engine://key-flash",
 } as const satisfies Record<string, EngineEventName>;
 
 /** PRD 19.2 核心错误码常量（完整基线见 docs/api-contract.md 第 8 节）。 */

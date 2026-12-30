@@ -272,6 +272,10 @@ body,
   display: flex;
   flex-direction: column;
   gap: 9px;
+  transition:
+    border-color 140ms ease,
+    box-shadow 140ms ease,
+    background 140ms ease;
 }
 
 .slot-card.slot-unbound {
@@ -281,6 +285,15 @@ body,
 .slot-card.slot-danger {
   border-color: #fdba74;
   background: #fffbeb;
+}
+
+/* 鼠标按键位置指示器联动：对应槽位卡片短暂高亮边框与浅底色 */
+.slot-card.is-press-flash {
+  border-color: #2563eb;
+  background: #eff6ff;
+  box-shadow:
+    0 0 0 2px rgba(37, 99, 235, 0.35),
+    0 0 14px rgba(37, 99, 235, 0.35);
 }
 
 .slot-title {

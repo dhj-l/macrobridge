@@ -1,4 +1,4 @@
-//! Tauri 2 桌面壳入口：注册 42 个冻结 command、5 个事件转发、系统托盘、非抢焦点提示、单实例与 UAC 交接。
+//! Tauri 2 桌面壳入口：注册 42 个冻结 command + 阶段 2 增补 `set_key_flash_enabled`、事件转发（含 `engine://key-flash`）、系统托盘、非抢焦点提示、单实例与 UAC 交接。
 
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
@@ -215,6 +215,7 @@ pub fn run() {
             commands::stop_input_self_test,
             commands::test_simulate_mouse_action,
             commands::cancel_request,
+            commands::set_key_flash_enabled,
         ])
         .build(tauri::generate_context!())
         .expect("error while building MacroBridge Tauri application");

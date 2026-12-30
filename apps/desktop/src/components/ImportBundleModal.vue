@@ -134,9 +134,10 @@ async function runCommit() {
     <div class="stack" style="gap: 12px">
       <div>
         <div class="field-label">配置包文件路径（.json，包含 exportFormat = macrobridge.bundle）</div>
-        <div class="form-row" style="margin-bottom: 4px; flex-wrap: nowrap">
+        <div class="form-row" style="margin-bottom: 4px">
           <NInput
             v-model:value="path"
+            style="flex: 1 1 220px; min-width: 0"
             placeholder="例如：C:\Users\你的用户名\Documents\macrobridge-bundle.json"
             clearable
             @keyup.enter="runPreview"

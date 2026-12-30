@@ -20,6 +20,7 @@ export const EVENT_NAMES = {
   tasksChanged: "engine://tasks-changed",
   logs: "engine://logs",
   selfTest: "engine://self-test",
+  keyFlash: "engine://key-flash",
 } as const satisfies Record<string, EngineEventName>;
 
 /** PRD 19.2 核心错误码常量（完整基线见 docs/api-contract.md 第 8 节）。 */

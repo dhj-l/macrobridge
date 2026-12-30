@@ -725,10 +725,15 @@ const hotkeyBasicFields = [
 
         <div class="panel" style="background: #f8fafc; padding: 12px 14px">
           <div class="field-label">配置包导出（包含宏库与方案，不含本机日志、临时窗口状态）</div>
-          <div class="form-row" style="flex-wrap: nowrap">
-            <NInput v-model:value="exportPath" placeholder="输入导出文件完整路径（.json）" clearable />
+          <div class="form-row">
+            <NInput
+              v-model:value="exportPath"
+              style="flex: 1 1 220px; min-width: 0"
+              placeholder="输入导出文件完整路径（.json）"
+              clearable
+            />
             <NButton secondary style="flex-shrink: 0" @click="chooseExportPath">选择保存位置…</NButton>
-            <NButton type="primary" :loading="exporting" @click="exportBundle">导出配置包</NButton>
+            <NButton type="primary" style="flex-shrink: 0" :loading="exporting" @click="exportBundle">导出配置包</NButton>
           </div>
           <div class="muted small-text">
             {{ isTauriEnv() ? "桌面版使用系统保存对话框，由后端原子写入配置包 JSON。" : "浏览器 Mock 模式可手填路径（点击「选择保存位置」可填入示例路径）；Mock 不会真实写磁盘文件。桌面版使用系统文件对话框。" }}
