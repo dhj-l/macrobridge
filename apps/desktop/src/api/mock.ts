@@ -8,6 +8,7 @@ import { ApiRequestError } from "./ipc";
 import type {
   AppConfig,
   AppSettings,
+  AutoSwitchStatusDto,
   Binding,
   CommandArgs,
   CommandName,
@@ -85,6 +86,11 @@ interface MockStore {
   rateLimitedCount: number;
   selfInjectedFilteredCount: number;
   runningTasks: Map<string, ActiveTaskEntry>;
+  autoSwitchLocked: boolean;
+  autoSwitchLockUntil?: number;
+  autoSwitchForeground?: string;
+  autoSwitchMatchedProfileId?: string;
+  autoSwitchLastAt?: string;
 }
 
 type AnyListener = (payload: unknown) => void;
@@ -158,6 +164,12 @@ function defaultSettings(): AppSettings {
       emergencyStop: combo("F12", true, true, true),
     },
     ghubActionButtonMap: ["Left", "Middle", "Right", "X1", "X2"],
+    autoSwitch: {
+      enabled: true,
+      defaultProfileId: "",
+      manualLockMinutes: 30,
+      foregroundPollMs: 250,
+    },
   };
 }
 
@@ -325,6 +337,7 @@ function seedStore(): MockStore {
       ],
       createdAt: nowIso(),
       updatedAt: nowIso(),
+      autoSwitchRule: { processNames: [], excludePathSubstrings: [] },
     },
     {
       id: "profile-game",
@@ -341,6 +354,7 @@ function seedStore(): MockStore {
       ],
       createdAt: nowIso(),
       updatedAt: nowIso(),
+      autoSwitchRule: { processNames: ["yuanshen.exe"], excludePathSubstrings: [] },
     },
   ];
 
@@ -377,6 +391,7 @@ function seedStore(): MockStore {
     rateLimitedCount: 0,
     selfInjectedFilteredCount: 0,
     runningTasks: new Map(),
+    autoSwitchLocked: false,
   };
 }
 
@@ -677,8 +692,36 @@ export function createMockTransport(): IpcTransport {
       rateLimitedCount: state.rateLimitedCount,
       selfInjectedFilteredCount: state.selfInjectedFilteredCount,
       activeTestSession: activeTest ? { ...activeTest.dto } : null,
+      autoSwitchLocked: isAutoSwitchLocked(),
     };
     if (state.statusMessage) out.statusMessage = state.statusMessage;
+    return out;
+  }
+
+  function isAutoSwitchLocked(): boolean {
+    if (!state.autoSwitchLocked) return false;
+    if (state.autoSwitchLockUntil !== undefined) {
+      if (Date.now() >= state.autoSwitchLockUntil) {
+        state.autoSwitchLocked = false;
+        state.autoSwitchLockUntil = undefined;
+        return false;
+      }
+    }
+    return true;
+  }
+
+  function autoSwitchStatusDto(): AutoSwitchStatusDto {
+    const locked = isAutoSwitchLocked();
+    const out: AutoSwitchStatusDto = {
+      enabled: state.config.settings.autoSwitch?.enabled ?? true,
+      locked,
+    };
+    if (locked && state.autoSwitchLockUntil !== undefined && Number.isFinite(state.autoSwitchLockUntil)) {
+      out.lockRemainingSec = Math.max(1, Math.ceil((state.autoSwitchLockUntil - Date.now()) / 1000));
+    }
+    if (state.autoSwitchForeground) out.currentForegroundProcess = state.autoSwitchForeground;
+    if (state.autoSwitchMatchedProfileId) out.matchedProfileId = state.autoSwitchMatchedProfileId;
+    if (state.autoSwitchLastAt) out.lastAutoSwitchAt = state.autoSwitchLastAt;
     return out;
   }
 
@@ -857,6 +900,11 @@ export function createMockTransport(): IpcTransport {
     }
     state.config.activeProfileId = target.id;
     state.generation += 1;
+    // 手动切换（Mock）：进入手动锁定状态
+    const minutes = state.config.settings.autoSwitch?.manualLockMinutes ?? 30;
+    state.autoSwitchLocked = true;
+    state.autoSwitchLockUntil =
+      minutes === 0 ? Number.POSITIVE_INFINITY : Date.now() + minutes * 60_000;
     emit("engine://profile-changed", {
       profileId: target.id,
       name: target.name,
@@ -1670,6 +1718,7 @@ export function createMockTransport(): IpcTransport {
           bindings,
           createdAt: nowIso(),
           updatedAt: nowIso(),
+          autoSwitchRule: { processNames: [], excludePathSubstrings: [] },
         };
         state.config.profiles.push(p);
         return structuredClone(p);
@@ -2323,6 +2372,39 @@ export function createMockTransport(): IpcTransport {
           pushLog("info", "已关闭鼠标按键识别模式，已恢复鼠标默认行为");
         }
         return null;
+      }
+      case "get_auto_switch_status":
+        return autoSwitchStatusDto();
+      case "unlock_auto_switch": {
+        state.autoSwitchLocked = false;
+        state.autoSwitchLockUntil = undefined;
+        emitStatus();
+        return autoSwitchStatusDto();
+      }
+      case "update_profile_auto_switch_rule": {
+        const a = args as CommandArgs<"update_profile_auto_switch_rule">;
+        const p = requireProfile(a.profileId);
+        const validateList = (list: string[], label: string) => {
+          if (list.length > 32) {
+            throw new ApiRequestError("CONFIG_SCHEMA_INVALID", `${label}数量超过上限 32`);
+          }
+          for (const raw of list) {
+            if (!raw.trim()) {
+              throw new ApiRequestError("CONFIG_SCHEMA_INVALID", `${label}不能包含空字符串`);
+            }
+            if (raw.trim().length > 260) {
+              throw new ApiRequestError("CONFIG_SCHEMA_INVALID", `${label}单条长度不能超过 260 字符`);
+            }
+            if (label === "进程名规则" && raw.split("||").some((part) => !part.trim())) {
+              throw new ApiRequestError("CONFIG_SCHEMA_INVALID", "进程名规则使用 || 分隔时存在空模式");
+            }
+          }
+        };
+        validateList(a.rule.processNames ?? [], "进程名规则");
+        validateList(a.rule.excludePathSubstrings ?? [], "排除路径子串");
+        p.autoSwitchRule = structuredClone(a.rule);
+        p.updatedAt = nowIso();
+        return structuredClone(p);
       }
       default: {
         const _exhaustive: never = command;

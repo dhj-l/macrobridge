@@ -8,10 +8,10 @@ use std::sync::Arc;
 use app_service::AppService;
 use core_types::dto::{ParseOptionsDto, ParseOutcomeDto, SourceInputDto};
 use core_types::{
-    AdapterInfo, ApiError, AppSettings, Binding, DetectionDto, DryRunTraceDto, EngineStatusDto,
-    ExportXmbcDto, ImportPreviewDto, ImportResolutionDto, LogEntryDto, MacroDetailDto,
-    MacroSummaryDto, Profile, ProfilesStateDto, RunningTaskDto, SaveCandidateRequest,
-    SaveCandidatesRequest, TestSessionDto,
+    AdapterInfo, ApiError, AppSettings, AutoSwitchStatusDto, Binding, DetectionDto, DryRunTraceDto,
+    EngineStatusDto, ExportXmbcDto, ImportPreviewDto, ImportResolutionDto, LogEntryDto,
+    MacroDetailDto, MacroSummaryDto, Profile, ProfileAutoSwitchRule, ProfilesStateDto,
+    RunningTaskDto, SaveCandidateRequest, SaveCandidatesRequest, TestSessionDto,
 };
 use tauri::{AppHandle, State};
 
@@ -421,6 +421,29 @@ pub async fn set_mouse_identification_mode(
     s.set_mouse_identification_mode(enabled)
 }
 
+// ===== 阶段 1 增补：按应用自动切换方案 =====
+
+#[tauri::command]
+pub async fn get_auto_switch_status(s: ServiceState<'_>) -> Result<AutoSwitchStatusDto, ApiError> {
+    s.get_auto_switch_status()
+}
+
+#[tauri::command]
+pub async fn unlock_auto_switch(s: ServiceState<'_>) -> Result<AutoSwitchStatusDto, ApiError> {
+    let svc = s.inner().clone();
+    blocking(move || svc.unlock_auto_switch()).await
+}
+
+#[tauri::command]
+pub async fn update_profile_auto_switch_rule(
+    s: ServiceState<'_>,
+    profile_id: String,
+    rule: ProfileAutoSwitchRule,
+) -> Result<Profile, ApiError> {
+    let svc = s.inner().clone();
+    blocking(move || svc.update_profile_auto_switch_rule(profile_id, rule)).await
+}
+
 /// 供单元测试核对本文件命令函数数量与契约名称完全一致。
 #[cfg(test)]
 pub fn registered_command_names_in_source_order() -> Vec<&'static str> {
@@ -469,6 +492,9 @@ pub fn registered_command_names_in_source_order() -> Vec<&'static str> {
         "cancel_request",
         "set_key_flash_enabled",
         "set_mouse_identification_mode",
+        "get_auto_switch_status",
+        "unlock_auto_switch",
+        "update_profile_auto_switch_rule",
     ]
 }
 
@@ -477,7 +503,7 @@ mod tests {
     #[test]
     fn all_command_names_match_core_ipc_contract_exactly() {
         let ours = super::registered_command_names_in_source_order();
-        assert_eq!(ours.len(), 44);
+        assert_eq!(ours.len(), 47);
         let mut a = ours.clone();
         let mut b: Vec<&'static str> = core_types::ipc::ALL_COMMAND_NAMES.to_vec();
         a.sort_unstable();

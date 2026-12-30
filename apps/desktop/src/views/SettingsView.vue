@@ -31,6 +31,7 @@ import {
   validateHotkeySettings,
 } from "../utils/bindingRules";
 import { extractDiagnostics } from "../utils/diagnostics";
+import { validateAutoSwitchSettings } from "../utils/autoSwitch";
 import {
   hotkeyComboLabel,
   keyRefLabel,
@@ -82,9 +83,19 @@ onBeforeUnmount(() => {
   }
 });
 
+function defaultAutoSwitchSettings() {
+  return {
+    enabled: true,
+    defaultProfileId: "",
+    manualLockMinutes: 30,
+    foregroundPollMs: 250,
+  };
+}
+
 async function loadSettings() {
   try {
     const s = await invokeCommand("get_settings", {});
+    if (!s.autoSwitch) s.autoSwitch = defaultAutoSwitchSettings();
     settingsDraft.value = structuredClone(s);
     savedJson.value = JSON.stringify(s);
     engineStore.settings = structuredClone(s);
@@ -93,6 +104,21 @@ async function loadSettings() {
     saveError.value = { code: err.code, message: err.message, diagnostics: [] };
   }
 }
+
+const autoSwitchModel = computed(() => {
+  const s = settingsDraft.value;
+  if (!s) return defaultAutoSwitchSettings();
+  if (!s.autoSwitch) s.autoSwitch = defaultAutoSwitchSettings();
+  return s.autoSwitch;
+});
+
+const autoSwitchProfileOptions = computed(() => {
+  const opts = [{ label: "（空 = 按顺序第一套方案兜底）", value: "" }];
+  for (const p of [...engineStore.profiles].sort((a, b) => a.order - b.order)) {
+    opts.push({ label: p.name, value: p.id });
+  }
+  return opts;
+});
 
 const isDirty = computed(() =>
   settingsDraft.value ? JSON.stringify(settingsDraft.value) !== savedJson.value : false,
@@ -210,6 +236,13 @@ function clientSaveErrors(): string[] {
   }
   if (s.ghubActionButtonMap.length !== 5) {
     errors.push("ghubActionButtonMap 必须包含 5 个鼠标按键映射");
+  }
+  if (s.autoSwitch) {
+    const autoErr = validateAutoSwitchSettings({
+      manualLockMinutes: s.autoSwitch.manualLockMinutes ?? 30,
+      foregroundPollMs: s.autoSwitch.foregroundPollMs ?? 250,
+    });
+    if (autoErr) errors.push(autoErr);
   }
   return errors;
 }
@@ -570,6 +603,60 @@ const hotkeyBasicFields = [
               ⚠ 极致时序模式允许在短窗口内自旋等待以提高定时精度，会增加瞬时 CPU 占用；日常办公建议保持「均衡」。
             </span>
             <span v-else class="setting-desc">均衡模式使用高精度可等待定时器混合调度，满足空闲 CPU ≤ 1% 目标。</span>
+          </div>
+        </div>
+      </div>
+
+      <!-- 2.5 按应用自动切换方案 -->
+      <div class="panel">
+        <div class="panel-header">
+          <h2 class="panel-title">按应用自动切换</h2>
+          <span class="muted small-text">规则优先级：手动锁定 &gt; 指定应用规则 &gt; 默认方案；本软件自身进程在前台不触发</span>
+        </div>
+        <div class="settings-grid">
+          <div class="setting-item">
+            <span class="setting-label">启用按应用自动切换（autoSwitch.enabled）</span>
+            <div>
+              <NSwitch v-model:value="autoSwitchModel.enabled" />
+            </div>
+            <span class="setting-desc">
+              开启后后台线程按前台窗口进程名自动切换方案；各方案的进程名/排除路径规则在「方案配置」页编辑。
+            </span>
+          </div>
+
+          <div class="setting-item">
+            <span class="setting-label">默认方案（defaultProfileId）</span>
+            <NSelect
+              v-model:value="autoSwitchModel.defaultProfileId"
+              :options="autoSwitchProfileOptions"
+            />
+            <span class="setting-desc">
+              无任何应用规则命中时切换到该方案；留空表示按方案顺序第一套兜底；若填写的方案被删除将回退到第一套并记录 Warning 日志。
+            </span>
+          </div>
+
+          <div class="setting-item">
+            <span class="setting-label">手动切换后锁定分钟数（manualLockMinutes，0～1440）</span>
+            <NInputNumber
+              v-model:value="autoSwitchModel.manualLockMinutes"
+              :min="0"
+              :max="1440"
+              :precision="0"
+            />
+            <span class="setting-desc">
+              默认 30 分钟；手动切换（界面/热键/托盘）后在该时间内不自动切换。<strong>填 0 表示一直锁定，直到在「方案配置」页点击「解除锁定」</strong>（重启后锁定状态不保留）。
+            </span>
+          </div>
+
+          <div class="setting-item">
+            <span class="setting-label">前台检测间隔 ms（foregroundPollMs，100～2000，高级）</span>
+            <NInputNumber
+              v-model:value="autoSwitchModel.foregroundPollMs"
+              :min="100"
+              :max="2000"
+              :precision="0"
+            />
+            <span class="setting-desc">后台监听线程使用可唤醒等待轮询前台窗口的间隔（默认 250 ms），空闲时不忙循环。</span>
           </div>
         </div>
       </div>

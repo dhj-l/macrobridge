@@ -582,6 +582,21 @@ const unlisten = await listenEvent(EVENT_NAMES.profileChanged, (p) => {
 - **日志与前端**：脚本 `OutputLogMessage` 进入运行日志（前缀 `[G HUB Lua <宏名>]`，每会话限 400 行）；前端导入预览显示「G HUB Lua 运行时脚本（沙箱）」徽章并隐藏步骤/XMBC 预览；宏详情隐藏步骤编辑/XMBC 导出/真实测试并给出原因；绑定编辑器可选择运行时宏（标注「Lua 沙箱运行时」）。
 
 
+#### 阶段 1 增补：按应用自动切换方案（V1.1-2）
+
+- **契约增量（47 个命令，旧 44 个签名/语义不变）**：
+  - 新增命令 `get_auto_switch_status {}` → `AutoSwitchStatusDto { enabled, locked, lockRemainingSec?, currentForegroundProcess?, matchedProfileId?, lastAutoSwitchAt? }`；
+  - 新增命令 `unlock_auto_switch {}` → `AutoSwitchStatusDto`（立即解除手动锁定并同步重新评估，命中则切换）；
+  - 新增命令 `update_profile_auto_switch_rule { profileId, rule: ProfileAutoSwitchRule }` → `Profile`（保存方案规则）；
+  - `EngineStatusDto` 新增可选 `autoSwitchLocked: boolean`（默认 false），`ProfileChangedEvent.source` 联合新增 `"auto"`；其余旧字段语义不变。
+- **数据模型（全部 `serde(default)` 向后兼容，config schema 仍为 v1）**：
+  - `Profile.autoSwitchRule { processNames: string[], excludePathSubstrings: string[] }`：进程名/通配模式（`*`/`?`，大小写不敏感，支持 `||` 分隔多个；空列表不参与规则匹配）与排除路径子串（前台 exe 完整路径包含任一子串则不匹配）；每类最多 32 条、单条 ≤260 字符、空串/空 `||` 段校验报 `CONFIG_SCHEMA_INVALID`。
+  - `AppSettings.autoSwitch { enabled=true, defaultProfileId="", manualLockMinutes=30(0..=1440), foregroundPollMs=250(100..=2000) }`；`defaultProfileId` 非空但不存在时 `AppConfig::validate` 给出 Warning 并在运行时回退到 `order` 最小方案、日志记 Warning（仅一次）。
+  - 纯逻辑解析在 `core_types::auto_switch`：`resolve_auto_switch_target(AutoSwitchContext)`，优先级 手动锁定 > 按 `order` 升序首个匹配规则 > 默认方案；禁用/锁定/无前台信息/本软件自身进程/目标即当前方案返回 `None`（不产生切换）。
+- **前台探测与监听线程**：`win-platform::foreground` 用 `GetForegroundWindow` + `GetWindowThreadProcessId` + `OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION)` + `QueryFullProcessImageNameW` 探测（失败返回 `None` 不 panic，unsafe 隔离在 `win32/foreground.rs`）；`app-service` 定义可注入 `ForegroundProvider`（生产 `WinForegroundProvider`，测试注入 Mock；关闭 OS 钩子时默认 `NullForegroundProvider` 绝不读真实桌面）。独立 OS 线程 `macrobridge-auto-switch` 使用 Condvar 超时（`foregroundPollMs`）可唤醒等待；设置/规则/配置变更、`unlock_auto_switch` 立即唤醒评估；退出时快速停止并 join。
+- **原子切换与锁定**：自动切换复用 `EngineControlCommand::ApplyProfileSwitch`（`source=auto`）完成世代+1、取消旧任务、逆序释放账本、Release Barrier、换路由、`engine://profile-changed`/`engine://status` 推送与运行时脚本会话切换；不抢焦点、不弹窗、不自动开启总开关/解除急停。自动切换不设置手动锁定；手动切换（`switch_profile` / `switch_profile_relative` / 全局热键 / 托盘 / 界面）才设置锁定截止时间 = 现在 + `manualLockMinutes`（0 为一直锁定直到解锁；锁定仅内存状态，重启不保留）。
+- **前端**：设置页新增「按应用自动切换」分组（启用、默认方案、锁定分钟数含 0=直到解锁说明、检测间隔）；方案配置页显示当前前台进程/命中方案/锁定剩余时间与「解除锁定」按钮（窗口不可见时停止 1s 状态轮询），并在方案面板编辑进程名/排除路径规则；`utils/autoSwitch.ts` 提供纯逻辑解析/校验/倒计时格式化并配 `node:test`。
+
 ---
 
 ## 8. 错误码总表

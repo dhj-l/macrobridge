@@ -175,7 +175,15 @@ export type KeyboardMode = "virtualKey" | "scanCode";
 export type PrecisionMode = "balanced" | "extreme";
 export type TaskRunState = "running" | "stopping";
 export type SelfTestEventKind = "mouseDown" | "mouseUp" | "keyDown" | "keyUp";
-export type ProfileSwitchSource = "hotkey" | "tray" | "ui" | "startup";
+export type ProfileSwitchSource =
+  | "hotkey"
+  | "tray"
+  | "ui"
+  | "startup"
+  /**
+   * 阶段 1：按前台应用规则自动切换。
+   */
+  | "auto";
 export type HookEventKind = "mouseDown" | "mouseUp" | "keyDown" | "keyUp" | "wheel";
 
 export interface CommandContractMap {
@@ -234,6 +242,10 @@ export interface CommandContractMap {
   export_macro_xmbc: {
     args: IdArgs;
     result: ExportXmbcDto;
+  };
+  get_auto_switch_status: {
+    args: NoArgs;
+    result: AutoSwitchStatusDto;
   };
   get_engine_status: {
     args: NoArgs;
@@ -347,6 +359,14 @@ export interface CommandContractMap {
     args: TestSimulateMouseActionArgs;
     result: null;
   };
+  unlock_auto_switch: {
+    args: NoArgs;
+    result: AutoSwitchStatusDto;
+  };
+  update_profile_auto_switch_rule: {
+    args: UpdateProfileAutoSwitchRuleArgs;
+    result: Profile;
+  };
   update_settings: {
     args: UpdateSettingsArgs;
     result: AppSettings;
@@ -434,6 +454,10 @@ export interface CreateProfileArgs {
   name: string;
 }
 export interface Profile {
+  /**
+   * 按应用自动切换规则（阶段 1 新增；缺省空规则保证旧配置兼容）。
+   */
+  autoSwitchRule?: ProfileAutoSwitchRule;
   bindings: Binding[];
   createdAt: string;
   id: string;
@@ -441,6 +465,16 @@ export interface Profile {
   notes: string;
   order: number;
   updatedAt: string;
+}
+export interface ProfileAutoSwitchRule {
+  /**
+   * 前台进程完整 exe 路径包含任一子串（大小写不敏感）则不匹配该方案。
+   */
+  excludePathSubstrings?: string[];
+  /**
+   * 进程名或带 `*`/`?` 通配的模式（大小写不敏感；支持用 `||` 分隔多个模式）。
+   */
+  processNames?: string[];
 }
 export interface Binding {
   blockOriginal: boolean;
@@ -530,6 +564,10 @@ export interface EngineStatusDto {
   activeProfileName: string;
   activeTaskCount: number;
   activeTestSession?: TestSessionDto | null;
+  /**
+   * 当前是否处于手动切换后的自动切换锁定状态（阶段 1 新增可选字段，默认 false）。
+   */
+  autoSwitchLocked?: boolean;
   effectiveEnabled: boolean;
   emergencyStopped: boolean;
   hookStatus: HookStatus;
@@ -594,6 +632,17 @@ export interface SuggestedFix {
   kind: SuggestedFixKind;
   payload: unknown;
 }
+/**
+ * 按应用自动切换状态（阶段 1 V1.1-2）。
+ */
+export interface AutoSwitchStatusDto {
+  currentForegroundProcess?: string | null;
+  enabled: boolean;
+  lastAutoSwitchAt?: string | null;
+  lockRemainingSec?: number | null;
+  locked: boolean;
+  matchedProfileId?: string | null;
+}
 export interface GetRecentLogsArgs {
   limit?: number;
 }
@@ -605,6 +654,10 @@ export interface LogEntryDto {
   timestamp: string;
 }
 export interface AppSettings {
+  /**
+   * 按应用自动切换方案设置（阶段 1 新增；缺省默认值保证旧配置兼容）。
+   */
+  autoSwitch?: AutoSwitchSettings;
   clickHoldMs: number;
   /**
    * 罗技动作编号 1..=5 对应宏鼠标键（默认 `[Left, Middle, Right, X1, X2]`，高级覆盖）。
@@ -618,6 +671,24 @@ export interface AppSettings {
   maxInputEventsPerSecond: number;
   precisionMode: PrecisionMode;
   restoreMasterStateOnLaunch: boolean;
+}
+/**
+ * 全局「按应用自动切换」设置（阶段 1 V1.1-2）。
+ */
+export interface AutoSwitchSettings {
+  /**
+   * 空 = 按 order 最小的一套方案兜底；填了但不存在时回退到 order 最小并记 Warning 日志。
+   */
+  defaultProfileId?: string;
+  enabled?: boolean;
+  /**
+   * 前台窗口检测间隔（毫秒，范围 100..=2000）。
+   */
+  foregroundPollMs?: number;
+  /**
+   * 手动切换后的锁定分钟数（0 表示一直锁定直到用户明确解除；范围 0..=1440）。
+   */
+  manualLockMinutes?: number;
 }
 export interface HotkeySettings {
   directProfiles: (HotkeyCombo | null)[];
@@ -846,6 +917,13 @@ export interface TestMacroLiveArgs {
 }
 export interface TestSimulateMouseActionArgs {
   buttonNumber: number;
+}
+/**
+ * 阶段 1 增补：保存某方案的「按应用自动切换」规则。
+ */
+export interface UpdateProfileAutoSwitchRuleArgs {
+  profileId: string;
+  rule: ProfileAutoSwitchRule;
 }
 export interface UpdateSettingsArgs {
   patch: AppSettings;

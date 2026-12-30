@@ -245,6 +245,9 @@ pub fn run() {
             commands::cancel_request,
             commands::set_key_flash_enabled,
             commands::set_mouse_identification_mode,
+            commands::get_auto_switch_status,
+            commands::unlock_auto_switch,
+            commands::update_profile_auto_switch_rule,
         ])
         .build(tauri::generate_context!())
         .expect("error while building MacroBridge Tauri application");

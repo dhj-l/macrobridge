@@ -25,6 +25,154 @@ fn default_repeat_interval_ms() -> u32 {
 fn default_true() -> bool {
     true
 }
+fn default_manual_lock_minutes() -> u32 {
+    30
+}
+fn default_foreground_poll_ms() -> u32 {
+    250
+}
+
+/// 每方案「按应用自动切换」规则（阶段 1 V1.1-2，全部 `serde(default)` 向后兼容）。
+pub const MAX_AUTO_SWITCH_PATTERNS: usize = 32;
+pub const MAX_AUTO_SWITCH_PATTERN_CHARS: usize = 260;
+
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct ProfileAutoSwitchRule {
+    /// 进程名或带 `*`/`?` 通配的模式（大小写不敏感；支持用 `||` 分隔多个模式）。
+    #[serde(default)]
+    pub process_names: Vec<String>,
+    /// 前台进程完整 exe 路径包含任一子串（大小写不敏感）则不匹配该方案。
+    #[serde(default)]
+    pub exclude_path_substrings: Vec<String>,
+}
+
+impl ProfileAutoSwitchRule {
+    pub fn is_empty(&self) -> bool {
+        self.process_names.is_empty() && self.exclude_path_substrings.is_empty()
+    }
+
+    pub fn validate(&self) -> Vec<Diagnostic> {
+        let mut out = Vec::new();
+        if self.process_names.len() > MAX_AUTO_SWITCH_PATTERNS {
+            out.push(Diagnostic::error(
+                codes::CONFIG_SCHEMA_INVALID,
+                format!(
+                    "按应用自动切换进程名规则数 {} 超过上限 {MAX_AUTO_SWITCH_PATTERNS}",
+                    self.process_names.len()
+                ),
+            ));
+        }
+        for (idx, raw) in self.process_names.iter().enumerate() {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                out.push(Diagnostic::error(
+                    codes::CONFIG_SCHEMA_INVALID,
+                    format!("按应用自动切换进程名规则第 {} 条为空字符串", idx + 1),
+                ));
+                continue;
+            }
+            if trimmed.chars().count() > MAX_AUTO_SWITCH_PATTERN_CHARS {
+                out.push(Diagnostic::error(
+                    codes::CONFIG_SCHEMA_INVALID,
+                    format!(
+                        "按应用自动切换进程名规则第 {} 条长度超过 {MAX_AUTO_SWITCH_PATTERN_CHARS} 字符",
+                        idx + 1
+                    ),
+                ));
+            }
+            if raw.split("||").any(|part| part.trim().is_empty()) {
+                out.push(Diagnostic::error(
+                    codes::CONFIG_SCHEMA_INVALID,
+                    format!(
+                        "按应用自动切换进程名规则第 {} 条使用 `||` 分隔时存在空模式",
+                        idx + 1
+                    ),
+                ));
+            }
+        }
+        if self.exclude_path_substrings.len() > MAX_AUTO_SWITCH_PATTERNS {
+            out.push(Diagnostic::error(
+                codes::CONFIG_SCHEMA_INVALID,
+                format!(
+                    "按应用自动切换排除路径子串数 {} 超过上限 {MAX_AUTO_SWITCH_PATTERNS}",
+                    self.exclude_path_substrings.len()
+                ),
+            ));
+        }
+        for (idx, raw) in self.exclude_path_substrings.iter().enumerate() {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                out.push(Diagnostic::error(
+                    codes::CONFIG_SCHEMA_INVALID,
+                    format!("按应用自动切换排除路径子串第 {} 条为空字符串", idx + 1),
+                ));
+            } else if trimmed.chars().count() > MAX_AUTO_SWITCH_PATTERN_CHARS {
+                out.push(Diagnostic::error(
+                    codes::CONFIG_SCHEMA_INVALID,
+                    format!(
+                        "按应用自动切换排除路径子串第 {} 条长度超过 {MAX_AUTO_SWITCH_PATTERN_CHARS} 字符",
+                        idx + 1
+                    ),
+                ));
+            }
+        }
+        out
+    }
+}
+
+/// 全局「按应用自动切换」设置（阶段 1 V1.1-2）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct AutoSwitchSettings {
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    /// 空 = 按 order 最小的一套方案兜底；填了但不存在时回退到 order 最小并记 Warning 日志。
+    #[serde(default)]
+    pub default_profile_id: String,
+    /// 手动切换后的锁定分钟数（0 表示一直锁定直到用户明确解除；范围 0..=1440）。
+    #[serde(default = "default_manual_lock_minutes")]
+    pub manual_lock_minutes: u32,
+    /// 前台窗口检测间隔（毫秒，范围 100..=2000）。
+    #[serde(default = "default_foreground_poll_ms")]
+    pub foreground_poll_ms: u32,
+}
+
+impl Default for AutoSwitchSettings {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            default_profile_id: String::new(),
+            manual_lock_minutes: 30,
+            foreground_poll_ms: 250,
+        }
+    }
+}
+
+impl AutoSwitchSettings {
+    pub fn validate(&self) -> Vec<Diagnostic> {
+        let mut out = Vec::new();
+        if self.manual_lock_minutes > 1440 {
+            out.push(Diagnostic::error(
+                codes::CONFIG_SCHEMA_INVALID,
+                "autoSwitch.manualLockMinutes 必须在 0..=1440 范围内",
+            ));
+        }
+        if !(100..=2000).contains(&self.foreground_poll_ms) {
+            out.push(Diagnostic::error(
+                codes::CONFIG_SCHEMA_INVALID,
+                "autoSwitch.foregroundPollMs 必须在 100..=2000 范围内",
+            ));
+        }
+        if self.default_profile_id.chars().count() > MAX_NAME_CHARS {
+            out.push(Diagnostic::error(
+                codes::CONFIG_SCHEMA_INVALID,
+                format!("autoSwitch.defaultProfileId 长度不能超过 {MAX_NAME_CHARS} 字符"),
+            ));
+        }
+        out
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
 pub enum PlaybackMode {
@@ -527,6 +675,9 @@ pub struct AppSettings {
     pub hotkeys: HotkeySettings,
     /// 罗技动作编号 1..=5 对应宏鼠标键（默认 `[Left, Middle, Right, X1, X2]`，高级覆盖）。
     pub ghub_action_button_map: Vec<MacroMouseButton>,
+    /// 按应用自动切换方案设置（阶段 1 新增；缺省默认值保证旧配置兼容）。
+    #[serde(default)]
+    pub auto_switch: AutoSwitchSettings,
 }
 
 impl Default for AppSettings {
@@ -548,6 +699,7 @@ impl Default for AppSettings {
                 MacroMouseButton::X1,
                 MacroMouseButton::X2,
             ],
+            auto_switch: AutoSwitchSettings::default(),
         }
     }
 }
@@ -580,6 +732,7 @@ impl AppSettings {
             ));
         }
         out.extend(self.hotkeys.validate());
+        out.extend(self.auto_switch.validate());
         out
     }
 }
@@ -727,6 +880,9 @@ pub struct Profile {
     pub bindings: Vec<Binding>,
     pub created_at: String,
     pub updated_at: String,
+    /// 按应用自动切换规则（阶段 1 新增；缺省空规则保证旧配置兼容）。
+    #[serde(default)]
+    pub auto_switch_rule: ProfileAutoSwitchRule,
 }
 
 impl Profile {
@@ -748,6 +904,7 @@ impl Profile {
                 ),
             ));
         }
+        out.extend(self.auto_switch_rule.validate());
         let mut seen: HashSet<TriggerEquivalenceKey> = HashSet::new();
         for b in &self.bindings {
             out.extend(b.validate());
@@ -797,6 +954,7 @@ impl Profile {
             bindings,
             created_at: now_iso.to_string(),
             updated_at: now_iso.to_string(),
+            auto_switch_rule: self.auto_switch_rule.clone(),
         }
     }
 }
@@ -865,6 +1023,7 @@ impl AppConfig {
             bindings: Vec::new(),
             created_at: now_iso.to_string(),
             updated_at: now_iso.to_string(),
+            auto_switch_rule: ProfileAutoSwitchRule::default(),
         };
         Self {
             schema_version: crate::CONFIG_SCHEMA_VERSION,
@@ -974,6 +1133,15 @@ impl AppConfig {
                 ));
             }
             out.extend(m.validate(check_programs));
+        }
+        let default_pid = self.settings.auto_switch.default_profile_id.trim();
+        if !default_pid.is_empty() && self.profile(default_pid).is_none() {
+            out.push(Diagnostic::warning(
+                codes::PROFILE_NOT_FOUND,
+                format!(
+                    "autoSwitch.defaultProfileId `{default_pid}` 不存在，自动切换将回退到 order 最小的一套方案"
+                ),
+            ));
         }
         out
     }

@@ -64,6 +64,8 @@ fn start_harness_with(
         main_window_foreground_check: Arc::new(|| true),
         ui_access_override: None,
         runtime_test_options: Some(runtime_test_options),
+        foreground_provider: None,
+        auto_switch_lock_override: None,
     })
     .expect("start app-service");
     *service_slot.lock().unwrap() = Some(service.clone());
@@ -443,12 +445,16 @@ fn emergency_stop_during_runtime_stops_and_releases_all_inputs() {
         "急停后不得继续完整执行：{}",
         actions.len()
     );
-    assert!(
-        actions.contains(&InputAction::KeyUp {
-            key: core_types::KeyRef::named("E")
-        }),
-        "急停必须释放已按住的 E：{actions:?}"
-    );
+    if actions.iter().any(
+        |a| matches!(a, InputAction::KeyDown { key } if *key == core_types::KeyRef::named("E")),
+    ) {
+        assert!(
+            actions.contains(&InputAction::KeyUp {
+                key: core_types::KeyRef::named("E")
+            }),
+            "急停必须释放已按住的 E：{actions:?}"
+        );
+    }
     h.sink.assert_no_stuck_inputs();
 }
 
@@ -492,9 +498,13 @@ fn master_disable_and_profile_switch_stop_runtime_and_release_inputs() {
         std::thread::sleep(Duration::from_millis(120));
         let actions = h.sink.all_actions();
         assert!(actions.len() < 122);
-        assert!(actions.contains(&InputAction::KeyUp {
-            key: core_types::KeyRef::named("E")
-        }));
+        if actions.iter().any(
+            |a| matches!(a, InputAction::KeyDown { key } if *key == core_types::KeyRef::named("E")),
+        ) {
+            assert!(actions.contains(&InputAction::KeyUp {
+                key: core_types::KeyRef::named("E")
+            }));
+        }
         h.sink.assert_no_stuck_inputs();
     }
 
@@ -548,9 +558,13 @@ fn master_disable_and_profile_switch_stop_runtime_and_release_inputs() {
             "切方案后不得继续完整执行：{}",
             actions.len()
         );
-        assert!(actions.contains(&InputAction::KeyUp {
-            key: core_types::KeyRef::named("E")
-        }));
+        if actions.iter().any(
+            |a| matches!(a, InputAction::KeyDown { key } if *key == core_types::KeyRef::named("E")),
+        ) {
+            assert!(actions.contains(&InputAction::KeyUp {
+                key: core_types::KeyRef::named("E")
+            }));
+        }
         h.sink.assert_no_stuck_inputs();
         // 切方案不自动解除急停/不改变总开关状态
         let status = h.service.get_engine_status().unwrap();

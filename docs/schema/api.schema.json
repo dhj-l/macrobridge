@@ -85,6 +85,20 @@
     },
     "AppSettings": {
       "properties": {
+        "autoSwitch": {
+          "allOf": [
+            {
+              "$ref": "#/definitions/AutoSwitchSettings"
+            }
+          ],
+          "default": {
+            "defaultProfileId": "",
+            "enabled": true,
+            "foregroundPollMs": 250,
+            "manualLockMinutes": 30
+          },
+          "description": "按应用自动切换方案设置（阶段 1 新增；缺省默认值保证旧配置兼容）。"
+        },
         "clickHoldMs": {
           "format": "uint32",
           "minimum": 0,
@@ -169,6 +183,77 @@
       "required": [
         "id",
         "draftIr"
+      ],
+      "type": "object"
+    },
+    "AutoSwitchSettings": {
+      "description": "全局「按应用自动切换」设置（阶段 1 V1.1-2）。",
+      "properties": {
+        "defaultProfileId": {
+          "default": "",
+          "description": "空 = 按 order 最小的一套方案兜底；填了但不存在时回退到 order 最小并记 Warning 日志。",
+          "type": "string"
+        },
+        "enabled": {
+          "default": true,
+          "type": "boolean"
+        },
+        "foregroundPollMs": {
+          "default": 250,
+          "description": "前台窗口检测间隔（毫秒，范围 100..=2000）。",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "manualLockMinutes": {
+          "default": 30,
+          "description": "手动切换后的锁定分钟数（0 表示一直锁定直到用户明确解除；范围 0..=1440）。",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "type": "object"
+    },
+    "AutoSwitchStatusDto": {
+      "description": "按应用自动切换状态（阶段 1 V1.1-2）。",
+      "properties": {
+        "currentForegroundProcess": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "enabled": {
+          "type": "boolean"
+        },
+        "lastAutoSwitchAt": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "lockRemainingSec": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "locked": {
+          "type": "boolean"
+        },
+        "matchedProfileId": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "enabled",
+        "locked"
       ],
       "type": "object"
     },
@@ -507,6 +592,22 @@
             },
             "result": {
               "$ref": "#/definitions/ExportXmbcDto"
+            }
+          },
+          "required": [
+            "args",
+            "result"
+          ],
+          "type": "object"
+        },
+        "get_auto_switch_status": {
+          "additionalProperties": false,
+          "properties": {
+            "args": {
+              "$ref": "#/definitions/NoArgs"
+            },
+            "result": {
+              "$ref": "#/definitions/AutoSwitchStatusDto"
             }
           },
           "required": [
@@ -978,6 +1079,38 @@
           ],
           "type": "object"
         },
+        "unlock_auto_switch": {
+          "additionalProperties": false,
+          "properties": {
+            "args": {
+              "$ref": "#/definitions/NoArgs"
+            },
+            "result": {
+              "$ref": "#/definitions/AutoSwitchStatusDto"
+            }
+          },
+          "required": [
+            "args",
+            "result"
+          ],
+          "type": "object"
+        },
+        "update_profile_auto_switch_rule": {
+          "additionalProperties": false,
+          "properties": {
+            "args": {
+              "$ref": "#/definitions/UpdateProfileAutoSwitchRuleArgs"
+            },
+            "result": {
+              "$ref": "#/definitions/Profile"
+            }
+          },
+          "required": [
+            "args",
+            "result"
+          ],
+          "type": "object"
+        },
         "update_settings": {
           "additionalProperties": false,
           "properties": {
@@ -1055,7 +1188,10 @@
         "test_simulate_mouse_action",
         "cancel_request",
         "set_key_flash_enabled",
-        "set_mouse_identification_mode"
+        "set_mouse_identification_mode",
+        "get_auto_switch_status",
+        "unlock_auto_switch",
+        "update_profile_auto_switch_rule"
       ],
       "type": "object"
     },
@@ -1381,6 +1517,11 @@
               "type": "null"
             }
           ]
+        },
+        "autoSwitchLocked": {
+          "default": false,
+          "description": "当前是否处于手动切换后的自动切换锁定状态（阶段 1 新增可选字段，默认 false）。",
+          "type": "boolean"
         },
         "effectiveEnabled": {
           "type": "boolean"
@@ -3031,6 +3172,18 @@
     },
     "Profile": {
       "properties": {
+        "autoSwitchRule": {
+          "allOf": [
+            {
+              "$ref": "#/definitions/ProfileAutoSwitchRule"
+            }
+          ],
+          "default": {
+            "excludePathSubstrings": [],
+            "processNames": []
+          },
+          "description": "按应用自动切换规则（阶段 1 新增；缺省空规则保证旧配置兼容）。"
+        },
         "bindings": {
           "items": {
             "$ref": "#/definitions/Binding"
@@ -3068,6 +3221,27 @@
       ],
       "type": "object"
     },
+    "ProfileAutoSwitchRule": {
+      "properties": {
+        "excludePathSubstrings": {
+          "default": [],
+          "description": "前台进程完整 exe 路径包含任一子串（大小写不敏感）则不匹配该方案。",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "processNames": {
+          "default": [],
+          "description": "进程名或带 `*`/`?` 通配的模式（大小写不敏感；支持用 `||` 分隔多个模式）。",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        }
+      },
+      "type": "object"
+    },
     "ProfileChangedEvent": {
       "description": "`engine://profile-changed` 负载：PRD 16.3 `{ profileId, name, generation, source }`。",
       "properties": {
@@ -3095,13 +3269,22 @@
       "type": "object"
     },
     "ProfileSwitchSource": {
-      "enum": [
-        "hotkey",
-        "tray",
-        "ui",
-        "startup"
-      ],
-      "type": "string"
+      "oneOf": [
+        {
+          "enum": [
+            "hotkey",
+            "tray",
+            "ui",
+            "startup"
+          ],
+          "type": "string"
+        },
+        {
+          "const": "auto",
+          "description": "阶段 1：按前台应用规则自动切换。",
+          "type": "string"
+        }
+      ]
     },
     "ProfilesStateDto": {
       "properties": {
@@ -3871,6 +4054,23 @@
           "type": "object"
         }
       ]
+    },
+    "UpdateProfileAutoSwitchRuleArgs": {
+      "additionalProperties": false,
+      "description": "阶段 1 增补：保存某方案的「按应用自动切换」规则。",
+      "properties": {
+        "profileId": {
+          "type": "string"
+        },
+        "rule": {
+          "$ref": "#/definitions/ProfileAutoSwitchRule"
+        }
+      },
+      "required": [
+        "profileId",
+        "rule"
+      ],
+      "type": "object"
     },
     "UpdateSettingsArgs": {
       "additionalProperties": false,

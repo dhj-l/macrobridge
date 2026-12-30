@@ -429,6 +429,7 @@ pub fn merge_bundle(
             bindings: kept_bindings,
             created_at: now.clone(),
             updated_at: now.clone(),
+            auto_switch_rule: p.auto_switch_rule.clone(),
         };
         next_order = next_order.saturating_add(1);
         working.profiles.push(new_profile);

@@ -424,6 +424,9 @@ pub enum ProfileSwitchSource {
     Ui,
     #[serde(rename = "startup")]
     Startup,
+    /// 阶段 1：按前台应用规则自动切换。
+    #[serde(rename = "auto")]
+    Auto,
 }
 
 /// 高优先级控制命令（引擎线程优先于普通触发事件排空）。

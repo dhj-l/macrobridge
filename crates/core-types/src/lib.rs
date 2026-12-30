@@ -11,6 +11,7 @@
 )]
 
 pub mod adapter;
+pub mod auto_switch;
 pub mod cancel;
 pub mod config;
 pub mod diagnostic;
@@ -36,25 +37,30 @@ pub use adapter::{
     ParseOutcome, ParsedMacroCandidate, SkippedBranch, SourceInput, StepSummary, TriggerEventKind,
     TriggerHint, EXPORT_PREVIEW_MAX_CHARS,
 };
+pub use auto_switch::{
+    glob_match_case_insensitive, process_rule_matches, resolve_auto_switch_target,
+    AutoSwitchContext, ForegroundAppInfo,
+};
 pub use cancel::{
     cancelled_diagnostic, cancelled_outcome, clear_parse_cancel, global_cancellation_registry,
     is_cancelled_outcome, is_parse_cancelled, request_parse_cancel, CancelFlagGuard,
     CancellationRegistry,
 };
 pub use config::{
-    unique_name, AppConfig, AppSettings, Binding, DanglingReference, ExecutionMode, HotkeyCombo,
-    HotkeyLookupKey, HotkeySettings, MacroDefaults, MacroDefinition, MacroReference,
-    OriginMetadata, PlaybackMode, PrecisionMode, Profile, RetriggerPolicy, TriggerSpec,
+    unique_name, AppConfig, AppSettings, AutoSwitchSettings, Binding, DanglingReference,
+    ExecutionMode, HotkeyCombo, HotkeyLookupKey, HotkeySettings, MacroDefaults, MacroDefinition,
+    MacroReference, OriginMetadata, PlaybackMode, PrecisionMode, Profile, ProfileAutoSwitchRule,
+    RetriggerPolicy, TriggerSpec, MAX_AUTO_SWITCH_PATTERNS, MAX_AUTO_SWITCH_PATTERN_CHARS,
 };
 pub use diagnostic::{
     build_source_excerpt, compute_span, Diagnostic, Severity, SourceSpan, SuggestedFix,
     SuggestedFixKind,
 };
 pub use dto::{
-    AdapterInfo, ApiError, ConfigBundle, DetectionDto, DryRunActionDto, DryRunTraceDto,
-    EngineStatusDto, ExportXmbcDto, ImportPreviewDto, ImportPreviewProfileDto, ImportResolutionDto,
-    LogEntryDto, MacroDetailDto, MacroSummaryDto, ProfilesStateDto, RunningTaskDto,
-    SaveCandidateItem, SaveCandidateRequest, SaveCandidatesRequest, TestSessionDto,
+    AdapterInfo, ApiError, AutoSwitchStatusDto, ConfigBundle, DetectionDto, DryRunActionDto,
+    DryRunTraceDto, EngineStatusDto, ExportXmbcDto, ImportPreviewDto, ImportPreviewProfileDto,
+    ImportResolutionDto, LogEntryDto, MacroDetailDto, MacroSummaryDto, ProfilesStateDto,
+    RunningTaskDto, SaveCandidateItem, SaveCandidateRequest, SaveCandidatesRequest, TestSessionDto,
     TestSessionStatus, MAX_DRY_RUN_TRACE_ITEMS,
 };
 pub use engine_contract::{

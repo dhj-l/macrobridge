@@ -89,6 +89,7 @@ fn sample_profile(id: &str, name: &str, order: i32, bindings: Vec<Binding>) -> P
         bindings,
         created_at: "2026-12-29T08:00:00Z".to_string(),
         updated_at: "2026-12-29T08:00:00Z".to_string(),
+        auto_switch_rule: core_types::ProfileAutoSwitchRule::default(),
     }
 }
 

@@ -9,11 +9,11 @@ use schemars::{JsonSchema, SchemaGenerator};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 
-use crate::config::{AppSettings, Binding, Profile};
+use crate::config::{AppSettings, Binding, Profile, ProfileAutoSwitchRule};
 use crate::dto::{
-    AdapterInfo, DetectionDto, DryRunTraceDto, EngineStatusDto, ExportXmbcDto, ImportPreviewDto,
-    ImportResolutionDto, LogEntryDto, MacroDetailDto, MacroSummaryDto, ProfilesStateDto,
-    RunningTaskDto, SaveCandidateRequest, SaveCandidatesRequest, TestSessionDto,
+    AdapterInfo, AutoSwitchStatusDto, DetectionDto, DryRunTraceDto, EngineStatusDto, ExportXmbcDto,
+    ImportPreviewDto, ImportResolutionDto, LogEntryDto, MacroDetailDto, MacroSummaryDto,
+    ProfilesStateDto, RunningTaskDto, SaveCandidateRequest, SaveCandidatesRequest, TestSessionDto,
 };
 use crate::events::{
     EngineStatusEvent, LogsBatchEvent, ProfileChangedEvent, SelfTestEvent, TasksChangedEvent,
@@ -132,6 +132,14 @@ pub struct ReorderProfilesArgs {
 pub struct UpsertBindingArgs {
     pub profile_id: String,
     pub binding: BindingDto,
+}
+
+/// 阶段 1 增补：保存某方案的「按应用自动切换」规则。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct UpdateProfileAutoSwitchRuleArgs {
+    pub profile_id: String,
+    pub rule: ProfileAutoSwitchRule,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -286,6 +294,9 @@ pub const ALL_COMMAND_NAMES: &[&str] = &[
     "cancel_request",
     "set_key_flash_enabled",
     "set_mouse_identification_mode",
+    "get_auto_switch_status",
+    "unlock_auto_switch",
+    "update_profile_auto_switch_rule",
 ];
 
 fn cmd<R: JsonSchema>(gen: &mut SchemaGenerator) -> Value {
@@ -479,6 +490,18 @@ pub fn collect_all_schemas() -> Value {
     cmd_props.insert(
         "set_mouse_identification_mode".into(),
         cmd_with::<SetMouseIdentificationModeArgs, ()>(&mut gen),
+    );
+    cmd_props.insert(
+        "get_auto_switch_status".into(),
+        cmd::<AutoSwitchStatusDto>(&mut gen),
+    );
+    cmd_props.insert(
+        "unlock_auto_switch".into(),
+        cmd::<AutoSwitchStatusDto>(&mut gen),
+    );
+    cmd_props.insert(
+        "update_profile_auto_switch_rule".into(),
+        cmd_with::<UpdateProfileAutoSwitchRuleArgs, ProfileDto>(&mut gen),
     );
 
     let mut ev_props = Map::new();

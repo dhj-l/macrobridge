@@ -298,6 +298,25 @@ pub struct EngineStatusDto {
     pub self_injected_filtered_count: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub active_test_session: Option<TestSessionDto>,
+    /// 当前是否处于手动切换后的自动切换锁定状态（阶段 1 新增可选字段，默认 false）。
+    #[serde(default)]
+    pub auto_switch_locked: bool,
+}
+
+/// 按应用自动切换状态（阶段 1 V1.1-2）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct AutoSwitchStatusDto {
+    pub enabled: bool,
+    pub locked: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lock_remaining_sec: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub current_foreground_process: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub matched_profile_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_auto_switch_at: Option<String>,
 }
 
 impl EngineStatusDto {
@@ -327,6 +346,7 @@ impl EngineStatusDto {
             rate_limited_count: stats.rate_limited_count,
             self_injected_filtered_count: stats.self_injected_filtered_count,
             active_test_session,
+            auto_switch_locked: false,
         }
     }
 }
@@ -589,6 +609,7 @@ mod tests {
             bindings: vec![b],
             created_at: "2026-12-29T00:00:00Z".into(),
             updated_at: "2026-12-29T00:00:00Z".into(),
+            auto_switch_rule: crate::config::ProfileAutoSwitchRule::default(),
         };
         let d = MacroDetailDto::from_macro(&m, std::slice::from_ref(&p));
         assert_eq!(d.reference_count, 1);

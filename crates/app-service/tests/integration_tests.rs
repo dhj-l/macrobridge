@@ -105,6 +105,8 @@ fn start_harness(dir: tempfile::TempDir) -> Harness {
         main_window_foreground_check: Arc::new(move || fg_clone.load(Ordering::SeqCst)),
         ui_access_override: None,
         runtime_test_options: None,
+        foreground_provider: None,
+        auto_switch_lock_override: None,
     })
     .expect("start app-service with mock sink");
     Harness {
@@ -186,11 +188,11 @@ fn read_disk_config(dir: &std::path::Path) -> serde_json::Value {
 // ===== 1. 44 命令注册（42 冻结 + 阶段 2 增补 set_key_flash_enabled / set_mouse_identification_mode）与主路径全覆盖冒烟 =====
 
 #[test]
-fn contract_has_exactly_44_command_names() {
-    assert_eq!(core_types::ipc::ALL_COMMAND_NAMES.len(), 44);
+fn contract_has_exactly_47_command_names() {
+    assert_eq!(core_types::ipc::ALL_COMMAND_NAMES.len(), 47);
     let unique: std::collections::HashSet<&&str> =
         core_types::ipc::ALL_COMMAND_NAMES.iter().collect();
-    assert_eq!(unique.len(), 44);
+    assert_eq!(unique.len(), 47);
     assert!(core_types::ipc::ALL_COMMAND_NAMES.contains(&"set_key_flash_enabled"));
     assert!(core_types::ipc::ALL_COMMAND_NAMES.contains(&"set_mouse_identification_mode"));
     assert_eq!(core_types::EVENT_KEY_FLASH, "engine://key-flash");
@@ -1766,6 +1768,8 @@ fn engine_status_snapshot_passes_through_ui_access_flag() {
         main_window_foreground_check: Arc::new(|| true),
         ui_access_override: Some(true),
         runtime_test_options: None,
+        foreground_provider: None,
+        auto_switch_lock_override: None,
     })
     .unwrap();
     assert!(service.get_engine_status().unwrap().ui_access);
@@ -1955,6 +1959,7 @@ fn bundle_import_uses_cached_snapshot_once_and_atomic_rollback_on_failure() {
             bindings: Vec::new(),
             created_at: "2026-12-29T00:00:00Z".to_string(),
             updated_at: "2026-12-29T00:00:00Z".to_string(),
+            auto_switch_rule: core_types::ProfileAutoSwitchRule::default(),
         })
         .collect();
     std::fs::write(&exp_path, serde_json::to_vec_pretty(&fake_bundle).unwrap()).unwrap();
@@ -2106,6 +2111,8 @@ fn logs_never_contain_type_text_plaintext_and_batch_events_flow() {
         main_window_foreground_check: Arc::new(|| true),
         ui_access_override: None,
         runtime_test_options: None,
+        foreground_provider: None,
+        auto_switch_lock_override: None,
     })
     .unwrap();
     let secret = "机密密码敏感字符测试";

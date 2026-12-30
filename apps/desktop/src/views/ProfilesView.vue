@@ -13,8 +13,13 @@ import {
   useDialog,
   useMessage,
 } from "naive-ui";
-import { invokeCommand, toApiError, type Binding, type HotkeyCombo, type PhysicalMouseButton, type Profile, type TriggerSpec } from "../api";
+import { invokeCommand, toApiError, type AutoSwitchStatusDto, type Binding, type HotkeyCombo, type PhysicalMouseButton, type Profile, type TriggerSpec } from "../api";
 import { useEngineStore } from "../stores/engine";
+import {
+  describeAutoSwitchStatus,
+  formatRuleListInput,
+  parseRuleListInput,
+} from "../utils/autoSwitch";
 import { triggerEquivalenceKey } from "../utils/bindingRules";
 import { attachContextMenuGuard } from "../utils/mouseIdentification";
 import {
@@ -182,10 +187,96 @@ onBeforeUnmount(() => {
   disposeContextMenuGuard?.();
   disposeContextMenuGuard = null;
   void forceStopIdentification();
+  stopAutoSwitchPolling();
+  if (autoSwitchVisibilityHandler && typeof document !== "undefined") {
+    document.removeEventListener("visibilitychange", autoSwitchVisibilityHandler);
+    autoSwitchVisibilityHandler = null;
+  }
   for (const timer of slotFlashTimers.values()) clearTimeout(timer);
   slotFlashTimers.clear();
   slotCardRefs.clear();
 });
+
+// ===== 按应用自动切换：状态轮询（窗口不可见时停止）与方案规则编辑 =====
+const autoSwitchStatus = ref<AutoSwitchStatusDto | null>(null);
+const ruleProcessNamesInput = ref("");
+const ruleExcludePathsInput = ref("");
+let autoSwitchTimer: ReturnType<typeof setInterval> | null = null;
+let autoSwitchVisibilityHandler: (() => void) | null = null;
+
+const autoSwitchSummary = computed(() =>
+  describeAutoSwitchStatus(autoSwitchStatus.value, sortedProfiles.value),
+);
+
+async function refreshAutoSwitchStatus(): Promise<void> {
+  if (typeof document !== "undefined" && document.visibilityState === "hidden") return;
+  try {
+    autoSwitchStatus.value = await invokeCommand("get_auto_switch_status", {});
+  } catch {
+    // 状态轮询失败不打断页面操作
+  }
+}
+
+function stopAutoSwitchPolling(): void {
+  if (autoSwitchTimer) {
+    clearInterval(autoSwitchTimer);
+    autoSwitchTimer = null;
+  }
+}
+
+function startAutoSwitchPolling(): void {
+  stopAutoSwitchPolling();
+  if (typeof document !== "undefined" && document.visibilityState === "hidden") return;
+  void refreshAutoSwitchStatus();
+  autoSwitchTimer = setInterval(() => {
+    void refreshAutoSwitchStatus();
+  }, 1000);
+}
+
+function syncRuleInputs(p: Profile | null): void {
+  ruleProcessNamesInput.value = formatRuleListInput(p?.autoSwitchRule?.processNames ?? []);
+  ruleExcludePathsInput.value = formatRuleListInput(p?.autoSwitchRule?.excludePathSubstrings ?? []);
+}
+
+async function saveAutoSwitchRule(): Promise<void> {
+  const p = viewedProfile.value;
+  if (!p) return;
+  busy.value = true;
+  try {
+    const updated = await invokeCommand("update_profile_auto_switch_rule", {
+      profileId: p.id,
+      rule: {
+        processNames: parseRuleListInput(ruleProcessNamesInput.value),
+        excludePathSubstrings: parseRuleListInput(ruleExcludePathsInput.value),
+      },
+    });
+    await engineStore.refreshProfiles();
+    syncEditFields(updated);
+    await refreshAutoSwitchStatus();
+    message.success("按应用自动切换规则已保存，后台监听将立即按新规则重新评估");
+  } catch (e) {
+    applyError(e, "保存自动切换规则失败");
+  } finally {
+    busy.value = false;
+  }
+}
+
+async function unlockAutoSwitch(): Promise<void> {
+  busy.value = true;
+  try {
+    autoSwitchStatus.value = await invokeCommand("unlock_auto_switch", {});
+    await Promise.all([
+      engineStore.refreshEngineStatus().catch(() => undefined),
+      engineStore.refreshProfiles().catch(() => undefined),
+    ]);
+    await refreshAutoSwitchStatus();
+    message.success("已解除手动锁定并重新评估自动切换");
+  } catch (e) {
+    applyError(e, "解除锁定失败");
+  } finally {
+    busy.value = false;
+  }
+}
 
 const keyboardBindings = computed(() =>
   (viewedProfile.value?.bindings ?? []).filter(
@@ -196,6 +287,7 @@ const keyboardBindings = computed(() =>
 function syncEditFields(p: Profile | null) {
   editName.value = p?.name ?? "";
   editNotes.value = p?.notes ?? "";
+  syncRuleInputs(p);
 }
 
 function selectProfile(p: Profile) {
@@ -212,6 +304,14 @@ onMounted(async () => {
   }
   selectedProfileId.value = activeProfileId.value;
   syncEditFields(viewedProfile.value);
+  if (typeof document !== "undefined") {
+    autoSwitchVisibilityHandler = () => {
+      if (document.visibilityState === "hidden") stopAutoSwitchPolling();
+      else startAutoSwitchPolling();
+    };
+    document.addEventListener("visibilitychange", autoSwitchVisibilityHandler);
+  }
+  startAutoSwitchPolling();
   if (!engineStore.settings) {
     try {
       await engineStore.refreshSettings();
@@ -523,6 +623,33 @@ function onKeyboardCaptured(combo: HotkeyCombo | null) {
 
       <!-- 主区：查看/编辑方案 -->
       <div v-if="viewedProfile" class="stack">
+        <div class="panel" style="padding: 10px 12px">
+          <div class="row-between" style="flex-wrap: wrap; gap: 8px">
+            <div class="tag-row" style="flex-wrap: wrap; gap: 6px">
+              <strong class="small-text">按应用自动切换</strong>
+              <NTag size="tiny" :type="autoSwitchSummary.enabled ? 'success' : 'default'">
+                {{ autoSwitchSummary.enabled ? "已启用" : "已禁用" }}
+              </NTag>
+              <NTag v-if="autoSwitchSummary.locked" size="tiny" type="warning">
+                手动锁定剩余：{{ autoSwitchSummary.lockText }}
+              </NTag>
+              <span class="muted small-text" style="word-break: break-all">
+                前台：{{ autoSwitchSummary.foregroundText }} · 命中：{{ autoSwitchSummary.matchedText }}
+              </span>
+            </div>
+            <NButton
+              v-if="autoSwitchSummary.locked"
+              size="tiny"
+              type="warning"
+              secondary
+              :loading="busy"
+              @click="unlockAutoSwitch"
+            >
+              解除锁定
+            </NButton>
+          </div>
+        </div>
+
         <div class="panel">
           <div class="panel-header">
             <div class="tag-row">
@@ -567,6 +694,52 @@ function onKeyboardCaptured(combo: HotkeyCombo | null) {
             >
               保存名称与备注
             </NButton>
+          </div>
+
+          <div
+            style="
+              margin-top: 10px;
+              background: #f8fafc;
+              border-radius: 8px;
+              padding: 10px 12px;
+            "
+          >
+            <div class="row-between" style="margin-bottom: 6px; flex-wrap: wrap; gap: 6px">
+              <strong class="small-text">按应用自动切换（当前方案规则）</strong>
+              <span class="muted small-text">
+                进程名/通配（* ?，大小写不敏感，可用 || 分隔多个）；优先级：手动锁定 &gt; 指定应用规则 &gt; 默认方案
+              </span>
+            </div>
+            <div class="field-block" style="margin-bottom: 8px">
+              <div class="field-label">进程名 / 通配模式（每行或逗号分隔，如 yuanshen.exe、game*.exe）</div>
+              <NInput
+                v-model:value="ruleProcessNamesInput"
+                type="textarea"
+                :autosize="{ minRows: 2, maxRows: 4 }"
+                placeholder="例如：yuanshen.exe&#10;game*.exe || chrome.exe"
+              />
+            </div>
+            <div class="field-block" style="margin-bottom: 8px">
+              <div class="field-label">排除路径子串（前台 exe 完整路径包含任一子串则不匹配，大小写不敏感）</div>
+              <NInput
+                v-model:value="ruleExcludePathsInput"
+                type="textarea"
+                :autosize="{ minRows: 2, maxRows: 4 }"
+                placeholder="例如：D:\SteamLibrary"
+              />
+            </div>
+            <div class="btn-row">
+              <NButton
+                size="small"
+                type="primary"
+                secondary
+                :loading="busy"
+                @click="saveAutoSwitchRule"
+              >
+                保存自动切换规则
+              </NButton>
+              <span class="muted small-text">保存后后台监听线程立即重新评估；自动切换不会抢焦点或改变总开关/急停状态</span>
+            </div>
           </div>
 
           <div

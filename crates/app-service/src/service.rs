@@ -18,16 +18,16 @@ use core_types::hashing::source_sha256_hex;
 use core_types::time::now_iso8601;
 use core_types::{
     map_ghub_action_button_with_map, request_parse_cancel, unique_name, AdapterInfo, ApiError,
-    AppConfig, AppSettings, Binding, CancelFlagGuard, Clock, CompiledProgram, ConfigBundle,
-    Diagnostic, DryRunTraceDto, EngineControlCommand, EngineRunState, EngineStatusDto,
-    ExecutionMode, ExportPreviewStatus, ExportXmbcDto, HookEvent, HookEventKind, HookStatus,
-    HotkeySettings, ImportPreviewDto, ImportResolutionDto, InputSink, IrNode, IrProgram, KeyRef,
-    LogEntryDto, MacroDefaults, MacroDefinition, MacroDetailDto, MacroMouseButton,
-    MacroSourceAdapter, MacroSourceKind, MacroSummaryDto, OriginMetadata, ParseOptions,
-    PhysicalMouseButton, Profile, ProfileSwitchSource, ProfilesStateDto, ProgramValidator,
-    RunningTaskDto, RuntimeRoutingTable, SaveCandidateRequest, SaveCandidatesRequest,
-    SelfTestEvent, SelfTestEventKind, SourceInput, TestSessionDto, TestSessionStatus,
-    MAX_BINDINGS_PER_PROFILE, MAX_MACROS, MAX_PROFILES,
+    AppConfig, AppSettings, AutoSwitchContext, AutoSwitchStatusDto, Binding, CancelFlagGuard,
+    Clock, CompiledProgram, ConfigBundle, Diagnostic, DryRunTraceDto, EngineControlCommand,
+    EngineRunState, EngineStatusDto, ExecutionMode, ExportPreviewStatus, ExportXmbcDto, HookEvent,
+    HookEventKind, HookStatus, HotkeySettings, ImportPreviewDto, ImportResolutionDto, InputSink,
+    IrNode, IrProgram, KeyRef, LogEntryDto, MacroDefaults, MacroDefinition, MacroDetailDto,
+    MacroMouseButton, MacroSourceAdapter, MacroSourceKind, MacroSummaryDto, OriginMetadata,
+    ParseOptions, PhysicalMouseButton, Profile, ProfileAutoSwitchRule, ProfileSwitchSource,
+    ProfilesStateDto, ProgramValidator, RunningTaskDto, RuntimeRoutingTable, SaveCandidateRequest,
+    SaveCandidatesRequest, SelfTestEvent, SelfTestEventKind, SourceInput, TestSessionDto,
+    TestSessionStatus, MAX_BINDINGS_PER_PROFILE, MAX_MACROS, MAX_PROFILES,
 };
 use crossbeam_channel::{Receiver, Sender};
 use engine::EngineCore;
@@ -42,6 +42,10 @@ use win_platform::send_input_backend::{release_stuck_common_inputs, WinSendInput
 use win_platform::timer::HighResWaitTimer;
 
 use crate::adapter_registry::AdapterRegistry;
+use crate::auto_switch::{
+    current_process_name, matched_profile_id, AutoSwitchShared, ForegroundProvider,
+    NullForegroundProvider, WinForegroundProvider,
+};
 use crate::engine_host::{
     make_ctrl_channel, make_engine_hook_channels, run_engine_host, send_ctrl_and_wait,
     send_ctrl_no_wait, CtrlItem, EngineHostChannels, EngineHostContext,
@@ -71,6 +75,10 @@ pub struct AppServiceOptions {
     pub ui_access_override: Option<bool>,
     /// 阶段 0：沙箱运行时宿主测试选项（虚拟时钟；生产为 `None` 使用真实等待）。
     pub runtime_test_options: Option<RuntimeTestOptions>,
+    /// 阶段 1：前台应用探测源（生产为 `None` 自动选择 Win 探测；测试注入 Mock，绝不真读桌面）。
+    pub foreground_provider: Option<Arc<dyn ForegroundProvider>>,
+    /// 阶段 1：测试用覆盖手动锁定持续时长（生产为 `None` 使用 `manualLockMinutes`）。
+    pub auto_switch_lock_override: Option<Duration>,
 }
 
 impl AppServiceOptions {
@@ -91,6 +99,8 @@ impl AppServiceOptions {
             main_window_foreground_check,
             ui_access_override: None,
             runtime_test_options: None,
+            foreground_provider: None,
+            auto_switch_lock_override: None,
         }
     }
 }
@@ -131,6 +141,8 @@ pub struct AppService {
     monitor_stop_tx: Sender<()>,
     recent_runs: Arc<Mutex<std::collections::VecDeque<core_types::MacroRunSummary>>>,
     runtime_manager: Arc<RuntimeManager>,
+    auto_switch: Arc<AutoSwitchShared>,
+    auto_switch_lock_override: Option<Duration>,
 }
 
 fn lock_or_poison<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
@@ -459,6 +471,15 @@ impl AppService {
         let live_test = Arc::new(LiveTestShared::new());
 
         let (ctrl_tx, ctrl_rx) = make_ctrl_channel();
+        let foreground_provider: Arc<dyn ForegroundProvider> = match options.foreground_provider {
+            Some(p) => p,
+            None if options.enable_os_hooks => Arc::new(WinForegroundProvider),
+            None => Arc::new(NullForegroundProvider),
+        };
+        let auto_switch = Arc::new(AutoSwitchShared::new(
+            foreground_provider,
+            current_process_name(),
+        ));
         let (runtime_tx, runtime_rx) = crossbeam_channel::bounded::<EngineControlCommand>(2_048);
         let physical_mouse = Arc::new(AtomicU8::new(0));
         let runtime_manager = Arc::new(RuntimeManager::new(
@@ -597,6 +618,8 @@ impl AppService {
             recent_runs: recent_runs.clone(),
             physical_mouse: physical_mouse.clone(),
             runtime_manager: runtime_manager.clone(),
+            auto_switch: auto_switch.clone(),
+            auto_switch_lock_override: options.auto_switch_lock_override,
         };
         let (ready_tx, ready_rx) = mpsc::sync_channel::<()>(1);
         let engine_channels = EngineHostChannels {
@@ -714,10 +737,21 @@ impl AppService {
             monitor_stop_tx,
             recent_runs,
             runtime_manager,
+            auto_switch,
+            auto_switch_lock_override: options.auto_switch_lock_override,
         });
 
         let _ = ready_rx.recv_timeout(Duration::from_secs(5));
         service.runtime_manager.sync_active_profile();
+        {
+            let weak = Arc::downgrade(&service);
+            if let Ok(handle) = std::thread::Builder::new()
+                .name("macrobridge-auto-switch".to_string())
+                .spawn(move || auto_switch_loop(weak))
+            {
+                lock_or_poison(&service.threads).push(handle);
+            }
+        }
         service.log_hub.info(format!(
             "MacroBridge 服务已启动（数据目录：{}；初始运行时总开关={}）",
             service.data_dir.display(),
@@ -776,6 +810,7 @@ impl AppService {
 
         // 2. 置停机标志并唤醒所有挂起中的线程。
         self.shutdown.store(true, Ordering::Release);
+        self.auto_switch.notify();
         self.timer.wake();
         let _ = self.monitor_stop_tx.try_send(());
         let _ = self.flush_tx.send(());
@@ -859,6 +894,7 @@ impl AppService {
             st.config = draft.clone();
             st.rebuild_compiled(true)?;
         }
+        self.auto_switch.notify();
         Ok((value, draft))
     }
 
@@ -1454,6 +1490,7 @@ impl AppService {
                     bindings: Vec::new(),
                     created_at: now.clone(),
                     updated_at: now,
+                    auto_switch_rule: core_types::ProfileAutoSwitchRule::default(),
                 }
             };
             draft.profiles.push(profile.clone());
@@ -1733,6 +1770,19 @@ impl AppService {
         self.force_disable_mouse_identification("切换方案");
         self.clear_hook_suppression();
         self.runtime_manager.on_profile_switched();
+        let mut status = status;
+        if source != ProfileSwitchSource::Auto {
+            let minutes = lock_or_poison(&self.shared_config)
+                .config
+                .settings
+                .auto_switch
+                .manual_lock_minutes;
+            self.auto_switch
+                .lock_manual(minutes, self.auto_switch_lock_override);
+            self.auto_switch.notify();
+            self.timer.wake();
+            status.auto_switch_locked = self.auto_switch.is_locked_now();
+        }
         Ok(status)
     }
 
@@ -2061,7 +2111,203 @@ impl AppService {
         )?;
         self.clear_hook_suppression();
         self.runtime_manager.restart_all();
+        self.auto_switch.notify();
         Ok(patch)
+    }
+
+    /// 阶段 1：保存某方案的「按应用自动切换」规则（进程名/排除路径子串）。
+    pub fn update_profile_auto_switch_rule(
+        &self,
+        profile_id: String,
+        rule: ProfileAutoSwitchRule,
+    ) -> Result<Profile, ApiError> {
+        let rule_errs = filter_error_diags(rule.validate());
+        if !rule_errs.is_empty() {
+            return Err(ApiError::from_diagnostics(rule_errs));
+        }
+        let (updated, _cfg) = self.mutate_config(|draft| {
+            let p = draft
+                .profiles
+                .iter_mut()
+                .find(|p| p.id == profile_id)
+                .ok_or_else(|| {
+                    ApiError::new(
+                        codes::PROFILE_NOT_FOUND,
+                        format!("方案 `{profile_id}` 不存在"),
+                    )
+                })?;
+            p.auto_switch_rule = rule.clone();
+            p.updated_at = now_iso8601();
+            Ok(p.clone())
+        })?;
+        Ok(updated)
+    }
+
+    /// 阶段 1：按应用自动切换状态快照。
+    pub fn get_auto_switch_status(&self) -> Result<AutoSwitchStatusDto, ApiError> {
+        let enabled = lock_or_poison(&self.shared_config)
+            .config
+            .settings
+            .auto_switch
+            .enabled;
+        let (locked, remaining) = self.auto_switch.lock_status_now();
+        let state = lock_or_poison(&self.auto_switch.state);
+        Ok(AutoSwitchStatusDto {
+            enabled,
+            locked,
+            lock_remaining_sec: remaining,
+            current_foreground_process: state.current_foreground_process.clone(),
+            matched_profile_id: state.matched_profile_id.clone(),
+            last_auto_switch_at: state.last_auto_switch_at.clone(),
+        })
+    }
+
+    /// 阶段 1：立即解除手动锁定并立刻触发一次重新评估（若命中则切换）。
+    pub fn unlock_auto_switch(&self) -> Result<AutoSwitchStatusDto, ApiError> {
+        self.auto_switch.clear_lock();
+        self.auto_switch.notify();
+        self.auto_switch_evaluate_once();
+        self.timer.wake();
+        self.get_auto_switch_status()
+    }
+
+    /// 自动切换单次评估（监听线程与 `unlock_auto_switch` 共用；由 `eval_lock` 串行化）。
+    fn auto_switch_evaluate_once(&self) {
+        let _eval_guard = lock_or_poison(&self.auto_switch.eval_lock);
+        if self.shutdown.load(Ordering::Acquire) {
+            return;
+        }
+        let (profiles, settings, cfg_active_id) = {
+            let st = lock_or_poison(&self.shared_config);
+            (
+                st.config.profiles.clone(),
+                st.config.settings.clone(),
+                st.config.active_profile_id.clone(),
+            )
+        };
+        let active_id = {
+            let status = self.status_arcswap.load_full();
+            if status.active_profile_id.is_empty() {
+                cfg_active_id
+            } else {
+                status.active_profile_id.clone()
+            }
+        };
+
+        // 锁定到期清理与日志
+        let now = Instant::now();
+        let expired = {
+            let mut state = lock_or_poison(&self.auto_switch.state);
+            match state.manual_lock_until {
+                Some(until) if now >= until && !state.lock_forever => {
+                    state.manual_lock_until = None;
+                    true
+                }
+                _ => false,
+            }
+        };
+        if expired {
+            self.log_hub.info("手动切换锁定已到期，恢复按应用自动切换");
+        }
+
+        // 默认方案 id 失效仅 Warning 一次
+        let configured_default = settings.auto_switch.default_profile_id.trim();
+        if !configured_default.is_empty() && !profiles.iter().any(|p| p.id == configured_default) {
+            let mut state = lock_or_poison(&self.auto_switch.state);
+            if !state.warned_missing_default {
+                state.warned_missing_default = true;
+                drop(state);
+                self.log_hub.warn(
+                    Some(codes::PROFILE_NOT_FOUND),
+                    format!(
+                        "autoSwitch.defaultProfileId `{configured_default}` 不存在，自动切换将回退到 order 最小的一套方案"
+                    ),
+                );
+            }
+        }
+
+        let foreground = self.auto_switch.provider.foreground_app();
+        let (locked, _) = self.auto_switch.lock_status_now();
+        let matched = matched_profile_id(
+            &profiles,
+            &settings,
+            foreground.as_ref(),
+            &self.auto_switch.own_process_name,
+        );
+        {
+            let mut state = lock_or_poison(&self.auto_switch.state);
+            state.current_foreground_process = foreground
+                .as_ref()
+                .map(|f| f.process_name.clone())
+                .filter(|s| !s.is_empty());
+            state.matched_profile_id = matched;
+        }
+
+        let target = core_types::resolve_auto_switch_target(&AutoSwitchContext {
+            profiles: &profiles,
+            settings: &settings,
+            foreground: foreground.as_ref(),
+            current_profile_id: &active_id,
+            manual_locked: locked,
+            own_process_name: &self.auto_switch.own_process_name,
+        });
+        let Some(target_id) = target else {
+            return;
+        };
+        if target_id == active_id {
+            return;
+        }
+        let routing = {
+            let st = lock_or_poison(&self.shared_config);
+            let master = self.status_arcswap.load_full().master_enabled;
+            st.profile_by_id(&target_id)
+                .map(|p| st.build_routing(p, 0, master).0)
+        };
+        let Some(routing) = routing else {
+            return;
+        };
+        match send_ctrl_and_wait(
+            &self.ctrl_tx,
+            &self.timer,
+            EngineControlCommand::ApplyProfileSwitch {
+                routing,
+                source: ProfileSwitchSource::Auto,
+            },
+            true,
+        ) {
+            Ok(_) => {
+                let profile_name = profiles
+                    .iter()
+                    .find(|p| p.id == target_id)
+                    .map(|p| p.name.clone())
+                    .unwrap_or_else(|| target_id.clone());
+                self.persist_runtime_flag_best_effort(|c| {
+                    c.active_profile_id = target_id.clone();
+                });
+                self.force_disable_mouse_identification("自动切换方案");
+                self.clear_hook_suppression();
+                self.runtime_manager.on_profile_switched();
+                {
+                    let mut state = lock_or_poison(&self.auto_switch.state);
+                    state.matched_profile_id = Some(target_id.clone());
+                    state.last_auto_switch_at = Some(now_iso8601());
+                }
+                let fg_label = foreground
+                    .as_ref()
+                    .map(|f| f.process_name.clone())
+                    .unwrap_or_default();
+                self.log_hub.info(format!(
+                    "按前台应用自动切换方案：{fg_label} → 方案「{profile_name}」"
+                ));
+                self.timer.wake();
+            }
+            Err(e) => {
+                self.log_hub.warn(
+                    Some(&e.code),
+                    format!("自动切换方案失败（已忽略）：{}", e.message),
+                );
+            }
+        }
     }
 
     pub fn export_config_bundle(&self, path: String) -> Result<(), ApiError> {
@@ -2227,6 +2473,7 @@ impl AppService {
         }
         self.clear_hook_suppression();
         self.runtime_manager.sync_active_profile();
+        self.auto_switch.notify();
         self.log_hub.info("配置包已事务性导入完成（未自动运行宏）");
         Ok(())
     }
@@ -3014,6 +3261,33 @@ fn spawn_hook_monitor(
             }
         })
         .map_err(|e| ApiError::new(codes::CONFIG_IO_FAILED, format!("创建钩子监控线程失败：{e}")))
+}
+
+/// 按应用自动切换后台监听线程：使用可唤醒等待（Condvar 超时 = 设置中的 `foregroundPollMs`），
+/// 空闲时零忙轮询；收到设置/规则变更通知或解锁请求时立即唤醒评估；退出时快速停止并 join。
+fn auto_switch_loop(weak: std::sync::Weak<AppService>) {
+    loop {
+        let Some(svc) = weak.upgrade() else {
+            break;
+        };
+        if svc.shutdown.load(Ordering::Acquire) {
+            break;
+        }
+        let poll_ms = {
+            let st = lock_or_poison(&svc.shared_config);
+            st.config
+                .settings
+                .auto_switch
+                .foreground_poll_ms
+                .clamp(100, 2000)
+        };
+        svc.auto_switch
+            .wait_timeout(Duration::from_millis(u64::from(poll_ms)));
+        if svc.shutdown.load(Ordering::Acquire) {
+            break;
+        }
+        svc.auto_switch_evaluate_once();
+    }
 }
 
 #[cfg(test)]

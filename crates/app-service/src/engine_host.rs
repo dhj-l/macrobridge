@@ -117,6 +117,9 @@ pub struct EngineHostContext {
     pub physical_mouse: Arc<AtomicU8>,
     /// 沙箱运行时会话管理器（阶段 0）。
     pub runtime_manager: Arc<crate::runtime_manager::RuntimeManager>,
+    /// 按应用自动切换共享状态（阶段 1）。
+    pub auto_switch: Arc<crate::auto_switch::AutoSwitchShared>,
+    pub auto_switch_lock_override: Option<Duration>,
 }
 
 pub struct EngineHostChannels {
@@ -224,6 +227,17 @@ fn schedule_hotkey_profile_switch(
             "热键切换方案",
         );
         clear_hook_suppression(&ctx.hook_handle);
+        // 热键切方案属于手动切换：设置手动锁定截止时间，阻止按应用自动切换立刻切回。
+        {
+            let minutes = lock_or_recover(&ctx.shared_config)
+                .config
+                .settings
+                .auto_switch
+                .manual_lock_minutes;
+            ctx.auto_switch
+                .lock_manual(minutes, ctx.auto_switch_lock_override);
+            ctx.auto_switch.notify();
+        }
         // 运行时会话切换在独立线程执行（避免引擎宿主线程内等待会话线程退出造成阻塞）。
         let rm = ctx.runtime_manager.clone();
         let _ = std::thread::Builder::new()
@@ -600,6 +614,7 @@ pub fn run_engine_host(
             ctx.live_test.dto(),
         );
         status_dto.ui_access = ctx.ui_access;
+        status_dto.auto_switch_locked = ctx.auto_switch.is_locked_now();
         let prev_status = last_status_dto.as_ref();
         let state_critical_change = prev_status
             .map(|p| {
@@ -704,6 +719,7 @@ pub fn run_engine_host(
         None,
     );
     final_dto.ui_access = ctx.ui_access;
+    final_dto.auto_switch_locked = ctx.auto_switch.is_locked_now();
     ctx.status_arcswap.store(Arc::new(final_dto));
     ctx.event_sink
         .emit_event(AppEvent::Logs(core_types::LogsBatchEvent {

@@ -14,6 +14,7 @@ pub mod channels;
 pub mod clock;
 pub mod coord;
 pub mod dpi;
+pub mod foreground;
 pub mod hook;
 pub mod hotkey;
 pub mod permissions;
