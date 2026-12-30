@@ -26,8 +26,7 @@ import {
   type KeyFlashSnapshot,
 } from "../utils/keyFlash";
 import {
-  createMouseIdentificationLifecycle,
-  type MouseIdentificationLifecycle,
+  createMouseIdentificationController,
 } from "../utils/mouseIdentification";
 
 const props = defineProps<{
@@ -46,6 +45,8 @@ const message = useMessage();
 
 const enabled = ref(true);
 const identEnabled = ref(true);
+const identPausedByFocus = ref(false);
+const identNotice = ref("");
 const state = ref<KeyFlashSnapshot>(createEmptyKeyFlashSnapshot());
 const lastPressed = ref<KeyFlashButton | null>(null);
 const hovered = ref<KeyFlashButton | null>(null);
@@ -104,67 +105,112 @@ async function stopSession(): Promise<void> {
   }
 }
 
-// ===== 按键识别模式（默认开启；关闭实时高亮时联动关闭，重开实时高亮时恢复开启） =====
-let identLifecycle: MouseIdentificationLifecycle | null = null;
+// ===== 按键识别模式（默认开启；仅主窗口前台且停留本页时生效；失焦/切应用立即停止） =====
+const windowFocused = ref(true);
+const documentVisible = ref(true);
 
-function ensureIdentLifecycle(): MouseIdentificationLifecycle {
-  if (!identLifecycle) {
-    identLifecycle = createMouseIdentificationLifecycle({
-      setEnabled: (on) =>
-        invokeCommand("set_mouse_identification_mode", { enabled: on }),
-      onError: (e) => {
-        const err = toApiError(e);
-        message.error(`鼠标按键识别模式开关失败：${err.message}（${err.code}）`);
-      },
-    });
-  }
-  return identLifecycle;
-}
-
-async function startIdentification(): Promise<void> {
-  const lc = ensureIdentLifecycle();
-  emit("ident-mode", true);
-  await lc.start();
-  emit("ident-mode", lc.isActive());
-}
-
-async function stopIdentification(): Promise<void> {
-  if (identLifecycle) await identLifecycle.stop();
-  emit("ident-mode", false);
-}
-
-watch(enabled, (on) => {
-  if (on) {
-    void startSession();
-    identEnabled.value = true;
-    void startIdentification();
-  } else {
-    // 关闭实时高亮时联动关闭识别模式（后端重复关闭幂等）。
-    identEnabled.value = false;
-    void stopIdentification();
-    void stopSession();
-  }
+const identController = createMouseIdentificationController({
+  setEnabled: (on) =>
+    invokeCommand("set_mouse_identification_mode", { enabled: on }),
+  onError: (e) => {
+    const err = toApiError(e);
+    message.error(`鼠标按键识别模式开关失败：${err.message}（${err.code}）`);
+  },
+  onChange: (st) => {
+    identEnabled.value = st.userEnabled;
+    identPausedByFocus.value = st.paused;
+    identNotice.value = st.notice;
+    emit("ident-mode", st.active);
+  },
 });
 
-watch(identEnabled, (on) => {
-  if (!enabled.value) return;
-  if (on) void startIdentification();
-  else void stopIdentification();
-});
+function handleWindowBlur(): void {
+  windowFocused.value = false;
+  identController.setWindowForeground(windowFocused.value, documentVisible.value);
+}
+
+function handleWindowFocus(): void {
+  windowFocused.value = true;
+  identController.setWindowForeground(windowFocused.value, documentVisible.value);
+}
+
+function handleVisibilityChange(): void {
+  const visible =
+    typeof document === "undefined" ? true : document.visibilityState !== "hidden";
+  if (visible === documentVisible.value) return;
+  documentVisible.value = visible;
+  identController.setWindowForeground(windowFocused.value, documentVisible.value);
+}
+
+watch(
+  enabled,
+  (on) => {
+    if (on) void startSession();
+    else void stopSession();
+    void identController.setPageEnabled(on);
+  },
+  { flush: "sync" },
+);
+
+watch(
+  identEnabled,
+  (on) => {
+    void identController.setUserEnabled(on);
+  },
+  { flush: "sync" },
+);
+
+// 外部自动关闭（热键/托盘/界面切方案、总开关切换、急停）：关闭开关并停止心跳，绝不自动重开。
+watch(
+  () => engineStore.profileChangeSeq,
+  (next, prev) => {
+    if (next !== prev) identController.notifyProfileChanged();
+  },
+  { flush: "sync" },
+);
+
+watch(
+  () => engineStore.engineStatus?.activeProfileId,
+  (next, prev) => {
+    if (prev !== undefined && next !== prev) identController.notifyProfileChanged();
+  },
+  { flush: "sync" },
+);
+
+watch(
+  () => engineStore.engineStatus?.masterEnabled,
+  (next, prev) => {
+    if (prev !== undefined && next !== prev) identController.notifyMasterChanged();
+  },
+  { flush: "sync" },
+);
+
+watch(
+  () => engineStore.engineStatus?.emergencyStopped,
+  (next, prev) => {
+    if (prev !== undefined && next && !prev) identController.notifyEmergencyStopped();
+  },
+  { flush: "sync" },
+);
 
 onMounted(() => {
-  if (enabled.value) {
-    void startSession();
-    if (identEnabled.value) void startIdentification();
-  }
+  window.addEventListener("blur", handleWindowBlur);
+  window.addEventListener("focus", handleWindowFocus);
+  document.addEventListener("visibilitychange", handleVisibilityChange);
+  windowFocused.value = true;
+  documentVisible.value =
+    typeof document === "undefined" ? true : document.visibilityState !== "hidden";
+  identController.setWindowForeground(windowFocused.value, documentVisible.value);
+  if (enabled.value) void startSession();
+  void identController.setPageEnabled(enabled.value);
 });
 
 onBeforeUnmount(() => {
-  // 离开页面/卸载时显式关闭识别模式并清理心跳定时器（后端重复关闭幂等）。
-  void stopIdentification();
-  void invokeCommand("set_mouse_identification_mode", { enabled: false }).catch(
-    () => undefined,
-  );
+  window.removeEventListener("blur", handleWindowBlur);
+  window.removeEventListener("focus", handleWindowFocus);
+  document.removeEventListener("visibilitychange", handleVisibilityChange);
+  // 离开页面/卸载时兜底关闭识别模式并清理心跳定时器（后端重复关闭幂等）。
+  void identController.dispose();
   void stopSession();
   controller.dispose();
 });
@@ -281,7 +327,7 @@ function onSlotClick(button: PhysicalMouseButton): void {
       <div class="mkf-ident-text">
         <span class="mkf-ident-label">屏蔽鼠标默认行为（仅识别按键，不触发宏）</span>
         <span class="mkf-ident-hint">
-          开启后右键 / 中键 / X1 / X2 只用于点亮图示：不弹右键菜单、不触发浏览器前进后退或中键滚动，也绝不会触发已绑定的宏；左键保持正常方便点界面。
+          仅当 MacroBridge 窗口在前台且停留在本页时屏蔽右键 / 中键 / X1 / X2 的默认行为：不弹右键菜单、不触发浏览器前进后退或中键滚动，也绝不会触发已绑定的宏；切到其他应用、窗口失焦或最小化会自动恢复正常；左键保持正常方便点界面。
         </span>
       </div>
       <NSwitch
@@ -294,6 +340,10 @@ function onSlotClick(button: PhysicalMouseButton): void {
 
     <div v-if="!enabled" class="mkf-disabled-note">
       实时高亮已关闭：已停止接收物理按键事件并联动关闭「屏蔽鼠标默认行为」；重新开启后继续显示并恢复识别保护。
+    </div>
+    <div v-else-if="identNotice" class="mkf-ident-note">{{ identNotice }}</div>
+    <div v-else-if="identEnabled && identPausedByFocus" class="mkf-ident-note">
+      窗口当前不在前台：按键识别屏蔽已暂停，回到本窗口后会自动恢复（无需手动重新开关）。
     </div>
 
     <div class="mkf-body">
@@ -499,7 +549,7 @@ function onSlotClick(button: PhysicalMouseButton): void {
           <div>· 只响应真实物理鼠标按键；宏自身模拟点击与第三方注入默认忽略。</div>
           <div>· 宏软件在后台时按鼠标同样会高亮（底层为全局低级鼠标钩子）。</div>
           <div v-if="identEnabled">
-            · 识别模式已开启：右键 / 中键 / X1 / X2 只高亮，不传给系统也不触发宏；左键保持正常方便点界面。离开本页或超过 20 秒未续期会自动恢复默认行为。
+            · 识别模式已开启（仅本窗口在前台且停留在本页时生效）：右键 / 中键 / X1 / X2 只高亮，不传给系统也不触发宏；切到其他应用会自动恢复默认行为；左键保持正常方便点界面。离开本页或超过 20 秒未续期会自动恢复，切换方案/总开关后会关闭识别模式需手动重新开启。
           </div>
           <div v-else>
             · 旁路观察，不改变宏是否执行：顶栏宏触发总开关为「启用」时，按下已绑定按键仍会正常触发宏。
@@ -610,6 +660,15 @@ function onSlotClick(button: PhysicalMouseButton): void {
   border-radius: 6px;
   background: #f1f5f9;
   color: #64748b;
+  font-size: 12px;
+}
+
+.mkf-ident-note {
+  margin-bottom: 8px;
+  padding: 6px 10px;
+  border-radius: 6px;
+  background: #fef3c7;
+  color: #92400e;
   font-size: 12px;
 }
 

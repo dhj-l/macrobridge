@@ -62,6 +62,8 @@ export const useEngineStore = defineStore("engine", () => {
   const initError = ref<string | null>(null);
 
   const profileNotice = ref<{ name: string; source: ProfileSwitchSource } | null>(null);
+  /** 每次收到 `engine://profile-changed` 递增，供页面感知热键/托盘/界面切方案（即使方案未变）。 */
+  const profileChangeSeq = ref(0);
 
   const observations = ref<Record<string, MacroRunObservation[]>>({});
 
@@ -226,6 +228,7 @@ export const useEngineStore = defineStore("engine", () => {
         engineStatus.value = s;
       }),
       register(EVENT_NAMES.profileChanged, (p: ProfileChangedEvent) => {
+        profileChangeSeq.value += 1;
         triggerProfileNotice(p.name, p.source);
         void refreshProfiles().catch(() => undefined);
         void refreshEngineStatus().catch(() => undefined);
@@ -375,6 +378,7 @@ export const useEngineStore = defineStore("engine", () => {
     initializing,
     initError,
     profileNotice,
+    profileChangeSeq,
     init,
     dispose,
     refreshEngineStatus,

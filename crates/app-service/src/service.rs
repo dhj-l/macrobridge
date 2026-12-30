@@ -35,7 +35,7 @@ use profile_store::{
 };
 use source_xmbc::{export_xmbc, XmbcAdapter};
 use win_platform::channels::{create_hook_event_queues, CONTROL_CHANNEL_CAPACITY};
-use win_platform::hook::{deliver_hook_event, HookHandle, HookSenderSet};
+use win_platform::hook::{deliver_hook_event, HookHandle, HookSenderSet, IdentForegroundGate};
 use win_platform::hotkey::{find_hotkey_conflicts, GlobalHotkeyManager, HotkeyAction};
 use win_platform::send_input_backend::{release_stuck_common_inputs, WinSendInputBackend};
 use win_platform::timer::HighResWaitTimer;
@@ -111,6 +111,8 @@ pub struct AppService {
     input_switches: Arc<InputEventSwitches>,
     /// 方案页按键识别模式最后心跳时间（单调时钟，用于 20 秒超时自动关闭兜底）。
     ident_heartbeat: Arc<Mutex<Instant>>,
+    /// 主窗口前台门控共享标志：同时提供给钩子热路径原子读取，失焦/最小化/后台时立即停止识别屏蔽。
+    ident_foreground_gate: IdentForegroundGate,
     preview_cache: ImportPreviewCache,
     live_test: Arc<LiveTestShared>,
     sim_sessions: Arc<Mutex<Vec<(String, Instant)>>>,
@@ -455,6 +457,8 @@ impl AppService {
         let (self_test_tx, self_test_rx) = crossbeam_channel::bounded::<HookEvent>(1_024);
         let input_switches = Arc::new(InputEventSwitches::new());
         let ident_heartbeat = Arc::new(Mutex::new(Instant::now()));
+        let ident_foreground_gate = IdentForegroundGate::new();
+        let ident_foreground_check = options.main_window_foreground_check.clone();
         let hook_senders = HookSenderSet::new(
             queues.normal_tx.clone(),
             queues.release_tx.clone(),
@@ -473,7 +477,11 @@ impl AppService {
         // 钩子句柄与全局热键管理器（OS 模式启动真实 Win32 钩子与 RegisterHotKey；测试模式保持 None 走相同桥接/引擎路径）。
         let hook_handle: Arc<Mutex<Option<HookHandle>>> = Arc::new(Mutex::new(None));
         if options.enable_os_hooks {
-            match HookHandle::start(routing_arcswap.clone(), hook_senders.clone()) {
+            match HookHandle::start(
+                routing_arcswap.clone(),
+                hook_senders.clone(),
+                ident_foreground_gate.clone(),
+            ) {
                 Ok(h) => {
                     lock_or_poison(&hook_handle).replace(h);
                     hook_status_code.store(0, Ordering::Relaxed);
@@ -632,6 +640,7 @@ impl AppService {
                 routing_arcswap.clone(),
                 input_switches.clone(),
                 ident_heartbeat.clone(),
+                ident_foreground_gate.clone(),
                 hook_status_code.clone(),
                 timer.clone(),
                 monitor_stop_rx,
@@ -639,6 +648,17 @@ impl AppService {
                 log_hub.clone(),
             )?);
         }
+
+        // 轻量前台观察线程：仅在识别模式激活时按 50ms 周期检查主窗口前台；一旦失去前台立即强制关闭
+        // 并写日志（不依赖 2 秒钩子监控循环），保证切到其他应用后右键/侧键立即恢复正常。
+        threads.push(spawn_ident_foreground_watch(
+            ident_foreground_check,
+            ident_foreground_gate.clone(),
+            input_switches.clone(),
+            hook_handle.clone(),
+            log_hub.clone(),
+            shutdown.clone(),
+        )?);
 
         let service = Arc::new(Self {
             data_dir,
@@ -660,6 +680,7 @@ impl AppService {
             self_test_tx,
             input_switches,
             ident_heartbeat,
+            ident_foreground_gate,
             preview_cache: ImportPreviewCache::default(),
             live_test,
             sim_sessions: Arc::new(Mutex::new(Vec::new())),
@@ -2183,35 +2204,61 @@ impl AppService {
     }
 
     /// 方案页「按键识别模式」开关（幂等，第 44 个命令）：
-    /// 开启时右键/中键/X1/X2 只高亮识别，屏蔽系统默认行为且不投递引擎（绝不触发宏）；左键永不屏蔽。
-    /// 每次 `enabled=true` 调用都刷新心跳（兼作 5 秒续期）；绝不发引擎控制命令或阻塞等待引擎线程。
+    /// - 只有主窗口可见、未最小化且前台聚焦时才允许启用/续期（后端硬门控，前端无法绕过）；
+    /// - 前台检查失败时 `enabled=true` 直接返回 Ok 且不刷新心跳；若此前处于激活态则立即强制关闭；
+    /// - 开启后右键/中键/X1/X2 只高亮识别，屏蔽系统默认行为；Down 不投引擎，物理 Up 仍送引擎 release 通道做清理；
+    /// - 左键永不屏蔽；绝不阻塞等待引擎线程。
     pub fn set_mouse_identification_mode(&self, enabled: bool) -> Result<(), ApiError> {
-        if enabled {
-            *lock_or_poison(&self.ident_heartbeat) = Instant::now();
-        }
-        let mut changed = false;
-        self.input_switches.apply(
-            |s| {
-                changed = s.identification_active.load(Ordering::Relaxed) != enabled;
-                s.identification_active.store(enabled, Ordering::Relaxed);
-            },
-            |union, ident| self.apply_hook_switches(union, ident),
-        );
-        if changed {
-            if enabled {
-                self.log_hub.info(
-                    "已开启鼠标按键识别模式（右键/中键/X1/X2 仅高亮识别：屏蔽系统默认行为且不触发宏，左键保持正常）",
-                );
-            } else {
+        if !enabled {
+            self.ident_foreground_gate.set_allowed(false);
+            let mut changed = false;
+            self.input_switches.apply(
+                |s| {
+                    changed = s.identification_active.swap(false, Ordering::Relaxed);
+                },
+                |union, ident| self.apply_hook_switches(union, ident),
+            );
+            if changed {
                 self.log_hub
                     .info("已关闭鼠标按键识别模式，已恢复鼠标默认行为");
             }
-        }
-        if !enabled {
             // 显式关闭：无条件清空吞键/识别掩码，保证物理 Up 全部放行给系统。
             self.clear_hook_suppression();
+            return Ok(());
+        }
+
+        // 权威前台门控：主窗口不可见/最小化/未聚焦时禁止启用与心跳续期，避免后台全局吞右键/侧键。
+        if !(self.main_window_foreground_check)() {
+            self.ident_foreground_gate.set_allowed(false);
+            if self.mouse_identification_active() {
+                self.force_disable_mouse_identification("主窗口失去前台");
+            }
+            return Ok(());
+        }
+
+        self.ident_foreground_gate.set_allowed(true);
+        *lock_or_poison(&self.ident_heartbeat) = Instant::now();
+        let mut became_active = false;
+        self.input_switches.apply(
+            |s| {
+                became_active = !s.identification_active.load(Ordering::Relaxed);
+                s.identification_active.store(true, Ordering::Relaxed);
+            },
+            |union, ident| self.apply_hook_switches(union, ident),
+        );
+        if became_active {
+            self.log_hub.info(
+                "已开启鼠标按键识别模式（右键/中键/X1/X2 仅高亮识别：屏蔽系统默认行为且不触发宏，左键保持正常）",
+            );
         }
         Ok(())
+    }
+
+    /// 壳层窗口事件（`Focused(false)` / 最小化 / 隐藏到托盘 / `CloseRequested`）与前台观察线程共用的
+    /// 立即强制关闭入口：清前台门控、同步钩子开关、清吞键/识别掩码，并写“主窗口失去前台”自动关闭日志。
+    pub fn notify_main_window_foreground_lost(&self) {
+        self.ident_foreground_gate.set_allowed(false);
+        self.force_disable_mouse_identification("主窗口失去前台");
     }
 
     /// 当前是否处于鼠标按键识别模式（供壳层/测试查询）。
@@ -2744,6 +2791,45 @@ fn spawn_flush_worker(
         })
 }
 
+/// 轻量主窗口前台观察线程：识别模式激活期间每 50ms 检查一次前台，失焦/最小化/隐藏时立即强制关闭并写日志。
+/// 未激活时不调用壳层前台闭包、不改门控，避免后台空转开销。
+fn spawn_ident_foreground_watch(
+    foreground_check: Arc<dyn Fn() -> bool + Send + Sync>,
+    gate: IdentForegroundGate,
+    input_switches: Arc<InputEventSwitches>,
+    hook_handle: Arc<Mutex<Option<HookHandle>>>,
+    log_hub: Arc<LogHub>,
+    shutdown: Arc<AtomicBool>,
+) -> Result<std::thread::JoinHandle<()>, ApiError> {
+    std::thread::Builder::new()
+        .name("macrobridge-ident-foreground".to_string())
+        .spawn(move || {
+            while !shutdown.load(Ordering::Acquire) {
+                if input_switches.identification_active() {
+                    if foreground_check() {
+                        gate.set_allowed(true);
+                    } else {
+                        gate.set_allowed(false);
+                        disable_identification_now(
+                            &input_switches,
+                            &hook_handle,
+                            &log_hub,
+                            "主窗口失去前台",
+                        );
+                    }
+                }
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            gate.set_allowed(false);
+        })
+        .map_err(|e| {
+            ApiError::new(
+                codes::CONFIG_IO_FAILED,
+                format!("创建前台观察线程失败：{e}"),
+            )
+        })
+}
+
 #[allow(clippy::too_many_arguments)]
 fn spawn_hook_monitor(
     hook_handle: Arc<Mutex<Option<HookHandle>>>,
@@ -2751,6 +2837,7 @@ fn spawn_hook_monitor(
     routing: Arc<ArcSwap<RuntimeRoutingTable>>,
     input_switches: Arc<InputEventSwitches>,
     ident_heartbeat: Arc<Mutex<Instant>>,
+    ident_foreground_gate: IdentForegroundGate,
     hook_status_code: Arc<AtomicU8>,
     timer: Arc<HighResWaitTimer>,
     stop_rx: Receiver<()>,
@@ -2795,7 +2882,11 @@ fn spawn_hook_monitor(
                 if let Some(old) = lock_or_poison(&hook_handle).take() {
                     old.stop();
                 }
-                match HookHandle::start(routing.clone(), senders.clone()) {
+                match HookHandle::start(
+                    routing.clone(),
+                    senders.clone(),
+                    ident_foreground_gate.clone(),
+                ) {
                     Ok(new_h) => {
                         // 在 switches 临界区内设置并集与识别标志并替换句柄（锁顺序：switches → hook_handle），
                         // 确保重连后若“鼠标按键位置指示/按键识别模式”仍开着，高亮与屏蔽能自动继续工作。

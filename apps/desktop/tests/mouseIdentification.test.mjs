@@ -142,6 +142,249 @@ test("识别模式生命周期：start 未完成即 stop 时以最后意图为�
   assert.deepEqual(calls, [true, false], "停止后旧心跳不得再续期");
 });
 
+test("识别模式生命周期：失焦/隐藏立即停止且不再续期，恢复后可重新 start", async () => {
+  const fake = makeFakeTimers();
+  const calls = [];
+  const lc = mi.createMouseIdentificationLifecycle({
+    setEnabled: async (on) => {
+      calls.push(on);
+    },
+    setTimer: fake.setTimer,
+    clearTimer: fake.clearTimer,
+  });
+  await lc.start();
+  assert.equal(lc.isActive(), true);
+  assert.equal(lc.isHeartbeatScheduled(), true);
+
+  // 失焦：立即 stop（调用 setEnabled(false)、清心跳），后续超过心跳间隔不再发 enable。
+  lc.setFocused(false);
+  assert.equal(lc.isActive(), false);
+  assert.equal(lc.isHeartbeatScheduled(), false);
+  assert.equal(fake.pendingCount(), 0, "失焦后不得残留心跳定时器");
+  assert.deepEqual(calls, [true, false]);
+  fake.advance(30000);
+  await Promise.resolve();
+  assert.deepEqual(calls, [true, false], "失焦停止后不得再续期");
+
+  // 后台调用 start 无效；恢复聚焦后重新 start 恢复心跳。
+  await lc.start();
+  assert.equal(lc.isActive(), false);
+  assert.deepEqual(calls, [true, false]);
+  lc.setFocused(true);
+  await lc.start();
+  assert.equal(lc.isActive(), true);
+  assert.equal(lc.isHeartbeatScheduled(), true);
+  assert.deepEqual(calls, [true, false, true]);
+  fake.advance(5000);
+  await Promise.resolve();
+  assert.deepEqual(calls, [true, false, true, true]);
+
+  // 文档隐藏（visibilitychange hidden）同样立即停止且不再续期。
+  lc.setVisible(false);
+  assert.equal(lc.isActive(), false);
+  assert.equal(lc.isHeartbeatScheduled(), false);
+  assert.equal(fake.pendingCount(), 0);
+  assert.deepEqual(calls, [true, false, true, true, false]);
+  fake.advance(30000);
+  await Promise.resolve();
+  assert.deepEqual(calls, [true, false, true, true, false]);
+  lc.setVisible(true);
+  await lc.start();
+  assert.equal(lc.isActive(), true);
+  assert.deepEqual(calls, [true, false, true, true, false, true]);
+});
+
+test("识别模式生命周期：start 在途时失焦/停止，Promise 晚到不得复活心跳", async () => {
+  const fake = makeFakeTimers();
+  const calls = [];
+  let releaseStart = null;
+  const lc = mi.createMouseIdentificationLifecycle({
+    setEnabled: (on) => {
+      calls.push(on);
+      if (on && !releaseStart) {
+        return new Promise((resolve) => {
+          releaseStart = resolve;
+        });
+      }
+      return Promise.resolve();
+    },
+    setTimer: fake.setTimer,
+    clearTimer: fake.clearTimer,
+  });
+  const startPromise = lc.start();
+  assert.equal(lc.isActive(), true);
+  lc.setFocused(false);
+  assert.equal(lc.isActive(), false);
+  assert.deepEqual(calls, [true, false]);
+  releaseStart();
+  await startPromise;
+  assert.equal(lc.isActive(), false);
+  assert.equal(lc.isHeartbeatScheduled(), false);
+  assert.equal(fake.pendingCount(), 0);
+  fake.advance(30000);
+  await Promise.resolve();
+  assert.deepEqual(calls, [true, false], "晚到的 start Promise 不得重新打开或留下心跳");
+});
+
+test("识别模式控制器：失焦暂停/恢复，外部切方案/总开关/急停关闭且不自动重开，手动重开恢复", async () => {
+  const fake = makeFakeTimers();
+  const calls = [];
+  const controller = mi.createMouseIdentificationController({
+    setEnabled: async (on) => {
+      calls.push(on);
+    },
+    setTimer: fake.setTimer,
+    clearTimer: fake.clearTimer,
+  });
+  await controller.setPageEnabled(true);
+  assert.deepEqual(calls, [true]);
+  assert.equal(controller.state().active, true);
+  assert.equal(controller.state().userEnabled, true);
+  assert.equal(controller.state().paused, false);
+
+  // 失焦：立即 stop，页面开关保持开并标记暂停；心跳停止后推进时间不续期。
+  controller.setWindowForeground(false, true);
+  assert.equal(controller.state().active, false);
+  assert.equal(controller.state().userEnabled, true);
+  assert.equal(controller.state().paused, true);
+  assert.deepEqual(calls, [true, false]);
+  assert.equal(fake.pendingCount(), 0);
+  fake.advance(20000);
+  await Promise.resolve();
+  assert.deepEqual(calls, [true, false]);
+
+  // 回到前台：自动恢复（无需反复手动开关）。
+  controller.setWindowForeground(true, true);
+  await Promise.resolve();
+  assert.equal(controller.state().active, true);
+  assert.equal(controller.state().paused, false);
+  assert.deepEqual(calls, [true, false, true]);
+
+  // 外部切方案：开关关闭、心跳停止、提示可见；不自动重开。
+  controller.notifyProfileChanged();
+  assert.equal(controller.state().userEnabled, false);
+  assert.equal(controller.state().active, false);
+  assert.match(controller.state().notice, /方案切换/);
+  assert.deepEqual(calls, [true, false, true, false]);
+  fake.advance(30000);
+  await Promise.resolve();
+  assert.deepEqual(calls, [true, false, true, false], "外部关闭后心跳不得复活识别模式");
+  assert.equal(controller.state().userEnabled, false);
+
+  // 手动重新打开：清提示并恢复心跳。
+  await controller.setUserEnabled(true);
+  assert.equal(controller.state().userEnabled, true);
+  assert.equal(controller.state().active, true);
+  assert.equal(controller.state().notice, "");
+  assert.deepEqual(calls, [true, false, true, false, true]);
+  fake.advance(5000);
+  await Promise.resolve();
+  assert.deepEqual(calls, [true, false, true, false, true, true]);
+
+  // 总开关变化 / 急停：同样关闭且不自动重开。
+  controller.notifyMasterChanged();
+  assert.equal(controller.state().userEnabled, false);
+  assert.equal(controller.state().active, false);
+  assert.match(controller.state().notice, /总开关变化/);
+  await controller.setUserEnabled(true);
+  assert.equal(controller.state().active, true);
+  controller.notifyEmergencyStopped();
+  assert.equal(controller.state().userEnabled, false);
+  assert.equal(controller.state().active, false);
+  assert.match(controller.state().notice, /急停/);
+
+  // 后台手动打开：开关可开但不发 enable/不建心跳；回前台后自动恢复。
+  controller.setWindowForeground(false, true);
+  const callsBeforeBackgroundEnable = calls.length;
+  await controller.setUserEnabled(true);
+  assert.equal(controller.state().userEnabled, true);
+  assert.equal(controller.state().active, false);
+  assert.equal(controller.state().paused, true);
+  assert.equal(calls.length, callsBeforeBackgroundEnable, "后台不得发送 enable/心跳");
+  controller.setWindowForeground(true, true);
+  await Promise.resolve();
+  assert.equal(controller.state().active, true);
+  assert.ok(calls.length > callsBeforeBackgroundEnable);
+
+  await controller.dispose();
+  assert.equal(controller.state().active, false);
+  fake.advance(30000);
+  await Promise.resolve();
+  assert.equal(controller.state().active, false);
+  assert.equal(fake.pendingCount(), 0);
+});
+
+test("识别模式控制器：store 切方案/总开关事件触发外部关闭且心跳停止，手动重开恢复", async () => {
+  const { createPinia, setActivePinia } = await import("pinia");
+  const { watch } = await import("vue");
+  const { setIpcTransport } = await import("../src/api/index.ts");
+  const { useEngineStore } = await import("../src/stores/engine.ts");
+  setActivePinia(createPinia());
+  const transport = createMockTransport();
+  setIpcTransport(transport);
+  const store = useEngineStore();
+  await store.init();
+
+  const fake = makeFakeTimers();
+  const calls = [];
+  const controller = mi.createMouseIdentificationController({
+    setEnabled: async (on) => {
+      calls.push(on);
+    },
+    setTimer: fake.setTimer,
+    clearTimer: fake.clearTimer,
+  });
+  const stopProfileWatch = watch(
+    () => store.profileChangeSeq,
+    (next, prev) => {
+      if (next !== prev) controller.notifyProfileChanged();
+    },
+    { flush: "sync" },
+  );
+  const stopMasterWatch = watch(
+    () => store.engineStatus?.masterEnabled,
+    (next, prev) => {
+      if (prev !== undefined && next !== prev) controller.notifyMasterChanged();
+    },
+    { flush: "sync" },
+  );
+
+  await controller.setPageEnabled(true);
+  assert.deepEqual(calls, [true]);
+
+  // 触发 store 的 profile-changed（Mock switch_profile 会 emit 该事件）→ 外部自动关闭。
+  const other = await transport.invoke("create_profile", { name: "识别模式测试方案" });
+  await store.refreshProfiles();
+  await store.switchProfile(other.id);
+  assert.equal(controller.state().userEnabled, false);
+  assert.equal(controller.state().active, false);
+  assert.match(controller.state().notice, /方案切换/);
+  const callsAfterDisable = [...calls];
+  fake.advance(30000);
+  await Promise.resolve();
+  assert.deepEqual(calls, callsAfterDisable, "切方案外部关闭后心跳不得自动重开");
+
+  // 手动重新打开后恢复心跳。
+  await controller.setUserEnabled(true);
+  assert.equal(controller.state().active, true);
+  assert.equal(controller.state().notice, "");
+
+  // 总开关状态变化同样触发外部关闭。
+  await store.setMasterEnabled(true);
+  assert.equal(controller.state().userEnabled, false);
+  assert.equal(controller.state().active, false);
+  assert.match(controller.state().notice, /总开关变化/);
+  const callsAfterMaster = [...calls];
+  fake.advance(30000);
+  await Promise.resolve();
+  assert.deepEqual(calls, callsAfterMaster);
+
+  stopProfileWatch();
+  stopMasterWatch();
+  await controller.dispose();
+  store.dispose();
+});
+
 test("contextmenu 守卫：开启期间取消默认行为，关闭后恢复允许，dispose 后彻底移除监听", () => {
   const listeners = new Set();
   const target = {

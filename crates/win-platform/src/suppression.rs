@@ -88,6 +88,11 @@ impl SuppressionState {
         self.ident_suppressed_mouse_mask
     }
 
+    /// 仅清空「按键识别模式」独立吞键位掩码（前台门控丢失/退出识别时调用），不影响正常 `blockOriginal` 掩码。
+    pub fn clear_ident_suppression(&mut self) {
+        self.ident_suppressed_mouse_mask = 0;
+    }
+
     pub fn is_mouse_ident_suppressed(&self, button: PhysicalMouseButton) -> bool {
         (self.ident_suppressed_mouse_mask & (1_u8 << button.index())) != 0
     }

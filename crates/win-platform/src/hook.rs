@@ -5,7 +5,10 @@
 //! - 只读 `ArcSwap` 路由快照、比对 `dwExtraInfo` 魔数、更新纯状态机、向有界队列 `try_send`（非阻塞），
 //!   绝不调用 `SendInput`、不分配字符串、不写日志、不执行宏；
 //! - 吞键只改变返回给系统的 `LRESULT(1)`，**被吞的 Down/Up 事件始终投递给引擎队列**（Release 走独立保留队列），
-//!   保证引擎仍能收到松开事件停止 `holdRepeat` / 成对宏。
+//!   保证引擎仍能收到松开事件停止 `holdRepeat` / 成对宏；
+//! - 方案页按键识别模式只在「前台门控允许」时消费右键/中键/X1/X2：被消费的 Down 只进自检/高亮通道，
+//!   被消费的物理 Up 仍必须投递引擎 `release_tx`（绝不投 `normal_tx` 触发新宏），用于清理物理按下集与取消 holdRepeat；
+//!   前台门控为 false 时完全不进入识别路径，全部按键交回正常路由与投递。
 
 use std::cell::RefCell;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -38,6 +41,27 @@ pub const WM_APP_HOOK_CLEAR_SUPPRESSION: u32 = WM_APP + 11;
 const HOOK_STOP_JOIN_TIMEOUT: Duration = Duration::from_secs(2);
 const HOOK_START_TIMEOUT: Duration = Duration::from_secs(5);
 const HOOK_IDLE_HEARTBEAT_INTERVAL_MS: u32 = 1_000;
+
+/// 共享给钩子热路径的「主窗口前台门控」标志：由服务层前台观察线程与壳层窗口事件更新，
+/// 钩子回调只做一次原子 load，绝不调用任何可能阻塞或跨线程的 Tauri API。
+#[derive(Clone, Debug, Default)]
+pub struct IdentForegroundGate {
+    allowed: Arc<AtomicBool>,
+}
+
+impl IdentForegroundGate {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn set_allowed(&self, allowed: bool) {
+        self.allowed.store(allowed, Ordering::Release);
+    }
+
+    pub fn is_allowed(&self) -> bool {
+        self.allowed.load(Ordering::Acquire)
+    }
+}
 
 /// 钩子线程向宿主投递事件的发送端集合（可 Clone，供 `HookHandle` 与外部共用）。
 #[derive(Debug, Clone)]
@@ -149,8 +173,8 @@ fn hook_flags(injected: bool, self_injected: bool) -> u8 {
 }
 
 /// 单次事件评估结果：`should_swallow` 只决定给系统返回 1 还是调用 `CallNextHookEx`；`event` 独立投递引擎。
-/// `ident_consumed` 为真表示本次物理按键事件被方案页「按键识别模式」消费：只投自检/高亮通道，
-/// 绝不投 `normal_tx` / `release_tx`（引擎完全看不到）。
+/// `ident_consumed` 为真表示本次物理按键事件被方案页「按键识别模式」消费：Down 只投自检/高亮通道、
+/// 不投引擎；物理 Up 额外投递引擎 `release_tx`（仅清理状态/取消 holdRepeat，绝不触发新宏）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct HookEvaluation {
     pub event: Option<HookEvent>,
@@ -159,6 +183,9 @@ pub struct HookEvaluation {
 }
 
 /// 纯函数：评估一次鼠标钩子输入（自有注入过滤、按键识别模式、吞键配对状态机、滚轮构造、忽略鼠标移动）。
+///
+/// 识别模式必须同时满足 `ident_enabled && ident_foreground_allowed`（主窗口可见、未最小化且前台聚焦）才生效；
+/// 前台门控为 false 时清掉残留识别掩码并按正常路由处理，绝不吞右键/中键/X1/X2。
 #[allow(clippy::too_many_arguments)]
 pub fn evaluate_mouse_event(
     state: &mut SuppressionState,
@@ -169,6 +196,7 @@ pub fn evaluate_mouse_event(
     is_injected_flag: bool,
     timestamp_micros: u64,
     ident_enabled: bool,
+    ident_foreground_allowed: bool,
 ) -> HookEvaluation {
     match classify_mouse_message(message, mouse_data) {
         MouseHookInput::Ignore => HookEvaluation {
@@ -192,8 +220,13 @@ pub fn evaluate_mouse_event(
                     ident_consumed: false,
                 };
             }
-            if ident_enabled && button != PhysicalMouseButton::Left {
-                // 按键识别模式：右键/中键/X1/X2 只高亮、屏蔽系统默认行为且不投递引擎；左键始终正常放行。
+            let ident_active = ident_enabled && ident_foreground_allowed;
+            if !ident_active {
+                // 前台门控丢失或识别关闭：清掉之前残留的识别吞键位，避免半配对或后续物理 Up 被误吞。
+                state.clear_ident_suppression();
+            }
+            if ident_active && button != PhysicalMouseButton::Left {
+                // 按键识别模式：右键/中键/X1/X2 只高亮、屏蔽系统默认行为；Down 不投引擎、Up 只走 release 清理。
                 let should_swallow = state.on_mouse_button_ident(button, is_down);
                 return HookEvaluation {
                     event: Some(HookEvent::mouse_button(
@@ -301,8 +334,11 @@ pub fn deliver_hook_event(event: HookEvent, senders: &HookSenderSet, self_test_e
     deliver_hook_event_ex(event, senders, self_test_enabled, false);
 }
 
-/// 带识别模式分流标记的投递策略：`ident_consumed=true` 时**只**投 `self_test_tx`（引擎完全看不到）；
-/// 其余行为与 `deliver_hook_event` 完全一致。
+/// 带识别模式分流标记的投递策略：
+/// - `ident_consumed=true` 且为 Down：只投 `self_test_tx`（高亮/自检），绝不投引擎；
+/// - `ident_consumed=true` 且为物理 Up：仍投 `self_test_tx`，并额外投引擎 `release_tx`（满则按普通 Release 兜底 `normal_tx`），
+///   让引擎清理 `physically_pressed_mouse` / `release_barrier` 并取消 `holdRepeat`，但绝不走会触发新宏的 Down 路径；
+/// - 其余行为与 `deliver_hook_event` 完全一致。
 pub fn deliver_hook_event_ex(
     event: HookEvent,
     senders: &HookSenderSet,
@@ -315,7 +351,11 @@ pub fn deliver_hook_event_ex(
     }
 
     if ident_consumed {
+        // 先保证高亮/自检不因引擎队列拥塞而丢失。
         let _ = senders.self_test_tx.try_send(event);
+        if event.is_release() && senders.release_tx.try_send(event).is_err() {
+            let _ = senders.normal_tx.try_send(event);
+        }
         return;
     }
 
@@ -346,6 +386,7 @@ struct HookShared {
     clock: QpcClock,
     self_test_enabled: AtomicBool,
     mouse_identification_enabled: AtomicBool,
+    ident_foreground_gate: IdentForegroundGate,
     alive: AtomicBool,
     stop_requested: AtomicBool,
     clear_requested: AtomicBool,
@@ -404,6 +445,7 @@ extern "system" fn mouse_ll_hook_proc(code: i32, w_param: WPARAM, l_param: LPARA
                 ctx.shared
                     .mouse_identification_enabled
                     .load(Ordering::Relaxed),
+                ctx.shared.ident_foreground_gate.is_allowed(),
             );
             if let Some(ev) = eval.event {
                 deliver_hook_event_ex(
@@ -563,6 +605,7 @@ impl HookHandle {
     pub fn start(
         routing: Arc<ArcSwap<RuntimeRoutingTable>>,
         senders: HookSenderSet,
+        ident_foreground_gate: IdentForegroundGate,
     ) -> Result<Self, ApiError> {
         let now = QpcClock::new().now_micros();
         let shared = Arc::new(HookShared {
@@ -571,6 +614,7 @@ impl HookHandle {
             clock: QpcClock::new(),
             self_test_enabled: AtomicBool::new(false),
             mouse_identification_enabled: AtomicBool::new(false),
+            ident_foreground_gate,
             alive: AtomicBool::new(false),
             stop_requested: AtomicBool::new(false),
             clear_requested: AtomicBool::new(false),
@@ -815,12 +859,23 @@ mod tests {
             classify_mouse_message(WM_MOUSEMOVE, 0),
             MouseHookInput::Ignore
         );
-        let ev = evaluate_mouse_event(&mut state, &routing, WM_MOUSEMOVE, 0, 0, false, 1, false);
+        let ev = evaluate_mouse_event(
+            &mut state,
+            &routing,
+            WM_MOUSEMOVE,
+            0,
+            0,
+            false,
+            1,
+            false,
+            true,
+        );
         assert!(ev.event.is_none());
         assert!(!ev.should_swallow);
         assert!(!ev.ident_consumed);
 
-        let unknown = evaluate_mouse_event(&mut state, &routing, 0x7FFF, 0, 0, false, 2, false);
+        let unknown =
+            evaluate_mouse_event(&mut state, &routing, 0x7FFF, 0, 0, false, 2, false, true);
         assert!(unknown.event.is_none());
         assert!(!unknown.should_swallow);
         assert_eq!(state.suppressed_mouse_mask(), 0);
@@ -887,6 +942,7 @@ mod tests {
             false,
             9,
             false,
+            true,
         );
         assert!(!neg.should_swallow);
         let ev = neg.event.unwrap();
@@ -905,6 +961,7 @@ mod tests {
             false,
             10,
             false,
+            true,
         );
         assert_eq!(pos.event.unwrap().extra_data, 240);
         assert_eq!(state.suppressed_mouse_mask(), 0);
@@ -936,6 +993,7 @@ mod tests {
             true,
             11,
             false,
+            true,
         );
         assert!(!down.should_swallow);
         assert!(!down.ident_consumed);
@@ -1214,6 +1272,7 @@ mod tests {
             false,
             10,
             false,
+            true,
         );
         let u = evaluate_mouse_event(
             &mut state,
@@ -1224,6 +1283,7 @@ mod tests {
             false,
             20,
             false,
+            true,
         );
         assert!(d.should_swallow && u.should_swallow);
         assert!(d.event.is_some() && u.event.as_ref().is_some_and(HookEvent::is_release));
@@ -1248,14 +1308,34 @@ mod tests {
             true,
         ));
         assert!(
-            evaluate_mouse_event(&mut state, &routing, WM_MBUTTONDOWN, 0, 0, false, 1, false)
-                .should_swallow
+            evaluate_mouse_event(
+                &mut state,
+                &routing,
+                WM_MBUTTONDOWN,
+                0,
+                0,
+                false,
+                1,
+                false,
+                true,
+            )
+            .should_swallow
         );
 
         // 模拟总开关关闭 + clear_suppression
         routing.triggers_enabled = false;
         state.clear_all_suppression();
-        let up = evaluate_mouse_event(&mut state, &routing, WM_MBUTTONUP, 0, 0, false, 2, false);
+        let up = evaluate_mouse_event(
+            &mut state,
+            &routing,
+            WM_MBUTTONUP,
+            0,
+            0,
+            false,
+            2,
+            false,
+            true,
+        );
         assert!(!up.should_swallow, "显式清空后物理 Up 放行给系统防卡键");
         assert!(up.event.as_ref().is_some_and(HookEvent::is_release));
 
@@ -1317,6 +1397,7 @@ mod tests {
             true,
             10,
             false,
+            true,
         );
         assert!(
             d.should_swallow,
@@ -1345,6 +1426,7 @@ mod tests {
             false,
             10,
             true,
+            true,
         );
         let up = evaluate_mouse_event(
             &mut state,
@@ -1355,6 +1437,7 @@ mod tests {
             false,
             20,
             true,
+            true,
         );
         assert!(down.should_swallow && down.ident_consumed);
         assert!(up.should_swallow && up.ident_consumed);
@@ -1363,31 +1446,176 @@ mod tests {
         assert_eq!(state.ident_suppressed_mouse_mask(), 0);
 
         // 左键永不屏蔽，仍走正常逻辑（未绑定 → 放行，不标记 ident_consumed）。
-        let left =
-            evaluate_mouse_event(&mut state, &routing, WM_LBUTTONDOWN, 0, 0, false, 30, true);
+        let left = evaluate_mouse_event(
+            &mut state,
+            &routing,
+            WM_LBUTTONDOWN,
+            0,
+            0,
+            false,
+            30,
+            true,
+            true,
+        );
         assert!(!left.should_swallow && !left.ident_consumed);
 
-        // 投递分流：识别消费事件只进 self_test_rx，不进 normal_rx / release_rx。
+        // 投递分流：识别消费 Down 只进 self_test_rx；识别消费 Up 进 self_test_rx + release_rx（绝不进 normal_rx）。
         let (ntx, nrx) = bounded(8);
         let (rtx, rrx) = bounded(8);
         let (stx, srx) = bounded(8);
         let senders = HookSenderSet::new(ntx, rtx, stx);
         deliver_hook_event_ex(down.event.unwrap(), &senders, true, down.ident_consumed);
         deliver_hook_event_ex(up.event.unwrap(), &senders, true, up.ident_consumed);
-        assert!(nrx.try_recv().is_err());
-        assert!(rrx.try_recv().is_err());
+        assert!(nrx.try_recv().is_err(), "识别消费 Up/Down 绝不进 normal_tx");
+        assert_eq!(
+            rrx.try_recv().unwrap().kind,
+            HookEventKind::MouseUp,
+            "识别消费的物理 Up 必须进 release_tx 供引擎清理物理状态/取消 holdRepeat"
+        );
         assert_eq!(srx.try_recv().unwrap().kind, HookEventKind::MouseDown);
         assert_eq!(srx.try_recv().unwrap().kind, HookEventKind::MouseUp);
+    }
+
+    #[test]
+    fn ident_mode_requires_foreground_gate_and_clears_stale_ident_mask_when_lost() {
+        let mut state = SuppressionState::new();
+        // 无绑定/未启用触发：正常路由下右键/X1/X2 都不应被吞。
+        let routing = base_routing(false);
+        for (message, button, mouse_data) in [
+            (WM_RBUTTONDOWN, PhysicalMouseButton::Right, 0u32),
+            (WM_MBUTTONDOWN, PhysicalMouseButton::Middle, 0u32),
+            (
+                WM_XBUTTONDOWN,
+                PhysicalMouseButton::X1,
+                u32::from(XBUTTON1) << 16,
+            ),
+            (
+                WM_XBUTTONDOWN,
+                PhysicalMouseButton::X2,
+                u32::from(XBUTTON2) << 16,
+            ),
+        ] {
+            let ev = evaluate_mouse_event(
+                &mut state, &routing, message, mouse_data, 0, false, 10,
+                true,  // ident_enabled=true
+                false, // 但前台门控为 false
+            );
+            assert!(!ev.should_swallow, "{button:?} 前台门控 false 时不得吞");
+            assert!(!ev.ident_consumed, "{button:?} 不得进入识别消费路径");
+            assert_eq!(state.ident_suppressed_mouse_mask(), 0);
+            // 正常路由 Down 进 normal_tx（绝不进 release，也不因 ident 被丢弃）。
+            let (ntx, nrx) = bounded(8);
+            let (rtx, rrx) = bounded(8);
+            let (stx, _srx) = bounded(8);
+            let senders = HookSenderSet::new(ntx, rtx, stx);
+            deliver_hook_event_ex(ev.event.unwrap(), &senders, false, ev.ident_consumed);
+            assert!(nrx.try_recv().is_ok(), "{button:?} 应正常投递 normal_tx");
+            assert!(rrx.try_recv().is_err());
+        }
+        // 左键无论前台门控如何都永不屏蔽。
+        for fg in [true, false] {
+            let left = evaluate_mouse_event(
+                &mut state,
+                &routing,
+                WM_LBUTTONDOWN,
+                0,
+                0,
+                false,
+                20,
+                true,
+                fg,
+            );
+            assert!(!left.should_swallow && !left.ident_consumed);
+        }
+
+        // 识别模式期间按下置位；随后前台门控丢失，物理 Up 必须清掉残留识别掩码并走正常路由。
+        let down = evaluate_mouse_event(
+            &mut state,
+            &routing,
+            WM_RBUTTONDOWN,
+            0,
+            0,
+            false,
+            30,
+            true,
+            true,
+        );
+        assert!(down.ident_consumed && state.is_mouse_ident_suppressed(PhysicalMouseButton::Right));
+        let up = evaluate_mouse_event(
+            &mut state,
+            &routing,
+            WM_RBUTTONUP,
+            0,
+            0,
+            false,
+            40,
+            true,
+            false,
+        );
+        assert!(!up.should_swallow);
+        assert!(!up.ident_consumed);
+        assert_eq!(
+            state.ident_suppressed_mouse_mask(),
+            0,
+            "前台丢失必须清掉识别吞键掩码，避免半配对卡键"
+        );
+        assert!(up.event.as_ref().is_some_and(HookEvent::is_release));
+    }
+
+    #[test]
+    fn ident_consumed_up_still_reaches_self_test_when_release_queue_full() {
+        let (ntx, nrx) = bounded(4);
+        let (rtx, rrx) = bounded(1);
+        let (stx, srx) = bounded(4);
+        let senders = HookSenderSet::new(ntx, rtx, stx);
+        let fill = HookEvent::mouse_button(PhysicalMouseButton::X1, false, false, false, 1);
+        senders.release_tx.try_send(fill).unwrap();
+        let up = HookEvent::mouse_button(PhysicalMouseButton::X2, false, false, false, 2);
+        deliver_hook_event_ex(up, &senders, true, true);
+        assert_eq!(
+            srx.try_recv().ok(),
+            Some(up),
+            "释放队列拥塞也不得丢失高亮/自检 Up"
+        );
+        assert_eq!(
+            nrx.try_recv().ok(),
+            Some(up),
+            "release_tx 满时按普通 Release 兜底投 normal_tx 供引擎清理"
+        );
+        assert_eq!(rrx.try_recv().ok(), Some(fill));
     }
 
     #[test]
     fn ident_mode_unpaired_up_passes_through_system_but_still_not_to_engine() {
         let mut state = SuppressionState::new();
         let routing = base_routing(true);
-        let up = evaluate_mouse_event(&mut state, &routing, WM_RBUTTONUP, 0, 0, false, 5, true);
+        let up = evaluate_mouse_event(
+            &mut state,
+            &routing,
+            WM_RBUTTONUP,
+            0,
+            0,
+            false,
+            5,
+            true,
+            true,
+        );
         assert!(!up.should_swallow, "未置位 Up 放行给系统");
-        assert!(up.ident_consumed, "识别模式期间右键事件不投引擎");
-        let down = evaluate_mouse_event(&mut state, &routing, WM_RBUTTONDOWN, 0, 0, false, 6, true);
+        assert!(
+            up.ident_consumed,
+            "识别模式期间右键事件不投 normal 触发路径"
+        );
+        let down = evaluate_mouse_event(
+            &mut state,
+            &routing,
+            WM_RBUTTONDOWN,
+            0,
+            0,
+            false,
+            6,
+            true,
+            true,
+        );
         assert!(down.should_swallow);
         assert!(state.is_mouse_ident_suppressed(PhysicalMouseButton::Right));
         state.clear_all_suppression();
@@ -1406,6 +1634,7 @@ mod tests {
             EXTRA_INFO_MAGIC as usize,
             true,
             7,
+            true,
             true,
         );
         assert!(!down.should_swallow && !down.ident_consumed);
@@ -1439,7 +1668,7 @@ mod tests {
         let (rtx, _rrx) = bounded(64);
         let (stx, _srx) = bounded(64);
         let senders = HookSenderSet::new(ntx, rtx, stx);
-        let handle = HookHandle::start(routing, senders).unwrap();
+        let handle = HookHandle::start(routing, senders, IdentForegroundGate::new()).unwrap();
         assert!(handle.is_alive());
         assert!(handle.last_heartbeat_micros() > 0);
         std::thread::sleep(Duration::from_millis(50));

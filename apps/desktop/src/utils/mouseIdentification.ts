@@ -1,9 +1,10 @@
 // 方案页「按键识别模式」纯逻辑模块（不依赖 Vue / DOM 运行时，可直接被 node:test 导入测试）。
 //
 // 行为约定：
-// - 开启后每 5 秒调用一次 setEnabled(true) 续期后端心跳（后端 20 秒未收到心跳自动关闭兜底）；
-// - stop() 先清心跳定时器再调用 setEnabled(false)，重复调用幂等；
-// - start 尚未完成就 stop 时以最后意图为准，绝不残留幽灵心跳定时器；
+// - 仅当「active 且页面可见且窗口聚焦」时才发送心跳续期（后端 20 秒未收到心跳自动关闭兜底）；
+// - 失焦/隐藏时立即 stop（清心跳定时器并调用 setEnabled(false)），绝不在后台继续续期或在后台启动；
+// - stop() 幂等；start 尚未完成就 stop 时以最后意图为准，绝不残留幽灵心跳定时器；
+// - 外部方案/总开关/急停事件触发时关闭页面开关且不自动重开（需手动重新开启）；
 // - contextmenu 守卫：开启期间拦截方案配置页根容器右键菜单，关闭或卸载立即恢复。
 
 export const MOUSE_IDENT_HEARTBEAT_MS = 5000;
@@ -20,6 +21,8 @@ export interface MouseIdentificationLifecycleDeps {
 export interface MouseIdentificationLifecycle {
   start(): Promise<void>;
   stop(): Promise<void>;
+  setFocused(focused: boolean): void;
+  setVisible(visible: boolean): void;
   isActive(): boolean;
   isHeartbeatScheduled(): boolean;
 }
@@ -37,6 +40,12 @@ export function createMouseIdentificationLifecycle(
   let active = false;
   let generation = 0;
   let timer: unknown | null = null;
+  let focused = true;
+  let visible = true;
+
+  function foregroundAllowed(): boolean {
+    return focused && visible;
+  }
 
   function clearHeartbeat(): void {
     if (timer !== null && timer !== undefined) {
@@ -49,7 +58,7 @@ export function createMouseIdentificationLifecycle(
     clearHeartbeat();
     timer = setTimer(() => {
       timer = null;
-      if (!active || myGeneration !== generation) return;
+      if (!active || myGeneration !== generation || !foregroundAllowed()) return;
       // 每 5 秒续期一次：重复调用 enabled=true 会刷新后端心跳（幂等）。
       void Promise.resolve()
         .then(() => deps.setEnabled(true))
@@ -59,7 +68,7 @@ export function createMouseIdentificationLifecycle(
   }
 
   async function start(): Promise<void> {
-    if (active) return;
+    if (active || !foregroundAllowed()) return;
     active = true;
     const myGeneration = ++generation;
     scheduleHeartbeat(myGeneration);
@@ -70,8 +79,8 @@ export function createMouseIdentificationLifecycle(
         active = false;
         generation += 1;
         clearHeartbeat();
+        deps.onError?.(error);
       }
-      deps.onError?.(error);
     }
   }
 
@@ -87,11 +96,177 @@ export function createMouseIdentificationLifecycle(
     }
   }
 
+  function setFocused(on: boolean): void {
+    if (focused === on) return;
+    focused = on;
+    if (!on && active) void stop();
+  }
+
+  function setVisible(on: boolean): void {
+    if (visible === on) return;
+    visible = on;
+    if (!on && active) void stop();
+  }
+
   return {
     start,
     stop,
+    setFocused,
+    setVisible,
     isActive: () => active,
     isHeartbeatScheduled: () => timer !== null,
+  };
+}
+
+export interface MouseIdentificationState {
+  /** 页面开关「屏蔽鼠标默认行为（仅识别按键）」当前是否为开。 */
+  userEnabled: boolean;
+  /** 是否真正向后台开启了识别模式并维持心跳。 */
+  active: boolean;
+  /** 因窗口失焦/不可见而暂停（开关仍为开，回到前台会自动恢复）。 */
+  paused: boolean;
+  /** 外部自动关闭等非侵入提示文案（空串表示无）。 */
+  notice: string;
+}
+
+export interface MouseIdentificationControllerDeps extends MouseIdentificationLifecycleDeps {
+  onChange?: (state: MouseIdentificationState) => void;
+  initialFocused?: boolean;
+  initialVisible?: boolean;
+}
+
+export interface MouseIdentificationController {
+  setPageEnabled(enabled: boolean): Promise<void>;
+  setUserEnabled(enabled: boolean): Promise<void>;
+  setWindowForeground(focused: boolean, visible: boolean): void;
+  notifyProfileChanged(): void;
+  notifyMasterChanged(): void;
+  notifyEmergencyStopped(): void;
+  dispose(): Promise<void>;
+  state(): MouseIdentificationState;
+}
+
+/**
+ * 组件与 store 的纯逻辑协调器：
+ * - 只有「页面高亮开 + 页面识别开关开 + 窗口聚焦 + 文档可见」全部满足才真正 enable 心跳；
+ * - 失焦/隐藏立即 stop（放弃后台续期），重新聚焦/可见且开关仍为开时自动恢复；
+ * - 外部方案切换/总开关切换/急停立即关闭开关并停止心跳，绝不自动重开；手动重新打开才恢复。
+ */
+export function createMouseIdentificationController(
+  deps: MouseIdentificationControllerDeps,
+): MouseIdentificationController {
+  let pageEnabled = false;
+  let userEnabled = true;
+  let focused = deps.initialFocused ?? true;
+  let visible = deps.initialVisible ?? true;
+  let notice = "";
+  let disposed = false;
+
+  const lifecycle = createMouseIdentificationLifecycle(deps);
+
+  function computeState(): MouseIdentificationState {
+    return {
+      userEnabled,
+      active: lifecycle.isActive(),
+      paused: pageEnabled && userEnabled && !(focused && visible),
+      notice,
+    };
+  }
+
+  function emit(): void {
+    deps.onChange?.(computeState());
+  }
+
+  function reconcile(): Promise<void> {
+    if (disposed) {
+      if (lifecycle.isActive()) {
+        const pending = lifecycle.stop();
+        emit();
+        return pending.then(() => emit());
+      }
+      emit();
+      return Promise.resolve();
+    }
+    lifecycle.setFocused(focused);
+    lifecycle.setVisible(visible);
+    const want = pageEnabled && userEnabled && focused && visible;
+    if (want) {
+      if (!lifecycle.isActive()) {
+        const pending = lifecycle.start();
+        emit();
+        return pending.then(() => emit());
+      }
+      emit();
+      return Promise.resolve();
+    }
+    if (lifecycle.isActive()) {
+      const pending = lifecycle.stop();
+      emit();
+      return pending.then(() => emit());
+    }
+    emit();
+    return Promise.resolve();
+  }
+
+  async function setPageEnabled(enabled: boolean): Promise<void> {
+    pageEnabled = enabled;
+    userEnabled = enabled ? true : false;
+    notice = "";
+    await reconcile();
+  }
+
+  async function setUserEnabled(enabled: boolean): Promise<void> {
+    if (userEnabled === enabled) {
+      if (enabled && notice) {
+        notice = "";
+        await reconcile();
+      }
+      return;
+    }
+    userEnabled = enabled;
+    if (enabled) notice = "";
+    await reconcile();
+  }
+
+  function setWindowForeground(focusedNow: boolean, visibleNow: boolean): void {
+    focused = focusedNow;
+    visible = visibleNow;
+    void reconcile();
+  }
+
+  function autoDisable(reason: string): void {
+    if (disposed || !userEnabled) return;
+    userEnabled = false;
+    notice = `检测到${reason}，已自动关闭按键识别模式；需要时请手动重新开启`;
+    void reconcile();
+  }
+
+  async function dispose(): Promise<void> {
+    if (disposed) return;
+    disposed = true;
+    pageEnabled = false;
+    userEnabled = false;
+    notice = "";
+    const pending = lifecycle.isActive() ? lifecycle.stop() : Promise.resolve();
+    emit();
+    await pending;
+    try {
+      await deps.setEnabled(false);
+    } catch (error) {
+      deps.onError?.(error);
+    }
+    emit();
+  }
+
+  return {
+    setPageEnabled,
+    setUserEnabled,
+    setWindowForeground,
+    notifyProfileChanged: () => autoDisable("方案切换"),
+    notifyMasterChanged: () => autoDisable("总开关变化"),
+    notifyEmergencyStopped: () => autoDisable("急停"),
+    dispose,
+    state: computeState,
   };
 }
 

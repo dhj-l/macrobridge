@@ -43,6 +43,20 @@ pub fn decide_admin_restart_after_launch(result: Result<(), ApiError>) -> AdminR
     }
 }
 
+/// 壳层窗口失焦/最小化/隐藏到托盘时的即时关闭入口（幂等；后台线程执行，绝不阻塞主线程）。
+fn notify_identification_foreground_lost(app: &tauri::AppHandle) {
+    let Some(svc) = app.try_state::<Arc<AppService>>() else {
+        return;
+    };
+    if !svc.mouse_identification_active() {
+        return;
+    }
+    let svc = Arc::clone(&svc);
+    tauri::async_runtime::spawn_blocking(move || {
+        svc.notify_main_window_foreground_lost();
+    });
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     let _ = win_platform::dpi::init_dpi_awareness_per_monitor_v2();
@@ -86,18 +100,17 @@ pub fn run() {
         handle: handle_cell.clone(),
     });
 
-    // 主窗口可见且前台聚焦判定（自检模拟鼠标动作安全门控；主窗口句柄在 setup 时绑定）。
+    // 主窗口可见、未最小化且前台聚焦判定（自检模拟鼠标动作与识别模式前台门控共用；主窗口句柄在 setup 时绑定）。
     let main_window_check_cell: Arc<OnceLock<tauri::AppHandle>> = handle_cell.clone();
     let fg_check = move || {
         main_window_check_cell
             .get()
             .and_then(|h| h.get_webview_window("main"))
-            .and_then(|w| {
-                w.is_visible()
-                    .ok()
-                    .map(|v| (v, w.is_focused().unwrap_or(false)))
+            .map(|w| {
+                w.is_visible().unwrap_or(false)
+                    && !w.is_minimized().unwrap_or(false)
+                    && w.is_focused().unwrap_or(false)
             })
-            .map(|(v, f)| v && f)
             .unwrap_or(false)
     };
 
@@ -135,37 +148,45 @@ pub fn run() {
 
             let flags_close = flags_for_window.clone();
             if let Some(main_win) = app.get_webview_window("main") {
-                let app_for_close = app.handle().clone();
+                let app_for_window = app.handle().clone();
                 main_win.on_window_event(move |event| {
-                    if let WindowEvent::CloseRequested { api, .. } = event {
-                        if !flags_close
-                            .allow_exit
-                            .load(std::sync::atomic::Ordering::SeqCst)
-                        {
-                            api.prevent_close();
-                            if let Some(w) = app_for_close.get_webview_window("main") {
-                                let _ = w.hide();
-                            }
-                            // 主窗口隐藏到托盘：best-effort 强制关闭方案页按键识别模式，绝不残留全局右键/侧键失灵。
-                            if let Some(svc) = app_for_close.try_state::<Arc<AppService>>() {
-                                let svc = Arc::clone(&svc);
-                                tauri::async_runtime::spawn_blocking(move || {
-                                    let _ = svc.set_mouse_identification_mode(false);
-                                });
-                            }
-                            let notice_once = flags_close
-                                .close_to_tray_notice_shown
-                                .swap(true, std::sync::atomic::Ordering::SeqCst);
-                            if !notice_once {
-                                let ah = app_for_close.clone();
-                                let _ = app_for_close.run_on_main_thread(move || {
-                                    shell::show_native_toast(
-                                        &ah,
-                                        "MacroBridge 已最小化到系统托盘，可通过托盘菜单恢复或退出",
-                                    );
-                                });
+                    match event {
+                        WindowEvent::CloseRequested { api, .. } => {
+                            if !flags_close
+                                .allow_exit
+                                .load(std::sync::atomic::Ordering::SeqCst)
+                            {
+                                api.prevent_close();
+                                if let Some(w) = app_for_window.get_webview_window("main") {
+                                    let _ = w.hide();
+                                }
+                                // 主窗口隐藏到托盘：立即强制关闭方案页按键识别模式并恢复鼠标默认行为。
+                                notify_identification_foreground_lost(&app_for_window);
+                                let notice_once = flags_close
+                                    .close_to_tray_notice_shown
+                                    .swap(true, std::sync::atomic::Ordering::SeqCst);
+                                if !notice_once {
+                                    let ah = app_for_window.clone();
+                                    let _ = app_for_window.run_on_main_thread(move || {
+                                        shell::show_native_toast(
+                                            &ah,
+                                            "MacroBridge 已最小化到系统托盘，可通过托盘菜单恢复或退出",
+                                        );
+                                    });
+                                }
                             }
                         }
+                        WindowEvent::Focused(false) => {
+                            notify_identification_foreground_lost(&app_for_window);
+                        }
+                        WindowEvent::Resized(_) => {
+                            if let Some(w) = app_for_window.get_webview_window("main") {
+                                if w.is_minimized().unwrap_or(false) {
+                                    notify_identification_foreground_lost(&app_for_window);
+                                }
+                            }
+                        }
+                        _ => {}
                     }
                 });
             }
