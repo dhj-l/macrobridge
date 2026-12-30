@@ -1563,6 +1563,76 @@ mod tests {
     }
 
     #[test]
+    fn ident_mode_takes_precedence_even_when_master_triggers_are_disabled() {
+        let mut state = SuppressionState::new();
+        // 总开关关闭（triggers_enabled=false）但识别模式开启：识别分支必须独立生效。
+        let mut routing = base_routing(false);
+        routing.mouse_routes[PhysicalMouseButton::X1.index()] = Some(make_route(
+            TriggerSpec::mouse(PhysicalMouseButton::X1),
+            true,
+        ));
+        let (ntx, nrx) = bounded(8);
+        let (rtx, rrx) = bounded(8);
+        let (stx, srx) = bounded(8);
+        let senders = HookSenderSet::new(ntx, rtx, stx);
+
+        let down = evaluate_mouse_event(
+            &mut state,
+            &routing,
+            WM_XBUTTONDOWN,
+            u32::from(XBUTTON1) << 16,
+            0,
+            false,
+            10,
+            true,
+            true,
+        );
+        assert!(down.should_swallow, "总开关关闭时识别模式仍须吞掉 X1");
+        assert!(down.ident_consumed);
+        assert_eq!(state.suppressed_mouse_mask(), 0, "不得写入正常吞键掩码");
+        deliver_hook_event_ex(down.event.unwrap(), &senders, true, down.ident_consumed);
+        assert!(
+            nrx.try_recv().is_err(),
+            "识别消费 Down 不得进 normal_tx 触发宏"
+        );
+        assert!(rrx.try_recv().is_err());
+        assert_eq!(srx.try_recv().unwrap().kind, HookEventKind::MouseDown);
+
+        let up = evaluate_mouse_event(
+            &mut state,
+            &routing,
+            WM_XBUTTONUP,
+            u32::from(XBUTTON1) << 16,
+            0,
+            false,
+            20,
+            true,
+            true,
+        );
+        assert!(up.should_swallow);
+        assert!(up.ident_consumed);
+        deliver_hook_event_ex(up.event.unwrap(), &senders, true, up.ident_consumed);
+        assert!(nrx.try_recv().is_err());
+        assert_eq!(rrx.try_recv().unwrap().kind, HookEventKind::MouseUp);
+        assert_eq!(srx.try_recv().unwrap().kind, HookEventKind::MouseUp);
+
+        // 右键同理：识别模式仍吞掉默认右键菜单行为且只进自检/高亮。
+        let right = evaluate_mouse_event(
+            &mut state,
+            &routing,
+            WM_RBUTTONDOWN,
+            0,
+            0,
+            false,
+            30,
+            true,
+            true,
+        );
+        assert!(right.should_swallow && right.ident_consumed);
+        assert_eq!(state.suppressed_mouse_mask(), 0);
+    }
+
+    #[test]
     fn ident_consumed_up_still_reaches_self_test_when_release_queue_full() {
         let (ntx, nrx) = bounded(4);
         let (rtx, rrx) = bounded(1);
