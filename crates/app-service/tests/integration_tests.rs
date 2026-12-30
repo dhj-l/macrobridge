@@ -188,13 +188,14 @@ fn read_disk_config(dir: &std::path::Path) -> serde_json::Value {
 // ===== 1. 44 命令注册（42 冻结 + 阶段 2 增补 set_key_flash_enabled / set_mouse_identification_mode）与主路径全覆盖冒烟 =====
 
 #[test]
-fn contract_has_exactly_53_command_names() {
-    assert_eq!(core_types::ipc::ALL_COMMAND_NAMES.len(), 53);
+fn contract_has_exactly_56_command_names() {
+    assert_eq!(core_types::ipc::ALL_COMMAND_NAMES.len(), 56);
     let unique: std::collections::HashSet<&&str> =
         core_types::ipc::ALL_COMMAND_NAMES.iter().collect();
-    assert_eq!(unique.len(), 53);
+    assert_eq!(unique.len(), 56);
     assert!(core_types::ipc::ALL_COMMAND_NAMES.contains(&"set_key_flash_enabled"));
     assert!(core_types::ipc::ALL_COMMAND_NAMES.contains(&"set_mouse_identification_mode"));
+    assert!(core_types::ipc::ALL_COMMAND_NAMES.contains(&"create_profile_layer"));
     assert_eq!(core_types::EVENT_KEY_FLASH, "engine://key-flash");
 }
 
@@ -1960,6 +1961,7 @@ fn bundle_import_uses_cached_snapshot_once_and_atomic_rollback_on_failure() {
             created_at: "2026-12-29T00:00:00Z".to_string(),
             updated_at: "2026-12-29T00:00:00Z".to_string(),
             auto_switch_rule: core_types::ProfileAutoSwitchRule::default(),
+            layers: Vec::new(),
         })
         .collect();
     std::fs::write(&exp_path, serde_json::to_vec_pretty(&fake_bundle).unwrap()).unwrap();

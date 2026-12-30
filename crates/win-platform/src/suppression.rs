@@ -58,6 +58,8 @@ pub struct SuppressionState {
     ident_suppressed_mouse_mask: u8,
     swallowed_keys: [u64; 4],
     modifier_bits: u16,
+    /// 阶段 4：当前按住的临时层触发键（同一时间最多一层；物理 Up/显式清理时清空）。
+    active_layer_trigger: Option<PhysicalMouseButton>,
 }
 
 impl SuppressionState {
@@ -67,7 +69,13 @@ impl SuppressionState {
             ident_suppressed_mouse_mask: 0,
             swallowed_keys: [0; 4],
             modifier_bits: 0,
+            active_layer_trigger: None,
         }
+    }
+
+    /// 阶段 4：当前生效的临时层触发鼠标键（无层生效为 None）。
+    pub fn active_layer_trigger(&self) -> Option<PhysicalMouseButton> {
+        self.active_layer_trigger
     }
 
     /// 切方案/总开关关闭/急停/绑定变更时的显式清理：清空所有已吞鼠标位与键盘位。
@@ -78,6 +86,7 @@ impl SuppressionState {
         self.suppressed_mouse_mask = 0;
         self.ident_suppressed_mouse_mask = 0;
         self.swallowed_keys = [0; 4];
+        self.active_layer_trigger = None;
     }
 
     pub fn suppressed_mouse_mask(&self) -> u8 {
@@ -146,6 +155,10 @@ impl SuppressionState {
     }
 
     /// 处理鼠标键 Down/Up，返回是否吞掉本次原始事件（`CallNextHookEx` 是否返回 1）。
+    ///
+    /// 阶段 4 语义：层触发键（Middle/X1/X2 且存在于路由 layers）在 triggers_enabled 时**始终吞掉**并成对闭合掩码；
+    /// 仅在当前无活跃层时激活该层，已有层按住时再按另一层触发键被忽略（仍吞掉以避免原侧键导航）；
+    /// 普通按键命中当前层的层绑定则按层绑定 blockOriginal 决定，未覆盖的触发器回退基础绑定。
     pub fn on_mouse_button(
         &mut self,
         button: PhysicalMouseButton,
@@ -154,16 +167,33 @@ impl SuppressionState {
     ) -> bool {
         let mask = 1_u8 << button.index();
         if is_down {
-            let should_swallow = routing.triggers_enabled
-                && routing
-                    .lookup_mouse(button)
+            if routing.triggers_enabled && routing.is_layer_hold_button(button) {
+                if self.active_layer_trigger.is_none() {
+                    self.active_layer_trigger = Some(button);
+                }
+                self.suppressed_mouse_mask |= mask;
+                return true;
+            }
+            let should_swallow = if routing.triggers_enabled {
+                let layer_route = self
+                    .active_layer_trigger
+                    .and_then(|hold| routing.layer_for_hold_button(hold))
+                    .and_then(|layer| layer.lookup_mouse(button))
+                    .or_else(|| routing.lookup_mouse(button));
+                layer_route
                     .map(|route| route.binding.block_original)
-                    .unwrap_or(false);
+                    .unwrap_or(false)
+            } else {
+                false
+            };
             if should_swallow {
                 self.suppressed_mouse_mask |= mask;
             }
             should_swallow
         } else {
+            if self.active_layer_trigger == Some(button) {
+                self.active_layer_trigger = None;
+            }
             let was_suppressed = (self.suppressed_mouse_mask & mask) != 0;
             if was_suppressed {
                 self.suppressed_mouse_mask &= !mask;
@@ -200,11 +230,22 @@ impl SuppressionState {
                 return true;
             }
             let mods = self.modifier_snapshot();
-            let should_swallow = routing.triggers_enabled
-                && routing
-                    .lookup_keyboard(vk, mods.ctrl, mods.alt, mods.shift, mods.win)
+            let should_swallow = if routing.triggers_enabled {
+                let layer_route = self
+                    .active_layer_trigger
+                    .and_then(|hold| routing.layer_for_hold_button(hold))
+                    .and_then(|layer| {
+                        layer.lookup_keyboard(vk, mods.ctrl, mods.alt, mods.shift, mods.win)
+                    });
+                layer_route
+                    .or_else(|| {
+                        routing.lookup_keyboard(vk, mods.ctrl, mods.alt, mods.shift, mods.win)
+                    })
                     .map(|route| route.binding.block_original)
-                    .unwrap_or(false);
+                    .unwrap_or(false)
+            } else {
+                false
+            };
             if should_swallow {
                 self.swallowed_keys[word] |= bit;
             }
@@ -245,6 +286,7 @@ pub(crate) mod test_support {
             on_press_program: None,
             on_release_program: None,
             runtime_macro_id: None,
+            layer_id: None,
         }
     }
 
@@ -257,15 +299,18 @@ pub(crate) mod test_support {
             ignore_third_party_injected_triggers: false,
             mouse_routes: [None, None, None, None, None],
             keyboard_routes: HashMap::new(),
+            layers: Vec::new(),
         }
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use std::collections::HashMap;
+
     use super::test_support::{base_routing, make_route};
     use super::*;
-    use core_types::{HotkeyLookupKey, KeyRef, TriggerSpec};
+    use core_types::{HotkeyLookupKey, KeyRef, RuntimeLayerRoute, TriggerSpec};
 
     #[test]
     fn mouse_swallowed_down_and_up_pair_both_swallowed_and_cleared() {
@@ -655,6 +700,136 @@ mod tests {
         assert_eq!(s.ident_suppressed_mouse_mask(), 0);
         assert!(!s.on_mouse_button_ident(PhysicalMouseButton::Right, false));
         assert!(!s.on_mouse_button(PhysicalMouseButton::X1, false, &r));
+    }
+
+    #[test]
+    fn layer_hold_trigger_always_swallowed_and_overlay_routes_override_base() {
+        let mut s = SuppressionState::new();
+        let mut r = base_routing(true);
+        // 基础：X2 block=false，Middle block=true
+        r.mouse_routes[PhysicalMouseButton::X2.index()] = Some(make_route(
+            TriggerSpec::mouse(PhysicalMouseButton::X2),
+            false,
+        ));
+        r.mouse_routes[PhysicalMouseButton::Middle.index()] = Some(make_route(
+            TriggerSpec::mouse(PhysicalMouseButton::Middle),
+            true,
+        ));
+        // 层 1：hold=X1，X2 覆盖为 block=true
+        let mut layer = RuntimeLayerRoute {
+            layer_id: "layer-1".into(),
+            layer_name: "层1".into(),
+            hold_button: PhysicalMouseButton::X1,
+            mouse_routes: [None, None, None, None, None],
+            keyboard_routes: HashMap::new(),
+        };
+        layer.mouse_routes[PhysicalMouseButton::X2.index()] = Some(make_route(
+            TriggerSpec::mouse(PhysicalMouseButton::X2),
+            true,
+        ));
+        r.layers.push(layer);
+
+        // 层触发键始终吞（即使没有基础绑定 / blockOriginal=false）
+        assert!(s.on_mouse_button(PhysicalMouseButton::X1, true, &r));
+        assert_eq!(s.active_layer_trigger(), Some(PhysicalMouseButton::X1));
+        assert!(s.is_mouse_suppressed(PhysicalMouseButton::X1));
+        // 层内覆盖：X2 按层绑定 block=true 吞
+        assert!(s.on_mouse_button(PhysicalMouseButton::X2, true, &r));
+        assert!(s.on_mouse_button(PhysicalMouseButton::X2, false, &r));
+        // 层未覆盖的 Middle 回退基础绑定 block=true 吞
+        assert!(s.on_mouse_button(PhysicalMouseButton::Middle, true, &r));
+        assert!(s.on_mouse_button(PhysicalMouseButton::Middle, false, &r));
+        // 松开层触发键：恢复基础，X2 回退基础 block=false 不吞
+        assert!(s.on_mouse_button(PhysicalMouseButton::X1, false, &r));
+        assert_eq!(s.active_layer_trigger(), None);
+        assert_eq!(s.suppressed_mouse_mask(), 0);
+        assert!(!s.on_mouse_button(PhysicalMouseButton::X2, true, &r));
+        assert!(!s.on_mouse_button(PhysicalMouseButton::X2, false, &r));
+    }
+
+    #[test]
+    fn second_layer_trigger_while_layer_held_is_ignored_and_paired_cleanup() {
+        let mut s = SuppressionState::new();
+        let mut r = base_routing(true);
+        for (btn, id) in [
+            (PhysicalMouseButton::X1, "layer-1"),
+            (PhysicalMouseButton::X2, "layer-2"),
+        ] {
+            r.layers.push(RuntimeLayerRoute {
+                layer_id: id.into(),
+                layer_name: id.into(),
+                hold_button: btn,
+                mouse_routes: [None, None, None, None, None],
+                keyboard_routes: HashMap::new(),
+            });
+        }
+        assert!(s.on_mouse_button(PhysicalMouseButton::X1, true, &r));
+        assert_eq!(s.active_layer_trigger(), Some(PhysicalMouseButton::X1));
+        // 已有层按住时再按另一层触发键：忽略激活但仍吞并记录掩码
+        assert!(s.on_mouse_button(PhysicalMouseButton::X2, true, &r));
+        assert_eq!(s.active_layer_trigger(), Some(PhysicalMouseButton::X1));
+        // 两个层触发键 Up 都成对吞掉并清位
+        assert!(s.on_mouse_button(PhysicalMouseButton::X2, false, &r));
+        assert_eq!(s.active_layer_trigger(), Some(PhysicalMouseButton::X1));
+        assert!(s.on_mouse_button(PhysicalMouseButton::X1, false, &r));
+        assert_eq!(s.active_layer_trigger(), None);
+        assert_eq!(s.suppressed_mouse_mask(), 0);
+        // 快速连按：反复 down/up 不残留掩码/层状态
+        for _ in 0..3 {
+            assert!(s.on_mouse_button(PhysicalMouseButton::X1, true, &r));
+            assert!(s.on_mouse_button(PhysicalMouseButton::X1, false, &r));
+        }
+        assert_eq!(s.suppressed_mouse_mask(), 0);
+        assert_eq!(s.active_layer_trigger(), None);
+    }
+
+    #[test]
+    fn layer_keyboard_binding_overrides_base_and_clear_resets_layer_state() {
+        let mut s = SuppressionState::new();
+        let mut r = base_routing(true);
+        let f8 = HotkeyLookupKey {
+            vk: 0x77,
+            ctrl: true,
+            alt: false,
+            shift: false,
+            win: false,
+        };
+        let trigger = TriggerSpec::KeyboardHotkey {
+            ctrl: true,
+            alt: false,
+            shift: false,
+            win: false,
+            key: KeyRef::named("F8"),
+        };
+        r.keyboard_routes
+            .insert(f8, make_route(trigger.clone(), false));
+        let mut layer = RuntimeLayerRoute {
+            layer_id: "layer-k".into(),
+            layer_name: "键盘层".into(),
+            hold_button: PhysicalMouseButton::Middle,
+            mouse_routes: [None, None, None, None, None],
+            keyboard_routes: HashMap::new(),
+        };
+        layer.keyboard_routes.insert(f8, make_route(trigger, true));
+        r.layers.push(layer);
+
+        assert!(!s.on_keyboard(0xA2, true, &r));
+        // 基础层 F8 block=false 不吞
+        assert!(!s.on_keyboard(0x77, true, &r));
+        assert!(!s.on_keyboard(0x77, false, &r));
+        // 按住层触发键 Middle → 层内 F8 block=true 吞
+        assert!(s.on_mouse_button(PhysicalMouseButton::Middle, true, &r));
+        assert!(s.on_keyboard(0x77, true, &r));
+        assert!(s.is_key_suppressed(0x77));
+        assert!(s.on_keyboard(0x77, false, &r));
+        // 显式清理（切方案/急停/关总开关）清空层状态与掩码
+        assert!(s.on_mouse_button(PhysicalMouseButton::Middle, true, &r));
+        s.clear_all_suppression();
+        assert_eq!(s.active_layer_trigger(), None);
+        assert_eq!(s.suppressed_mouse_mask(), 0);
+        // 清理后物理 Up 放行且不残留
+        assert!(!s.on_mouse_button(PhysicalMouseButton::Middle, false, &r));
+        assert!(!s.on_keyboard(0x77, true, &r));
     }
 
     #[test]

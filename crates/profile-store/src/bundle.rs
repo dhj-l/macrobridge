@@ -421,6 +421,69 @@ pub fn merge_bundle(
 
         imported_binding_count =
             imported_binding_count.saturating_add(u32_saturating(kept_bindings.len()));
+        // 阶段 4：临时层随方案一起导入并做同样的宏引用重映射（层触发键与层结构保留）。
+        let mut kept_layers: Vec<core_types::ProfileLayer> = Vec::new();
+        for layer in &p.layers {
+            let mut layer_bindings: Vec<Binding> = Vec::new();
+            for b in &layer.bindings {
+                let mut nb = b.clone();
+                nb.id = new_entity_id();
+                let mut missing: BTreeSet<String> = BTreeSet::new();
+                remap_binding_ref(&mut nb.macro_id, &old_to_new, &working.macros, &mut missing);
+                remap_binding_ref(
+                    &mut nb.on_press_macro_id,
+                    &old_to_new,
+                    &working.macros,
+                    &mut missing,
+                );
+                remap_binding_ref(
+                    &mut nb.on_release_macro_id,
+                    &old_to_new,
+                    &working.macros,
+                    &mut missing,
+                );
+                if !binding_has_usable_target(&nb) {
+                    if !missing.is_empty() {
+                        diagnostics.push(Diagnostic::warning(
+                            codes::MACRO_NOT_FOUND,
+                            format!(
+                                "导入方案 `{}` 临时层 `{}` 的绑定 `{}` 引用的外部宏（{}）在本机与包内均不存在，已移除该绑定",
+                                p.name,
+                                layer.name,
+                                b.id,
+                                missing.into_iter().collect::<Vec<_>>().join(", ")
+                            ),
+                        ));
+                    }
+                    continue;
+                }
+                if !missing.is_empty() {
+                    diagnostics.push(Diagnostic::warning(
+                        codes::MACRO_NOT_FOUND,
+                        format!(
+                            "导入方案 `{}` 临时层 `{}` 的成对绑定 `{}` 引用的外部宏（{}）不存在，已将缺失分支置空",
+                            p.name,
+                            layer.name,
+                            b.id,
+                            missing.into_iter().collect::<Vec<_>>().join(", ")
+                        ),
+                    ));
+                }
+                layer_bindings.push(nb);
+            }
+            if layer_bindings.len() > MAX_BINDINGS_PER_PROFILE {
+                return Err(ApiError::new(
+                    codes::BINDING_LIMIT_EXCEEDED,
+                    format!(
+                        "导入方案 `{new_name}` 临时层 `{}` 绑定数超过上限 {MAX_BINDINGS_PER_PROFILE}",
+                        layer.name
+                    ),
+                ));
+            }
+            let mut layer_clone = layer.clone();
+            layer_clone.bindings = layer_bindings;
+            kept_layers.push(layer_clone);
+        }
         let new_profile = Profile {
             id: new_profile_id.clone(),
             name: new_name,
@@ -430,6 +493,7 @@ pub fn merge_bundle(
             created_at: now.clone(),
             updated_at: now.clone(),
             auto_switch_rule: p.auto_switch_rule.clone(),
+            layers: kept_layers,
         };
         next_order = next_order.saturating_add(1);
         working.profiles.push(new_profile);

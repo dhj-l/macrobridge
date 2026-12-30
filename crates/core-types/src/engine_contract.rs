@@ -171,6 +171,43 @@ pub struct RuntimeRoute {
     /// 非 `None` 表示该绑定引用的是 `executionMode = "luaRuntime"` 的沙箱运行时宏；
     /// 引擎不生成静态 IR 任务，只向宿主派发 `EngineNotification::RuntimeEvent`。
     pub runtime_macro_id: Option<String>,
+    /// 阶段 4：非 `None` 表示该路由属于某个按住临时层；`None` 为基础层路由。
+    pub layer_id: Option<String>,
+}
+
+/// 阶段 4：按住临时层路由（层触发键仅 Middle/X1/X2；层内绑定覆盖同触发器基础绑定）。
+#[derive(Debug, Clone)]
+pub struct RuntimeLayerRoute {
+    pub layer_id: String,
+    pub layer_name: String,
+    pub hold_button: PhysicalMouseButton,
+    pub mouse_routes: [Option<RuntimeRoute>; 5],
+    pub keyboard_routes: HashMap<HotkeyLookupKey, RuntimeRoute>,
+}
+
+impl RuntimeLayerRoute {
+    pub fn lookup_mouse(&self, button: PhysicalMouseButton) -> Option<&RuntimeRoute> {
+        self.mouse_routes
+            .get(button.index())
+            .and_then(|r| r.as_ref())
+    }
+
+    pub fn lookup_keyboard(
+        &self,
+        vk: u16,
+        ctrl: bool,
+        alt: bool,
+        shift: bool,
+        win: bool,
+    ) -> Option<&RuntimeRoute> {
+        self.keyboard_routes.get(&HotkeyLookupKey {
+            vk,
+            ctrl,
+            alt,
+            shift,
+            win,
+        })
+    }
 }
 
 impl RuntimeRoute {
@@ -194,6 +231,8 @@ pub struct RuntimeRoutingTable {
     pub ignore_third_party_injected_triggers: bool,
     pub mouse_routes: [Option<RuntimeRoute>; 5],
     pub keyboard_routes: HashMap<HotkeyLookupKey, RuntimeRoute>,
+    /// 阶段 4：按住临时层路由（同一时间最多一层生效，由钩子/引擎按层触发键维护）。
+    pub layers: Vec<RuntimeLayerRoute>,
 }
 
 impl RuntimeRoutingTable {
@@ -237,132 +276,91 @@ impl RuntimeRoutingTable {
             ignore_third_party_injected_triggers: ignore_third_party,
             mouse_routes: [None, None, None, None, None],
             keyboard_routes: HashMap::new(),
+            layers: Vec::new(),
         };
         let mut warnings = Vec::new();
 
         for binding in &profile.bindings {
-            let req_ids = binding.required_macro_ids();
-            let missing: Vec<&&str> = req_ids
-                .iter()
-                .filter(|id| !compiled.contains_key(**id) && !runtime_macro_ids.contains(**id))
-                .collect();
-            if !missing.is_empty() {
-                warnings.push(
-                    Diagnostic::warning(
-                        codes::MACRO_NOT_FOUND,
-                        format!(
-                            "绑定 `{}` 引用的宏 {:?} 不存在，已按安全规则临时禁用该绑定",
-                            binding.id, missing
-                        ),
-                    )
-                    .with_suggestion("请在宏库导入对应宏，或编辑该绑定重新选择宏"),
-                );
+            let Some(route) = build_runtime_route(
+                binding,
+                compiled,
+                macro_names,
+                runtime_macro_ids,
+                None,
+                &mut warnings,
+            ) else {
+                continue;
+            };
+            insert_route(
+                &mut table.mouse_routes,
+                &mut table.keyboard_routes,
+                binding,
+                route,
+                &mut warnings,
+            );
+        }
+
+        // ===== 阶段 4：按住临时层路由 =====
+        for layer in &profile.layers {
+            let Some(hold_button) = layer.hold_mouse_button() else {
+                warnings.push(Diagnostic::warning(
+                    codes::CONFIG_SCHEMA_INVALID,
+                    format!(
+                        "临时层 `{}` 的 holdTrigger 仅允许鼠标中键/X1/X2，已忽略该层路由",
+                        layer.name
+                    ),
+                ));
+                continue;
+            };
+            if table.layers.iter().any(|l| l.hold_button == hold_button) {
+                warnings.push(Diagnostic::warning(
+                    codes::BINDING_TRIGGER_CONFLICT,
+                    format!(
+                        "临时层 `{}` 的层触发键与其它层重复，仅保留第一条",
+                        layer.name
+                    ),
+                ));
                 continue;
             }
-
-            let runtime_macro_id = binding
-                .macro_id
-                .as_ref()
-                .filter(|id| runtime_macro_ids.contains(*id))
-                .cloned()
-                .or_else(|| {
-                    binding
-                        .on_press_macro_id
-                        .as_ref()
-                        .filter(|id| runtime_macro_ids.contains(*id))
-                        .cloned()
-                })
-                .or_else(|| {
-                    binding
-                        .on_release_macro_id
-                        .as_ref()
-                        .filter(|id| runtime_macro_ids.contains(*id))
-                        .cloned()
-                });
-
-            let main_program = binding
-                .macro_id
-                .as_ref()
-                .and_then(|id| compiled.get(id))
-                .cloned();
-            let main_name = binding
-                .macro_id
-                .as_ref()
-                .and_then(|id| macro_names.get(id))
-                .cloned()
-                .unwrap_or_else(|| "成对宏".to_string());
-            let on_press_program = binding
-                .on_press_macro_id
-                .as_ref()
-                .and_then(|id| compiled.get(id))
-                .cloned();
-            let on_release_program = binding
-                .on_release_macro_id
-                .as_ref()
-                .and_then(|id| compiled.get(id))
-                .cloned();
-            let route = RuntimeRoute {
-                binding: binding.clone(),
-                macro_name: main_name,
-                program: if runtime_macro_id.is_some() {
-                    None
-                } else {
-                    main_program
-                },
-                on_press_program: if runtime_macro_id.is_some() {
-                    None
-                } else {
-                    on_press_program
-                },
-                on_release_program: if runtime_macro_id.is_some() {
-                    None
-                } else {
-                    on_release_program
-                },
-                runtime_macro_id,
+            let mut layer_route = RuntimeLayerRoute {
+                layer_id: layer.id.clone(),
+                layer_name: layer.name.clone(),
+                hold_button,
+                mouse_routes: [None, None, None, None, None],
+                keyboard_routes: HashMap::new(),
             };
-
-            match &binding.trigger {
-                TriggerSpec::MouseButton { button } => {
-                    let slot = &mut table.mouse_routes[button.index()];
-                    if slot.is_some() {
-                        warnings.push(Diagnostic::warning(
-                            codes::BINDING_TRIGGER_CONFLICT,
-                            format!(
-                                "鼠标触发器 `{}` 存在重复绑定，仅保留第一条",
-                                binding.trigger.display_label()
-                            ),
-                        ));
-                    } else {
-                        *slot = Some(route);
-                    }
-                }
-                TriggerSpec::KeyboardHotkey { .. } => {
-                    if let Some(key) = binding.trigger.keyboard_lookup_key() {
-                        match table.keyboard_routes.entry(key) {
-                            std::collections::hash_map::Entry::Vacant(v) => {
-                                v.insert(route);
-                            }
-                            std::collections::hash_map::Entry::Occupied(_) => {
-                                warnings.push(Diagnostic::warning(
-                                    codes::BINDING_TRIGGER_CONFLICT,
-                                    format!(
-                                        "键盘热键触发器 `{}` 重复，仅保留第一条",
-                                        binding.trigger.display_label()
-                                    ),
-                                ));
-                            }
-                        }
-                    } else {
-                        warnings.push(Diagnostic::warning(
-                            codes::CONFIG_SCHEMA_INVALID,
-                            format!("绑定 `{}` 的键盘触发器无法解析 VK，已禁用", binding.id),
-                        ));
-                    }
-                }
+            for binding in &layer.bindings {
+                let Some(route) = build_runtime_route(
+                    binding,
+                    compiled,
+                    macro_names,
+                    runtime_macro_ids,
+                    Some(layer.id.clone()),
+                    &mut warnings,
+                ) else {
+                    continue;
+                };
+                insert_route(
+                    &mut layer_route.mouse_routes,
+                    &mut layer_route.keyboard_routes,
+                    binding,
+                    route,
+                    &mut warnings,
+                );
             }
+            table.layers.push(layer_route);
         }
         (table, warnings)
+    }
+
+    /// 阶段 4：按层触发鼠标键查找临时层路由。
+    pub fn layer_for_hold_button(&self, button: PhysicalMouseButton) -> Option<&RuntimeLayerRoute> {
+        self.layers.iter().find(|l| l.hold_button == button)
+    }
+
+    /// 阶段 4：该鼠标键是否为任一临时层的层触发键。
+    pub fn is_layer_hold_button(&self, button: PhysicalMouseButton) -> bool {
+        self.layers.iter().any(|l| l.hold_button == button)
     }
 
     pub fn lookup_mouse(&self, button: PhysicalMouseButton) -> Option<&RuntimeRoute> {
@@ -386,6 +384,143 @@ impl RuntimeRoutingTable {
             shift,
             win,
         })
+    }
+}
+
+fn build_runtime_route(
+    binding: &Binding,
+    compiled: &HashMap<String, Arc<CompiledProgram>>,
+    macro_names: &HashMap<String, String>,
+    runtime_macro_ids: &HashSet<String>,
+    layer_id: Option<String>,
+    warnings: &mut Vec<Diagnostic>,
+) -> Option<RuntimeRoute> {
+    let req_ids = binding.required_macro_ids();
+    let missing: Vec<&&str> = req_ids
+        .iter()
+        .filter(|id| !compiled.contains_key(**id) && !runtime_macro_ids.contains(**id))
+        .collect();
+    if !missing.is_empty() {
+        warnings.push(
+            Diagnostic::warning(
+                codes::MACRO_NOT_FOUND,
+                format!(
+                    "绑定 `{}` 引用的宏 {:?} 不存在，已按安全规则临时禁用该绑定",
+                    binding.id, missing
+                ),
+            )
+            .with_suggestion("请在宏库导入对应宏，或编辑该绑定重新选择宏"),
+        );
+        return None;
+    }
+    let runtime_macro_id = binding
+        .macro_id
+        .as_ref()
+        .filter(|id| runtime_macro_ids.contains(*id))
+        .cloned()
+        .or_else(|| {
+            binding
+                .on_press_macro_id
+                .as_ref()
+                .filter(|id| runtime_macro_ids.contains(*id))
+                .cloned()
+        })
+        .or_else(|| {
+            binding
+                .on_release_macro_id
+                .as_ref()
+                .filter(|id| runtime_macro_ids.contains(*id))
+                .cloned()
+        });
+    let main_program = binding
+        .macro_id
+        .as_ref()
+        .and_then(|id| compiled.get(id))
+        .cloned();
+    let main_name = binding
+        .macro_id
+        .as_ref()
+        .and_then(|id| macro_names.get(id))
+        .cloned()
+        .unwrap_or_else(|| "成对宏".to_string());
+    let on_press_program = binding
+        .on_press_macro_id
+        .as_ref()
+        .and_then(|id| compiled.get(id))
+        .cloned();
+    let on_release_program = binding
+        .on_release_macro_id
+        .as_ref()
+        .and_then(|id| compiled.get(id))
+        .cloned();
+    Some(RuntimeRoute {
+        binding: binding.clone(),
+        macro_name: main_name,
+        program: if runtime_macro_id.is_some() {
+            None
+        } else {
+            main_program
+        },
+        on_press_program: if runtime_macro_id.is_some() {
+            None
+        } else {
+            on_press_program
+        },
+        on_release_program: if runtime_macro_id.is_some() {
+            None
+        } else {
+            on_release_program
+        },
+        runtime_macro_id,
+        layer_id,
+    })
+}
+
+fn insert_route(
+    mouse_routes: &mut [Option<RuntimeRoute>; 5],
+    keyboard_routes: &mut HashMap<HotkeyLookupKey, RuntimeRoute>,
+    binding: &Binding,
+    route: RuntimeRoute,
+    warnings: &mut Vec<Diagnostic>,
+) {
+    match &binding.trigger {
+        TriggerSpec::MouseButton { button } => {
+            let slot = &mut mouse_routes[button.index()];
+            if slot.is_some() {
+                warnings.push(Diagnostic::warning(
+                    codes::BINDING_TRIGGER_CONFLICT,
+                    format!(
+                        "鼠标触发器 `{}` 存在重复绑定，仅保留第一条",
+                        binding.trigger.display_label()
+                    ),
+                ));
+            } else {
+                *slot = Some(route);
+            }
+        }
+        TriggerSpec::KeyboardHotkey { .. } => {
+            if let Some(key) = binding.trigger.keyboard_lookup_key() {
+                match keyboard_routes.entry(key) {
+                    std::collections::hash_map::Entry::Vacant(v) => {
+                        v.insert(route);
+                    }
+                    std::collections::hash_map::Entry::Occupied(_) => {
+                        warnings.push(Diagnostic::warning(
+                            codes::BINDING_TRIGGER_CONFLICT,
+                            format!(
+                                "键盘热键触发器 `{}` 重复，仅保留第一条",
+                                binding.trigger.display_label()
+                            ),
+                        ));
+                    }
+                }
+            } else {
+                warnings.push(Diagnostic::warning(
+                    codes::CONFIG_SCHEMA_INVALID,
+                    format!("绑定 `{}` 的键盘触发器无法解析 VK，已禁用", binding.id),
+                ));
+            }
+        }
     }
 }
 
@@ -595,6 +730,9 @@ pub struct EngineRuntimeStats {
     pub today_trigger_count: u64,
     pub rate_limited_count: u64,
     pub self_injected_filtered_count: u64,
+    /// 阶段 4：当前生效的按住临时层 id/名称（无层生效时为 None）。
+    pub active_layer_id: Option<String>,
+    pub active_layer_name: Option<String>,
 }
 
 /// `engine` crate 对宿主暴露的核心状态机 Trait（冻结契约）。

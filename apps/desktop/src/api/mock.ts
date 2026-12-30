@@ -35,6 +35,7 @@ import type {
   ParseOutcome,
   ParsedMacroCandidate,
   Profile,
+  ProfileLayer,
   RecordingStateDto,
   RecordingSummaryDto,
   RunningTaskDto,
@@ -350,6 +351,7 @@ function seedStore(): MockStore {
       createdAt: nowIso(),
       updatedAt: nowIso(),
       autoSwitchRule: { processNames: [], excludePathSubstrings: [] },
+      layers: [],
     },
     {
       id: "profile-game",
@@ -367,6 +369,7 @@ function seedStore(): MockStore {
       createdAt: nowIso(),
       updatedAt: nowIso(),
       autoSwitchRule: { processNames: ["yuanshen.exe"], excludePathSubstrings: [] },
+      layers: [],
     },
   ];
 
@@ -841,6 +844,48 @@ export function createMockTransport(): IpcTransport {
     const mods = [t.ctrl ? "Ctrl" : "", t.alt ? "Alt" : "", t.shift ? "Shift" : "", t.win ? "Win" : ""].filter(Boolean);
     const k = t.key.kind === "named" ? t.key.name : `VK(${t.key.kind === "virtualKey" ? t.key.code : t.key.code})`;
     return [...mods, k].join("+");
+  }
+
+  function isMockLayerHoldTrigger(trigger: TriggerSpec): boolean {
+    return (
+      trigger.type === "mouse_button" &&
+      (trigger.button === "Middle" || trigger.button === "X1" || trigger.button === "X2")
+    );
+  }
+
+  function assertMockLayerHoldTriggerShape(trigger: TriggerSpec): void {
+    if (!isMockLayerHoldTrigger(trigger)) {
+      throw new ApiRequestError(
+        "CONFIG_SCHEMA_INVALID",
+        "临时层触发键仅允许鼠标中键/X1/X2（禁止左键、右键与键盘组合）",
+      );
+    }
+  }
+
+  function validateMockLayerHoldTrigger(
+    trigger: TriggerSpec,
+    profile: Profile,
+    excludeLayerId: string | undefined,
+  ): string | null {
+    if (!isMockLayerHoldTrigger(trigger)) {
+      return "临时层触发键仅允许鼠标中键/X1/X2（禁止左键、右键与键盘组合）";
+    }
+    const key = JSON.stringify(trigger);
+    if ((profile.bindings ?? []).some((b) => JSON.stringify(b.trigger) === key)) {
+      return "该鼠标键已被基础绑定占用";
+    }
+    for (const layer of profile.layers ?? []) {
+      if (excludeLayerId && layer.id === excludeLayerId) continue;
+      if (JSON.stringify(layer.holdTrigger) === key) {
+        return `该鼠标键已被临时层「${layer.name}」用作层触发键`;
+      }
+    }
+    for (const layer of profile.layers ?? []) {
+      if ((layer.bindings ?? []).some((b) => JSON.stringify(b.trigger) === key)) {
+        return `该鼠标键已被临时层「${layer.name}」的绑定占用`;
+      }
+    }
+    return null;
   }
 
   function removeRunningTask(taskId: string, logMessage?: string): void {
@@ -1745,10 +1790,17 @@ export function createMockTransport(): IpcTransport {
         }
         const maxOrder = Math.max(0, ...state.config.profiles.map((p) => p.order));
         let bindings: Binding[] = [];
+        let layers: ProfileLayer[] = [];
         if (a.copyFromId) {
-          bindings = structuredClone(requireProfile(a.copyFromId).bindings).map((b) => ({
+          const src = requireProfile(a.copyFromId);
+          bindings = structuredClone(src.bindings).map((b) => ({
             ...b,
             id: makeId("bind"),
+          }));
+          layers = structuredClone(src.layers ?? []).map((layer) => ({
+            ...layer,
+            id: makeId("layer"),
+            bindings: (layer.bindings ?? []).map((b) => ({ ...b, id: makeId("bind") })),
           }));
         }
         const p: Profile = {
@@ -1760,6 +1812,7 @@ export function createMockTransport(): IpcTransport {
           createdAt: nowIso(),
           updatedAt: nowIso(),
           autoSwitchRule: { processNames: [], excludePathSubstrings: [] },
+          layers,
         };
         state.config.profiles.push(p);
         return structuredClone(p);
@@ -1835,29 +1888,124 @@ export function createMockTransport(): IpcTransport {
             throw new ApiRequestError("CONFIG_SCHEMA_INVALID", "普通字母/数字热键必须带至少一个修饰键");
           }
         }
-        const dup = p.bindings.find(
+        let layer: ProfileLayer | null = null;
+        if (a.layerId) {
+          layer = (p.layers ?? []).find((l) => l.id === a.layerId) ?? null;
+          if (!layer) throw new ApiRequestError("LAYER_NOT_FOUND", `临时层不存在：${a.layerId}`);
+          layer.bindings ??= [];
+        }
+        const holdConflict = (p.layers ?? []).find(
+          (l) => JSON.stringify(l.holdTrigger) === JSON.stringify(b.trigger),
+        );
+        if (holdConflict) {
+          throw new ApiRequestError(
+            "BINDING_TRIGGER_CONFLICT",
+            `触发器 ${triggerLabel(b.trigger)} 是临时层「${holdConflict.name}」的层触发键，不能同时作为绑定触发器`,
+          );
+        }
+        const scopeBindings = layer ? layer.bindings! : p.bindings;
+        const dup = scopeBindings.find(
           (other) =>
             other.id !== b.id &&
             JSON.stringify(other.trigger) === JSON.stringify(b.trigger),
         );
         if (dup) {
-          throw new ApiRequestError("BINDING_TRIGGER_CONFLICT", `触发器 ${triggerLabel(b.trigger)} 在本方案已被其他绑定占用`);
+          throw new ApiRequestError(
+            "BINDING_TRIGGER_CONFLICT",
+            `触发器 ${triggerLabel(b.trigger)} 在${layer ? `临时层「${layer.name}」` : "本方案"}已被其他绑定占用`,
+          );
         }
-        const idx = p.bindings.findIndex((x) => x.id === b.id);
-        if (idx >= 0) p.bindings[idx] = b;
+        const idx = scopeBindings.findIndex((x) => x.id === b.id);
+        if (idx >= 0) scopeBindings[idx] = b;
         else {
-          if (p.bindings.length >= 64) {
+          if (scopeBindings.length >= 64) {
             throw new ApiRequestError("BINDING_LIMIT_EXCEEDED", "单方案绑定数量已达上限 64 条");
           }
-          p.bindings.push(b);
+          scopeBindings.push(b);
         }
+        if (layer) layer.updatedAt = nowIso();
         p.updatedAt = nowIso();
         return structuredClone(p);
       }
       case "remove_binding": {
         const a = args as CommandArgs<"remove_binding">;
         const p = requireProfile(a.profileId);
-        p.bindings = p.bindings.filter((b) => b.id !== a.bindingId);
+        if (a.layerId) {
+          const layer = (p.layers ?? []).find((l) => l.id === a.layerId);
+          if (!layer) throw new ApiRequestError("LAYER_NOT_FOUND", `临时层不存在：${a.layerId}`);
+          layer.bindings = (layer.bindings ?? []).filter((b) => b.id !== a.bindingId);
+          layer.updatedAt = nowIso();
+        } else {
+          p.bindings = p.bindings.filter((b) => b.id !== a.bindingId);
+        }
+        p.updatedAt = nowIso();
+        return structuredClone(p);
+      }
+      case "create_profile_layer": {
+        const a = args as CommandArgs<"create_profile_layer">;
+        const p = requireProfile(a.profileId);
+        const layers = (p.layers ??= []);
+        if (layers.length >= 5) {
+          throw new ApiRequestError("CONFIG_SCHEMA_INVALID", "方案临时层数量已达上限 5");
+        }
+        const name = a.name.trim();
+        if (!name) throw new ApiRequestError("CONFIG_SCHEMA_INVALID", "临时层名称不能为空");
+        if ([...name].length > 40) {
+          throw new ApiRequestError("CONFIG_SCHEMA_INVALID", "临时层名称长度不能超过 40 个字符");
+        }
+        if (layers.some((l) => l.name.trim() === name)) {
+          throw new ApiRequestError("CONFIG_SCHEMA_INVALID", `方案已存在同名临时层「${name}」`);
+        }
+        assertMockLayerHoldTriggerShape(a.holdTrigger);
+        const holdError = validateMockLayerHoldTrigger(a.holdTrigger, p, undefined);
+        if (holdError) throw new ApiRequestError("BINDING_TRIGGER_CONFLICT", `层触发键不可用：${holdError}`);
+        const now = nowIso();
+        layers.push({
+          id: makeId("layer"),
+          name,
+          holdTrigger: structuredClone(a.holdTrigger),
+          bindings: [],
+          createdAt: now,
+          updatedAt: now,
+        });
+        p.updatedAt = now;
+        return structuredClone(p);
+      }
+      case "update_profile_layer": {
+        const a = args as CommandArgs<"update_profile_layer">;
+        const p = requireProfile(a.profileId);
+        const layers = p.layers ?? [];
+        const idx = layers.findIndex((l) => l.id === a.layerId);
+        if (idx < 0) throw new ApiRequestError("LAYER_NOT_FOUND", `临时层不存在：${a.layerId}`);
+        const name = a.name.trim();
+        if (!name) throw new ApiRequestError("CONFIG_SCHEMA_INVALID", "临时层名称不能为空");
+        if ([...name].length > 40) {
+          throw new ApiRequestError("CONFIG_SCHEMA_INVALID", "临时层名称长度不能超过 40 个字符");
+        }
+        if (layers.some((l, i) => i !== idx && l.name.trim() === name)) {
+          throw new ApiRequestError("CONFIG_SCHEMA_INVALID", `方案已存在同名临时层「${name}」`);
+        }
+        assertMockLayerHoldTriggerShape(a.holdTrigger);
+        const holdError = validateMockLayerHoldTrigger(a.holdTrigger, p, a.layerId);
+        if (holdError) throw new ApiRequestError("BINDING_TRIGGER_CONFLICT", `层触发键不可用：${holdError}`);
+        const now = nowIso();
+        layers[idx] = {
+          ...layers[idx],
+          name,
+          holdTrigger: structuredClone(a.holdTrigger),
+          updatedAt: now,
+        };
+        p.updatedAt = now;
+        return structuredClone(p);
+      }
+      case "delete_profile_layer": {
+        const a = args as CommandArgs<"delete_profile_layer">;
+        const p = requireProfile(a.profileId);
+        const layers = p.layers ?? [];
+        if (!layers.some((l) => l.id === a.layerId)) {
+          throw new ApiRequestError("LAYER_NOT_FOUND", `临时层不存在：${a.layerId}`);
+        }
+        p.layers = layers.filter((l) => l.id !== a.layerId);
         p.updatedAt = nowIso();
         return structuredClone(p);
       }

@@ -43,6 +43,8 @@ struct Task {
     profile_id: String,
     profile_name: String,
     trigger: Option<TriggerSpec>,
+    /// 阶段 4：层内任务所属临时层 id（基础层任务为 None）。
+    layer_id: Option<String>,
     mode: PlaybackMode,
     is_live_test: bool,
     generation: u64,
@@ -118,6 +120,15 @@ enum SliceCompletion {
     },
 }
 
+/// 阶段 4：引擎侧当前激活的临时层状态（按 `profile_generation` 归属）。
+#[derive(Debug, Clone)]
+struct ActiveLayerState {
+    layer_id: String,
+    layer_name: String,
+    hold_button: PhysicalMouseButton,
+    generation: u64,
+}
+
 /// IR 执行引擎与四种播放模式调度状态机。纯内存实现，全部调度只读注入的 `Clock`。
 pub struct EngineCore {
     clock: Arc<dyn Clock>,
@@ -132,6 +143,7 @@ pub struct EngineCore {
     physically_pressed_keys: HashSet<u16>,
     physically_pressed_mouse: HashSet<PhysicalMouseButton>,
     release_barrier: HashSet<PhysicalTriggerKey>,
+    active_layer: Option<ActiveLayerState>,
     tasks: BTreeMap<u64, Task>,
     next_handle: u64,
     heap: std::collections::BinaryHeap<HeapEntry>,
@@ -180,6 +192,7 @@ impl EngineCore {
             physically_pressed_keys: HashSet::new(),
             physically_pressed_mouse: HashSet::new(),
             release_barrier: HashSet::new(),
+            active_layer: None,
             tasks: BTreeMap::new(),
             next_handle: 1,
             heap: std::collections::BinaryHeap::new(),
@@ -310,6 +323,8 @@ impl EngineCore {
     fn cancel_all_tasks(&mut self, outcome: RunOutcome, out: &mut Vec<EngineNotification>) {
         self.cancel_matching_tasks(|_| true, outcome, Vec::new(), out);
         self.heap.clear();
+        // 阶段 4：切方案/急停/总开关关闭/限流熔断/故障保护等全量取消时同步清空层状态。
+        self.active_layer = None;
     }
 
     fn refill_tokens(&mut self, now: u64) {
@@ -325,6 +340,7 @@ impl EngineCore {
     fn trip_rate_limit(&mut self, out: &mut Vec<EngineNotification>) {
         // 先把所有任务移出调度并逆序释放账本（释放批次走 release_batch_bypass_bucket，确保尽力发出防卡键）。
         self.cancel_all_tasks(RunOutcome::RateLimitTripped, out);
+        self.active_layer = None;
         self.master_enabled = false;
         self.run_state = EngineRunState::RateLimited;
         self.rate_limited_count = self.rate_limited_count.saturating_add(1);
@@ -405,6 +421,7 @@ impl EngineCore {
 
     fn enter_fault_protection(&mut self, out: &mut Vec<EngineNotification>) {
         self.cancel_all_tasks(RunOutcome::InputSendFailed, out);
+        self.active_layer = None;
         self.master_enabled = false;
         self.run_state = EngineRunState::Faulted;
         self.backend_failure_times.clear();
@@ -502,6 +519,7 @@ impl EngineCore {
             profile_id: self.routing.profile_id.clone(),
             profile_name: self.routing.profile_name.clone(),
             trigger: Some(route.binding.trigger.clone()),
+            layer_id: route.layer_id.clone(),
             mode,
             is_live_test: false,
             generation: self.profile_generation,
@@ -732,14 +750,35 @@ impl EngineCore {
         (ctrl, alt, shift, win)
     }
 
+    /// 阶段 4：当前生效的临时层路由（需与当前世代一致）。
+    fn active_layer_route(&self) -> Option<&core_types::RuntimeLayerRoute> {
+        let active = self.active_layer.as_ref()?;
+        if active.generation != self.profile_generation {
+            return None;
+        }
+        self.routing
+            .layer_for_hold_button(active.hold_button)
+            .filter(|layer| layer.layer_id == active.layer_id)
+    }
+
     fn lookup_route(&self, event: &HookEvent) -> Option<RuntimeRoute> {
         match event.kind {
             HookEventKind::MouseDown | HookEventKind::MouseUp => {
                 let button = event.mouse_button_from_code()?;
+                if let Some(layer) = self.active_layer_route() {
+                    if let Some(route) = layer.lookup_mouse(button) {
+                        return Some(route.clone());
+                    }
+                }
                 self.routing.lookup_mouse(button).cloned()
             }
             HookEventKind::KeyDown | HookEventKind::KeyUp => {
                 let (ctrl, alt, shift, win) = self.modifier_flags(event.code);
+                if let Some(layer) = self.active_layer_route() {
+                    if let Some(route) = layer.lookup_keyboard(event.code, ctrl, alt, shift, win) {
+                        return Some(route.clone());
+                    }
+                }
                 self.routing
                     .lookup_keyboard(event.code, ctrl, alt, shift, win)
                     .cloned()
@@ -896,6 +935,7 @@ impl EngineCore {
             profile_id: self.routing.profile_id.clone(),
             profile_name: self.routing.profile_name.clone(),
             trigger: None,
+            layer_id: None,
             mode: PlaybackMode::OnPress,
             is_live_test: false,
             generation: self.profile_generation,
@@ -1001,6 +1041,7 @@ impl EngineCore {
                     .filter(|t| {
                         !t.is_live_test
                             && t.mode == PlaybackMode::OnPress
+                            && t.layer_id == route.layer_id
                             && t.trigger.as_ref().and_then(TriggerSpec::equivalence_key) == equiv
                     })
                     .map(|t| t.handle)
@@ -1039,6 +1080,7 @@ impl EngineCore {
             PlaybackMode::HoldRepeat => {
                 let already = self.tasks.values().any(|t| {
                     t.mode == PlaybackMode::HoldRepeat
+                        && t.layer_id == route.layer_id
                         && t.trigger.as_ref().and_then(TriggerSpec::equivalence_key) == equiv
                 });
                 if already {
@@ -1067,6 +1109,7 @@ impl EngineCore {
                     .values()
                     .filter(|t| {
                         t.mode == PlaybackMode::Toggle
+                            && t.layer_id == route.layer_id
                             && t.trigger.as_ref().and_then(TriggerSpec::equivalence_key) == equiv
                     })
                     .map(|t| t.handle)
@@ -1108,6 +1151,7 @@ impl EngineCore {
                     .values()
                     .filter(|t| {
                         t.mode == PlaybackMode::PressReleasePair
+                            && t.layer_id == route.layer_id
                             && t.trigger.as_ref().and_then(TriggerSpec::equivalence_key) == equiv
                     })
                     .map(|t| t.handle)
@@ -1159,6 +1203,7 @@ impl EngineCore {
     ) {
         // PRD 12.3 原子切换严格顺序：世代+1 → 取消旧世代任务 → 逆序批量释放 → 屏障 → 换路由 → 通知。
         self.profile_generation = self.profile_generation.wrapping_add(1);
+        self.active_layer = None;
         self.cancel_all_tasks(RunOutcome::CancelledByProfileSwitch, out);
 
         self.release_barrier = self.current_physical_barrier();
@@ -1183,28 +1228,63 @@ impl EngineCore {
         out: &mut Vec<EngineNotification>,
     ) {
         let old_profile_id = self.routing.profile_id.clone();
-        let mut old_bindings: HashMap<core_types::config::TriggerEquivalenceKey, Binding> =
-            HashMap::new();
+        type ScopedKey = (Option<String>, core_types::config::TriggerEquivalenceKey);
+        let mut old_bindings: HashMap<ScopedKey, Binding> = HashMap::new();
         for r in self.routing.mouse_routes.iter().flatten() {
             if let Some(k) = r.binding.trigger.equivalence_key() {
-                old_bindings.insert(k, r.binding.clone());
+                old_bindings.insert((None, k), r.binding.clone());
             }
         }
         for r in self.routing.keyboard_routes.values() {
             if let Some(k) = r.binding.trigger.equivalence_key() {
-                old_bindings.entry(k).or_insert_with(|| r.binding.clone());
+                old_bindings
+                    .entry((None, k))
+                    .or_insert_with(|| r.binding.clone());
             }
         }
-        let mut new_bindings: HashMap<core_types::config::TriggerEquivalenceKey, Binding> =
-            HashMap::new();
+        for layer in &self.routing.layers {
+            for r in layer.mouse_routes.iter().flatten() {
+                if let Some(k) = r.binding.trigger.equivalence_key() {
+                    old_bindings.insert((Some(layer.layer_id.clone()), k), r.binding.clone());
+                }
+            }
+            for r in layer.keyboard_routes.values() {
+                if let Some(k) = r.binding.trigger.equivalence_key() {
+                    old_bindings
+                        .entry((Some(layer.layer_id.clone()), k))
+                        .or_insert_with(|| r.binding.clone());
+                }
+            }
+        }
+        let mut new_bindings: HashMap<ScopedKey, Binding> = HashMap::new();
         for r in routing.mouse_routes.iter().flatten() {
             if let Some(k) = r.binding.trigger.equivalence_key() {
-                new_bindings.entry(k).or_insert_with(|| r.binding.clone());
+                new_bindings
+                    .entry((None, k))
+                    .or_insert_with(|| r.binding.clone());
             }
         }
         for r in routing.keyboard_routes.values() {
             if let Some(k) = r.binding.trigger.equivalence_key() {
-                new_bindings.entry(k).or_insert_with(|| r.binding.clone());
+                new_bindings
+                    .entry((None, k))
+                    .or_insert_with(|| r.binding.clone());
+            }
+        }
+        for layer in &routing.layers {
+            for r in layer.mouse_routes.iter().flatten() {
+                if let Some(k) = r.binding.trigger.equivalence_key() {
+                    new_bindings
+                        .entry((Some(layer.layer_id.clone()), k))
+                        .or_insert_with(|| r.binding.clone());
+                }
+            }
+            for r in layer.keyboard_routes.values() {
+                if let Some(k) = r.binding.trigger.equivalence_key() {
+                    new_bindings
+                        .entry((Some(layer.layer_id.clone()), k))
+                        .or_insert_with(|| r.binding.clone());
+                }
             }
         }
 
@@ -1222,10 +1302,11 @@ impl EngineCore {
                 if profile_changed {
                     return true;
                 }
-                let Some(new_b) = new_bindings.get(&equiv) else {
-                    return true; // 解绑：取消对应运行中任务并释放账本。
+                let key = (t.layer_id.clone(), equiv);
+                let Some(new_b) = new_bindings.get(&key) else {
+                    return true; // 解绑/层被删除：取消对应运行中任务并释放账本。
                 };
-                match old_bindings.get(&equiv) {
+                match old_bindings.get(&key) {
                     Some(old_b) => !binding_allows_task_continuation(old_b, new_b),
                     None => false,
                 }
@@ -1249,11 +1330,14 @@ impl EngineCore {
         new_routing.generation = self.routing.generation;
         new_routing.triggers_enabled = self.compute_triggers_enabled();
         self.routing = Arc::new(new_routing);
+        // 路由变更（层增删/改绑）后清空层状态，避免指向已失效层。
+        self.active_layer = None;
         self.push_dirty(out);
     }
 
     fn set_master_enabled(&mut self, enabled: bool, out: &mut Vec<EngineNotification>) {
         let now = self.clock.now_micros();
+        self.active_layer = None;
         if enabled {
             if self.run_state == EngineRunState::Faulted {
                 Self::push_log(
@@ -1295,6 +1379,7 @@ impl EngineCore {
 
     fn emergency_stop(&mut self, out: &mut Vec<EngineNotification>) {
         self.cancel_all_tasks(RunOutcome::EmergencyStopped, out);
+        self.active_layer = None;
         self.release_barrier.clear();
         self.master_enabled = false;
         self.emergency_stopped = true;
@@ -1382,6 +1467,7 @@ impl EngineCore {
             profile_id: self.routing.profile_id.clone(),
             profile_name: self.routing.profile_name.clone(),
             trigger: None,
+            layer_id: None,
             mode: PlaybackMode::OnPress,
             is_live_test: true,
             generation: self.profile_generation,
@@ -1508,6 +1594,23 @@ impl MacroEngine for EngineCore {
                 {
                     return;
                 }
+                // 阶段 4：层触发鼠标键（Middle/X1/X2）仅激活/忽略临时层，不触发任何宏。
+                if self.routing.is_layer_hold_button(button) {
+                    if self.active_layer.is_none() {
+                        if let Some(layer) = self.routing.layer_for_hold_button(button) {
+                            let layer_id = layer.layer_id.clone();
+                            let layer_name = layer.layer_name.clone();
+                            self.active_layer = Some(ActiveLayerState {
+                                layer_id,
+                                layer_name,
+                                hold_button: button,
+                                generation: self.profile_generation,
+                            });
+                            self.push_dirty(out);
+                        }
+                    }
+                    return;
+                }
                 self.handle_trigger_press(event, ptk, out);
             }
             HookEventKind::MouseUp => {
@@ -1522,6 +1625,34 @@ impl MacroEngine for EngineCore {
                         || self.routing.ignore_third_party_injected_triggers)
                 {
                     // 第三方注入过滤对称性：忽略第三方注入触发时，其假松开不得打断物理按住的 holdRepeat/成对宏。
+                    return;
+                }
+                // 阶段 4：松开层触发键 → 清空层状态、取消该层发起的 holdRepeat/toggle 并释放账本，
+                // 随后建立释放屏障直到其它仍按住的键松开，防止切回基础层后残留按键触发。
+                if self
+                    .active_layer
+                    .as_ref()
+                    .map(|al| al.hold_button == button)
+                    .unwrap_or(false)
+                {
+                    let layer_id = self
+                        .active_layer
+                        .take()
+                        .map(|al| al.layer_id)
+                        .unwrap_or_default();
+                    let _ = self.cancel_matching_tasks(
+                        |t| {
+                            t.layer_id.as_deref() == Some(layer_id.as_str())
+                                && matches!(t.mode, PlaybackMode::HoldRepeat | PlaybackMode::Toggle)
+                        },
+                        RunOutcome::CancelledByRelease,
+                        Vec::new(),
+                        out,
+                    );
+                    let live: HashSet<u64> = self.tasks.keys().copied().collect();
+                    self.heap.retain(|e| live.contains(&e.handle));
+                    self.release_barrier.extend(self.current_physical_barrier());
+                    self.push_dirty(out);
                     return;
                 }
                 self.forward_runtime_event_if_any(event, out);
@@ -1662,6 +1793,8 @@ impl MacroEngine for EngineCore {
             today_trigger_count: self.today_trigger_count,
             rate_limited_count: self.rate_limited_count,
             self_injected_filtered_count: self.self_injected_filtered_count,
+            active_layer_id: self.active_layer.as_ref().map(|l| l.layer_id.clone()),
+            active_layer_name: self.active_layer.as_ref().map(|l| l.layer_name.clone()),
         }
     }
 
@@ -1676,6 +1809,7 @@ impl MacroEngine for EngineCore {
                 profile_id: t.profile_id.clone(),
                 profile_name: t.profile_name.clone(),
                 trigger: t.trigger.clone(),
+                layer_id: t.layer_id.clone(),
                 mode: t.mode,
                 elapsed_ms: now.saturating_sub(t.started_at_micros) / 1_000,
                 round_count: t.round_count,

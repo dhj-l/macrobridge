@@ -317,7 +317,11 @@ impl RuntimeManager {
         let click_hold_ms = cfg.settings.click_hold_ms;
         let action_map = action_map_from_settings(&cfg.settings.ghub_action_button_map);
         let mut specs: HashMap<String, RuntimeMacroSpec> = HashMap::new();
-        for binding in &profile.bindings {
+        for binding in profile
+            .bindings
+            .iter()
+            .chain(profile.layers.iter().flat_map(|l| l.bindings.iter()))
+        {
             for macro_id in binding.required_macro_ids() {
                 if specs.contains_key(macro_id) {
                     continue;

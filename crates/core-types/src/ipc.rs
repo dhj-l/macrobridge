@@ -9,7 +9,9 @@ use schemars::{JsonSchema, SchemaGenerator};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 
-use crate::config::{AppSettings, Binding, Profile, ProfileAutoSwitchRule};
+use crate::config::{
+    AppSettings, Binding, Profile, ProfileAutoSwitchRule, ProfileLayer, TriggerSpec,
+};
 use crate::dto::{
     AdapterInfo, AutoSwitchStatusDto, DetectionDto, DryRunTraceDto, EngineStatusDto, ExportXmbcDto,
     ImportPreviewDto, ImportResolutionDto, LogEntryDto, MacroDetailDto, MacroSummaryDto,
@@ -134,6 +136,36 @@ pub struct ReorderProfilesArgs {
 pub struct UpsertBindingArgs {
     pub profile_id: String,
     pub binding: BindingDto,
+    /// 阶段 4：可选临时层作用域；缺省或 `null` 表示基础层绑定。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub layer_id: Option<String>,
+}
+
+/// 阶段 4：新建按住临时层（Fn 层）。`holdTrigger` 仅允许鼠标中键/X1/X2。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct CreateProfileLayerArgs {
+    pub profile_id: String,
+    pub name: String,
+    pub hold_trigger: TriggerSpec,
+}
+
+/// 阶段 4：编辑按住临时层的名称与层触发键（不改变层 id 与层内绑定）。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct UpdateProfileLayerArgs {
+    pub profile_id: String,
+    pub layer_id: String,
+    pub name: String,
+    pub hold_trigger: TriggerSpec,
+}
+
+/// 阶段 4：删除按住临时层及其层内绑定。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct DeleteProfileLayerArgs {
+    pub profile_id: String,
+    pub layer_id: String,
 }
 
 /// 阶段 1 增补：保存某方案的「按应用自动切换」规则。
@@ -149,6 +181,9 @@ pub struct UpdateProfileAutoSwitchRuleArgs {
 pub struct RemoveBindingArgs {
     pub profile_id: String,
     pub binding_id: String,
+    /// 阶段 4：可选临时层作用域；缺省或 `null` 表示基础层绑定。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub layer_id: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -297,6 +332,9 @@ pub const ALL_COMMAND_NAMES: &[&str] = &[
     "reorder_profiles",
     "upsert_binding",
     "remove_binding",
+    "create_profile_layer",
+    "update_profile_layer",
+    "delete_profile_layer",
     "switch_profile",
     "switch_profile_relative",
     "set_master_enabled",
@@ -370,6 +408,7 @@ fn register_core_named_types(gen: &mut SchemaGenerator) {
     let _ = gen.subschema_for::<crate::AppSettings>();
     let _ = gen.subschema_for::<crate::Binding>();
     let _ = gen.subschema_for::<crate::Profile>();
+    let _ = gen.subschema_for::<ProfileLayer>();
     let _ = gen.subschema_for::<crate::MacroDefinition>();
     let _ = gen.subschema_for::<crate::TriggerSpec>();
 }
@@ -451,6 +490,18 @@ pub fn collect_all_schemas() -> Value {
     cmd_props.insert(
         "remove_binding".into(),
         cmd_with::<RemoveBindingArgs, ProfileDto>(&mut gen),
+    );
+    cmd_props.insert(
+        "create_profile_layer".into(),
+        cmd_with::<CreateProfileLayerArgs, ProfileDto>(&mut gen),
+    );
+    cmd_props.insert(
+        "update_profile_layer".into(),
+        cmd_with::<UpdateProfileLayerArgs, ProfileDto>(&mut gen),
+    );
+    cmd_props.insert(
+        "delete_profile_layer".into(),
+        cmd_with::<DeleteProfileLayerArgs, ProfileDto>(&mut gen),
     );
     cmd_props.insert(
         "switch_profile".into(),

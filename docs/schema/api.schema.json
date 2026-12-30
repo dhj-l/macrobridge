@@ -485,6 +485,22 @@
           ],
           "type": "object"
         },
+        "create_profile_layer": {
+          "additionalProperties": false,
+          "properties": {
+            "args": {
+              "$ref": "#/definitions/CreateProfileLayerArgs"
+            },
+            "result": {
+              "$ref": "#/definitions/Profile"
+            }
+          },
+          "required": [
+            "args",
+            "result"
+          ],
+          "type": "object"
+        },
         "delete_macro": {
           "additionalProperties": false,
           "properties": {
@@ -509,6 +525,22 @@
             },
             "result": {
               "$ref": "#/definitions/ProfilesStateDto"
+            }
+          },
+          "required": [
+            "args",
+            "result"
+          ],
+          "type": "object"
+        },
+        "delete_profile_layer": {
+          "additionalProperties": false,
+          "properties": {
+            "args": {
+              "$ref": "#/definitions/DeleteProfileLayerArgs"
+            },
+            "result": {
+              "$ref": "#/definitions/Profile"
             }
           },
           "required": [
@@ -1207,6 +1239,22 @@
           ],
           "type": "object"
         },
+        "update_profile_layer": {
+          "additionalProperties": false,
+          "properties": {
+            "args": {
+              "$ref": "#/definitions/UpdateProfileLayerArgs"
+            },
+            "result": {
+              "$ref": "#/definitions/Profile"
+            }
+          },
+          "required": [
+            "args",
+            "result"
+          ],
+          "type": "object"
+        },
         "update_settings": {
           "additionalProperties": false,
           "properties": {
@@ -1261,6 +1309,9 @@
         "reorder_profiles",
         "upsert_binding",
         "remove_binding",
+        "create_profile_layer",
+        "update_profile_layer",
+        "delete_profile_layer",
         "switch_profile",
         "switch_profile_relative",
         "set_master_enabled",
@@ -1361,6 +1412,27 @@
       ],
       "type": "object"
     },
+    "CreateProfileLayerArgs": {
+      "additionalProperties": false,
+      "description": "阶段 4：新建按住临时层（Fn 层）。`holdTrigger` 仅允许鼠标中键/X1/X2。",
+      "properties": {
+        "holdTrigger": {
+          "$ref": "#/definitions/TriggerSpec"
+        },
+        "name": {
+          "type": "string"
+        },
+        "profileId": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "profileId",
+        "name",
+        "holdTrigger"
+      ],
+      "type": "object"
+    },
     "DeleteMacroArgs": {
       "additionalProperties": false,
       "properties": {
@@ -1374,6 +1446,23 @@
       },
       "required": [
         "id"
+      ],
+      "type": "object"
+    },
+    "DeleteProfileLayerArgs": {
+      "additionalProperties": false,
+      "description": "阶段 4：删除按住临时层及其层内绑定。",
+      "properties": {
+        "layerId": {
+          "type": "string"
+        },
+        "profileId": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "profileId",
+        "layerId"
       ],
       "type": "object"
     },
@@ -1622,6 +1711,19 @@
     },
     "EngineStatusDto": {
       "properties": {
+        "activeLayerId": {
+          "description": "阶段 4：当前生效的按住临时层 id/名称（可选，无层生效时省略）。",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "activeLayerName": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "activeProfileId": {
           "type": "string"
         },
@@ -3352,6 +3454,14 @@
         "id": {
           "type": "string"
         },
+        "layers": {
+          "default": [],
+          "description": "按住临时层（阶段 4 新增；缺省空列表保证旧配置兼容）。",
+          "items": {
+            "$ref": "#/definitions/ProfileLayer"
+          },
+          "type": "array"
+        },
         "name": {
           "type": "string"
         },
@@ -3421,6 +3531,41 @@
         "name",
         "generation",
         "source"
+      ],
+      "type": "object"
+    },
+    "ProfileLayer": {
+      "description": "阶段 4：按住临时层（Fn 层）。`hold_trigger` 仅允许鼠标中键/X1/X2。",
+      "properties": {
+        "bindings": {
+          "default": [],
+          "items": {
+            "$ref": "#/definitions/Binding"
+          },
+          "type": "array"
+        },
+        "createdAt": {
+          "default": "",
+          "type": "string"
+        },
+        "holdTrigger": {
+          "$ref": "#/definitions/TriggerSpec"
+        },
+        "id": {
+          "type": "string"
+        },
+        "name": {
+          "type": "string"
+        },
+        "updatedAt": {
+          "default": "",
+          "type": "string"
+        }
+      },
+      "required": [
+        "id",
+        "name",
+        "holdTrigger"
       ],
       "type": "object"
     },
@@ -3695,6 +3840,13 @@
         "bindingId": {
           "type": "string"
         },
+        "layerId": {
+          "description": "阶段 4：可选临时层作用域；缺省或 `null` 表示基础层绑定。",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "profileId": {
           "type": "string"
         }
@@ -3772,6 +3924,13 @@
         },
         "isLiveTest": {
           "type": "boolean"
+        },
+        "layerId": {
+          "description": "阶段 4：层内任务所属临时层 id（基础层任务省略）。",
+          "type": [
+            "string",
+            "null"
+          ]
         },
         "macroId": {
           "type": [
@@ -4466,6 +4625,31 @@
       ],
       "type": "object"
     },
+    "UpdateProfileLayerArgs": {
+      "additionalProperties": false,
+      "description": "阶段 4：编辑按住临时层的名称与层触发键（不改变层 id 与层内绑定）。",
+      "properties": {
+        "holdTrigger": {
+          "$ref": "#/definitions/TriggerSpec"
+        },
+        "layerId": {
+          "type": "string"
+        },
+        "name": {
+          "type": "string"
+        },
+        "profileId": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "profileId",
+        "layerId",
+        "name",
+        "holdTrigger"
+      ],
+      "type": "object"
+    },
     "UpdateSettingsArgs": {
       "additionalProperties": false,
       "properties": {
@@ -4483,6 +4667,13 @@
       "properties": {
         "binding": {
           "$ref": "#/definitions/Binding"
+        },
+        "layerId": {
+          "description": "阶段 4：可选临时层作用域；缺省或 `null` 表示基础层绑定。",
+          "type": [
+            "string",
+            "null"
+          ]
         },
         "profileId": {
           "type": "string"

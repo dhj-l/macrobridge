@@ -20,6 +20,7 @@ import {
   type PhysicalMouseButton,
   type PlaybackMode,
   type Profile,
+  type ProfileLayer,
   type RetriggerPolicy,
   type TriggerSpec,
 } from "../api";
@@ -33,6 +34,7 @@ import {
   validateBindingDraft,
   type BindingFormState,
 } from "../utils/bindingRules";
+import { bindingConflictListForScope, defaultLayerBindingButton } from "../utils/layers";
 import {
   PLAYBACK_MODE_DESCRIPTIONS,
   PLAYBACK_MODE_LABELS,
@@ -53,6 +55,8 @@ const props = defineProps<{
   profile: Profile | null;
   binding: Binding | null;
   presetTrigger?: TriggerSpec | null;
+  /** 阶段 4：非空表示编辑该按住临时层（Fn 层）内的绑定，否则为基础层绑定。 */
+  layer?: ProfileLayer | null;
 }>();
 
 const emit = defineEmits<{
@@ -161,7 +165,22 @@ function onMouseButtonChange(v: unknown) {
 }
 
 const validation = computed(() =>
-  validateBindingDraft(form, props.profile?.bindings ?? [], knownMacroIds.value),
+  validateBindingDraft(
+    form,
+    bindingConflictListForScope(props.profile, props.layer ?? null),
+    knownMacroIds.value,
+  ),
+);
+
+const scopeLabel = computed(() =>
+  props.layer
+    ? `方案「${props.profile?.name ?? ""}」临时层「${props.layer.name}」`
+    : `方案「${props.profile?.name ?? ""}」`,
+);
+
+const modalTitle = computed(
+  () =>
+    `${props.binding ? "编辑绑定" : "新建绑定"}（${scopeLabel.value}）`,
 );
 
 const visibleErrors = computed(() =>
@@ -193,7 +212,10 @@ watch(
       form.id = crypto.randomUUID();
       const t: TriggerSpec = preset
         ? (JSON.parse(JSON.stringify(preset)) as TriggerSpec)
-        : { type: "mouse_button", button: "X2" };
+        : {
+            type: "mouse_button",
+            button: props.layer ? defaultLayerBindingButton(props.layer) : "X2",
+          };
       form.trigger = t;
       form.mode = "onPress";
       form.macroId = null;
@@ -319,9 +341,12 @@ async function saveBinding() {
     await invokeCommand("upsert_binding", {
       profileId: props.profile.id,
       binding,
+      ...(props.layer ? { layerId: props.layer.id } : {}),
     });
     await engineStore.refreshProfiles();
-    message.success(`绑定已保存（${PLAYBACK_MODE_LABELS[binding.mode]}），已热更新到引擎`);
+    message.success(
+      `绑定已保存（${PLAYBACK_MODE_LABELS[binding.mode]}${props.layer ? "，属于临时层" : ""}），已热更新到引擎`,
+    );
     emit("saved");
     closeModal();
   } catch (e) {
@@ -346,7 +371,7 @@ async function saveBinding() {
   <NModal
     :show="show"
     preset="card"
-    :title="binding ? `编辑绑定（${profile?.name ?? ''}）` : `新建绑定（${profile?.name ?? ''}）`"
+    :title="modalTitle"
     style="width: 680px; max-width: 94vw"
     :mask-closable="false"
     @update:show="(v: boolean) => !v && closeModal()"
@@ -533,7 +558,9 @@ async function saveBinding() {
       </NAlert>
 
       <div class="row-between">
-        <span class="muted">宏本体来自宏库，绑定规则只保存在当前方案「{{ profile?.name }}」中。</span>
+        <span class="muted">
+          宏本体来自宏库，绑定规则只保存在{{ layer ? `临时层「${layer.name}」` : `当前方案「${profile?.name}」` }}中。
+        </span>
         <div class="btn-row">
           <NButton secondary @click="closeModal">取消</NButton>
           <NButton type="primary" :loading="saving" @click="saveBinding">保存绑定</NButton>

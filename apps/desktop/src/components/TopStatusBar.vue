@@ -54,6 +54,7 @@ const hookInfo = computed(() =>
 
 const isAdmin = computed(() => Boolean(engineStore.engineStatus?.isAdmin));
 const uiAccess = computed(() => engineStore.engineStatus?.uiAccess === true);
+const activeLayerName = computed(() => engineStore.engineStatus?.activeLayerName || null);
 
 async function runAction(fn: () => Promise<unknown>, okText?: string) {
   busy.value = true;
@@ -154,6 +155,9 @@ function onRestartAsAdmin() {
         </template>
         切换到下一套方案
       </NTooltip>
+      <NTag v-if="activeLayerName" type="info" size="small">
+        临时层：{{ activeLayerName }}
+      </NTag>
     </div>
 
     <div class="topbar-divider" />

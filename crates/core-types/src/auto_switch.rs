@@ -157,6 +157,7 @@ mod tests {
                 process_names: process_names.iter().map(|s| (*s).to_string()).collect(),
                 exclude_path_substrings: excludes.iter().map(|s| (*s).to_string()).collect(),
             },
+            layers: Vec::new(),
         }
     }
 

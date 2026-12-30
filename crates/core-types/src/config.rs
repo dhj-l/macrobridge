@@ -295,6 +295,31 @@ pub enum TriggerEquivalenceKey {
     Keyboard(HotkeyLookupKey),
 }
 
+impl TriggerEquivalenceKey {
+    pub fn display_label(&self) -> String {
+        match self {
+            Self::Mouse(button) => format!("鼠标 {}", button.label_zh()),
+            Self::Keyboard(k) => {
+                let mut parts = Vec::new();
+                if k.ctrl {
+                    parts.push("Ctrl".to_string());
+                }
+                if k.alt {
+                    parts.push("Alt".to_string());
+                }
+                if k.shift {
+                    parts.push("Shift".to_string());
+                }
+                if k.win {
+                    parts.push("Win".to_string());
+                }
+                parts.push(format!("VK 0x{:02X}", k.vk));
+                parts.join("+")
+            }
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
 #[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
 pub enum TriggerSpec {
@@ -873,6 +898,43 @@ impl MacroDefinition {
     }
 }
 
+/// 阶段 4：每方案最多临时层数（不含基础层）。
+pub const MAX_LAYERS_PER_PROFILE: usize = 5;
+/// 阶段 4：层名称最大字符数。
+pub const MAX_LAYER_NAME_CHARS: usize = 40;
+
+/// 阶段 4：按住临时层（Fn 层）。`hold_trigger` 仅允许鼠标中键/X1/X2。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct ProfileLayer {
+    pub id: String,
+    pub name: String,
+    pub hold_trigger: TriggerSpec,
+    #[serde(default)]
+    pub bindings: Vec<Binding>,
+    #[serde(default)]
+    pub created_at: String,
+    #[serde(default)]
+    pub updated_at: String,
+}
+
+impl ProfileLayer {
+    /// 层触发键必须是鼠标 Middle/X1/X2（禁止 Left/Right 与键盘组合）。
+    pub fn hold_mouse_button(&self) -> Option<PhysicalMouseButton> {
+        match &self.hold_trigger {
+            TriggerSpec::MouseButton { button }
+                if matches!(
+                    button,
+                    PhysicalMouseButton::Middle | PhysicalMouseButton::X1 | PhysicalMouseButton::X2
+                ) =>
+            {
+                Some(*button)
+            }
+            _ => None,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct Profile {
@@ -886,6 +948,43 @@ pub struct Profile {
     /// 按应用自动切换规则（阶段 1 新增；缺省空规则保证旧配置兼容）。
     #[serde(default)]
     pub auto_switch_rule: ProfileAutoSwitchRule,
+    /// 按住临时层（阶段 4 新增；缺省空列表保证旧配置兼容）。
+    #[serde(default)]
+    pub layers: Vec<ProfileLayer>,
+}
+
+fn validate_binding_scope(
+    profile_name: &str,
+    scope: &str,
+    bindings: &[Binding],
+) -> Vec<Diagnostic> {
+    let mut out = Vec::new();
+    if bindings.len() > MAX_BINDINGS_PER_PROFILE {
+        out.push(Diagnostic::error(
+            codes::BINDING_LIMIT_EXCEEDED,
+            format!(
+                "{scope} `{profile_name}` 绑定数 {} 超过上限 {MAX_BINDINGS_PER_PROFILE}",
+                bindings.len()
+            ),
+        ));
+    }
+    let mut seen: HashSet<TriggerEquivalenceKey> = HashSet::new();
+    for b in bindings {
+        out.extend(b.validate());
+        if let Some(k) = b.trigger.equivalence_key() {
+            if !seen.insert(k) {
+                out.push(Diagnostic::error(
+                    codes::BINDING_TRIGGER_CONFLICT,
+                    format!(
+                        "{scope} `{profile_name}` 中触发器 `{}` 与绑定 `{}` 重复",
+                        b.trigger.display_label(),
+                        b.id
+                    ),
+                ));
+            }
+        }
+    }
+    out
 }
 
 impl Profile {
@@ -897,56 +996,169 @@ impl Profile {
                 "方案 id 与名称不能为空",
             ));
         }
-        if self.bindings.len() > MAX_BINDINGS_PER_PROFILE {
+        out.extend(self.auto_switch_rule.validate());
+        out.extend(validate_binding_scope(&self.name, "方案", &self.bindings));
+
+        // ===== 阶段 4：临时层校验 =====
+        if self.layers.len() > MAX_LAYERS_PER_PROFILE {
             out.push(Diagnostic::error(
-                codes::BINDING_LIMIT_EXCEEDED,
+                codes::CONFIG_SCHEMA_INVALID,
                 format!(
-                    "方案 `{}` 绑定数 {} 超过上限 {MAX_BINDINGS_PER_PROFILE}",
+                    "方案 `{}` 临时层数 {} 超过上限 {MAX_LAYERS_PER_PROFILE}",
                     self.name,
-                    self.bindings.len()
+                    self.layers.len()
                 ),
             ));
         }
-        out.extend(self.auto_switch_rule.validate());
-        let mut seen: HashSet<TriggerEquivalenceKey> = HashSet::new();
-        for b in &self.bindings {
-            out.extend(b.validate());
-            if let Some(k) = b.trigger.equivalence_key() {
-                if !seen.insert(k) {
+        let base_trigger_keys: HashSet<TriggerEquivalenceKey> = self
+            .bindings
+            .iter()
+            .filter_map(|b| b.trigger.equivalence_key())
+            .collect();
+        let mut all_layer_binding_keys: HashSet<TriggerEquivalenceKey> = HashSet::new();
+        let mut layer_ids: HashSet<String> = HashSet::new();
+        let mut layer_hold_keys: Vec<(String, TriggerEquivalenceKey)> = Vec::new();
+        for (idx, layer) in self.layers.iter().enumerate() {
+            if layer.id.trim().is_empty() {
+                out.push(Diagnostic::error(
+                    codes::CONFIG_SCHEMA_INVALID,
+                    format!("方案 `{}` 第 {} 个临时层 id 不能为空", self.name, idx + 1),
+                ));
+            } else if !layer_ids.insert(layer.id.clone()) {
+                out.push(Diagnostic::error(
+                    codes::CONFIG_SCHEMA_INVALID,
+                    format!("方案 `{}` 临时层 id 重复：{}", self.name, layer.id),
+                ));
+            }
+            let layer_name = layer.name.trim();
+            if layer_name.is_empty() {
+                out.push(Diagnostic::error(
+                    codes::CONFIG_SCHEMA_INVALID,
+                    format!("方案 `{}` 第 {} 个临时层名称不能为空", self.name, idx + 1),
+                ));
+            } else if layer_name.chars().count() > MAX_LAYER_NAME_CHARS {
+                out.push(Diagnostic::error(
+                    codes::CONFIG_SCHEMA_INVALID,
+                    format!(
+                        "方案 `{}` 临时层名称长度超过 {MAX_LAYER_NAME_CHARS} 字符",
+                        self.name
+                    ),
+                ));
+            }
+            match layer.hold_mouse_button() {
+                Some(button) => {
+                    let key = TriggerEquivalenceKey::Mouse(button);
+                    layer_hold_keys.push((layer.id.clone(), key));
+                }
+                None => {
                     out.push(Diagnostic::error(
-                        codes::BINDING_TRIGGER_CONFLICT,
+                        codes::CONFIG_SCHEMA_INVALID,
                         format!(
-                            "方案 `{}` 中触发器 `{}` 与绑定 `{}` 重复",
-                            self.name,
-                            b.trigger.display_label(),
-                            b.id
+                            "方案 `{}` 临时层 `{}` 的 holdTrigger 仅允许鼠标中键/X1/X2（禁止左/右键与键盘组合）",
+                            self.name, layer.name
                         ),
                     ));
                 }
+            }
+            out.extend(validate_binding_scope(
+                &self.name,
+                &format!("临时层「{}」", layer.name),
+                &layer.bindings,
+            ));
+            for b in &layer.bindings {
+                if let Some(k) = b.trigger.equivalence_key() {
+                    all_layer_binding_keys.insert(k);
+                }
+            }
+        }
+        // 层触发键不得出现在基础绑定、任意层内绑定或其他层的触发键中（避免歧义）。
+        let mut seen_hold: HashSet<TriggerEquivalenceKey> = HashSet::new();
+        for (layer_id, key) in &layer_hold_keys {
+            if !seen_hold.insert(*key) {
+                out.push(Diagnostic::error(
+                    codes::BINDING_TRIGGER_CONFLICT,
+                    format!(
+                        "方案 `{}` 多个临时层使用了相同的层触发键 `{}`",
+                        self.name,
+                        key.display_label()
+                    ),
+                ));
+            }
+            if base_trigger_keys.contains(key) {
+                out.push(Diagnostic::error(
+                    codes::BINDING_TRIGGER_CONFLICT,
+                    format!(
+                        "方案 `{}` 临时层 `{layer_id}` 的层触发键 `{}` 与基础绑定触发器冲突",
+                        self.name,
+                        key.display_label()
+                    ),
+                ));
+            }
+            if all_layer_binding_keys.contains(key) {
+                out.push(Diagnostic::error(
+                    codes::BINDING_TRIGGER_CONFLICT,
+                    format!(
+                        "方案 `{}` 临时层 `{layer_id}` 的层触发键 `{}` 不得同时作为任意层的绑定触发器",
+                        self.name,
+                        key.display_label()
+                    ),
+                ));
             }
         }
         out
     }
 
-    /// 深拷贝绑定并重新生成绑定 ID；不复制宏本体（仍引用同一批 macroId）。
+    /// 深拷贝绑定/层并重新生成 ID；不复制宏本体（仍引用同一批 macroId）。
+    #[allow(clippy::too_many_arguments)]
     pub fn duplicated(
         &self,
         new_id: String,
         new_name: String,
         new_binding_ids: Vec<String>,
+        new_layer_ids: Vec<String>,
         now_iso: &str,
         order: i32,
     ) -> Self {
+        let mut binding_cursor = 0usize;
+        let mut next_binding_id = |src: &Binding| -> String {
+            let id = new_binding_ids
+                .get(binding_cursor)
+                .cloned()
+                .unwrap_or_else(|| src.id.clone());
+            binding_cursor += 1;
+            id
+        };
         let bindings: Vec<Binding> = self
             .bindings
             .iter()
-            .enumerate()
-            .map(|(i, b)| {
+            .map(|b| {
                 let mut cloned = b.clone();
-                if let Some(id) = new_binding_ids.get(i) {
-                    cloned.id = id.clone();
-                }
+                cloned.id = next_binding_id(b);
                 cloned
+            })
+            .collect();
+        let layers: Vec<ProfileLayer> = self
+            .layers
+            .iter()
+            .enumerate()
+            .map(|(i, layer)| ProfileLayer {
+                id: new_layer_ids
+                    .get(i)
+                    .cloned()
+                    .unwrap_or_else(|| layer.id.clone()),
+                name: layer.name.clone(),
+                hold_trigger: layer.hold_trigger.clone(),
+                bindings: layer
+                    .bindings
+                    .iter()
+                    .map(|b| {
+                        let mut cloned = b.clone();
+                        cloned.id = next_binding_id(b);
+                        cloned
+                    })
+                    .collect(),
+                created_at: now_iso.to_string(),
+                updated_at: now_iso.to_string(),
             })
             .collect();
         Self {
@@ -958,6 +1170,7 @@ impl Profile {
             created_at: now_iso.to_string(),
             updated_at: now_iso.to_string(),
             auto_switch_rule: self.auto_switch_rule.clone(),
+            layers,
         }
     }
 }
@@ -1027,6 +1240,7 @@ impl AppConfig {
             created_at: now_iso.to_string(),
             updated_at: now_iso.to_string(),
             auto_switch_rule: ProfileAutoSwitchRule::default(),
+            layers: Vec::new(),
         };
         Self {
             schema_version: crate::CONFIG_SCHEMA_VERSION,
@@ -1161,6 +1375,17 @@ impl AppConfig {
                     });
                 }
             }
+            for layer in &p.layers {
+                for b in &layer.bindings {
+                    if b.required_macro_ids().contains(&macro_id) {
+                        refs.push(MacroReference {
+                            profile_id: p.id.clone(),
+                            profile_name: format!("{} · {}", p.name, layer.name),
+                            binding_id: b.id.clone(),
+                        });
+                    }
+                }
+            }
         }
         refs
     }
@@ -1179,15 +1404,28 @@ impl AppConfig {
                     }
                 }
             }
+            for layer in &p.layers {
+                for b in &layer.bindings {
+                    for mid in b.required_macro_ids() {
+                        if !self.macros.contains_key(mid) {
+                            out.push(DanglingReference {
+                                profile_id: p.id.clone(),
+                                binding_id: b.id.clone(),
+                                macro_id: mid.to_string(),
+                            });
+                        }
+                    }
+                }
+            }
         }
         out
     }
 
-    /// 删除绑定中所有引用 `macro_id` 的绑定或移除成对分支（供 `delete_macro(unbindReferences=true)` 使用）。
+    /// 删除绑定中所有引用 `macro_id` 的绑定或移除成对分支（含临时层，供 `delete_macro(unbindReferences=true)` 使用）。
     pub fn remove_macro_references(&mut self, macro_id: &str) {
-        for p in &mut self.profiles {
-            let mut kept = Vec::with_capacity(p.bindings.len());
-            for mut b in p.bindings.drain(..) {
+        fn clean_bindings(bindings: Vec<Binding>, macro_id: &str) -> Vec<Binding> {
+            let mut kept = Vec::with_capacity(bindings.len());
+            for mut b in bindings {
                 let mut drop_binding = false;
                 if b.macro_id.as_deref() == Some(macro_id) {
                     drop_binding = true;
@@ -1208,7 +1446,15 @@ impl AppConfig {
                     kept.push(b);
                 }
             }
-            p.bindings = kept;
+            kept
+        }
+        for p in &mut self.profiles {
+            let base = std::mem::take(&mut p.bindings);
+            p.bindings = clean_bindings(base, macro_id);
+            for layer in &mut p.layers {
+                let lb = std::mem::take(&mut layer.bindings);
+                layer.bindings = clean_bindings(lb, macro_id);
+            }
         }
     }
 }
@@ -1485,5 +1731,265 @@ mod tests {
         assert!(b.validate().is_empty());
         b.on_press_macro_id = Some("bad".into());
         assert_eq!(b.validate().len(), 1);
+    }
+
+    fn layer_binding(id: &str, trigger: TriggerSpec) -> Binding {
+        let mut b = Binding::new(id, trigger, PlaybackMode::OnPress);
+        b.macro_id = Some("m1".into());
+        b
+    }
+
+    fn sample_layer(
+        id: &str,
+        name: &str,
+        button: PhysicalMouseButton,
+        bindings: Vec<Binding>,
+    ) -> ProfileLayer {
+        ProfileLayer {
+            id: id.to_string(),
+            name: name.to_string(),
+            hold_trigger: TriggerSpec::mouse(button),
+            bindings,
+            created_at: "2026-12-30T00:00:00Z".to_string(),
+            updated_at: "2026-12-30T00:00:00Z".to_string(),
+        }
+    }
+
+    #[test]
+    fn profile_layers_validation_and_legacy_compat() {
+        // 旧 JSON 缺少 layers 字段时按空列表加载，并序列化往返保持空层
+        let legacy = json!({
+            "id": "p-old",
+            "name": "旧方案",
+            "notes": "",
+            "order": 0,
+            "bindings": [],
+            "createdAt": "2026-12-29T00:00:00Z",
+            "updatedAt": "2026-12-29T00:00:00Z"
+        });
+        let mut p: Profile = serde_json::from_value(legacy).unwrap();
+        assert!(p.layers.is_empty());
+        assert!(p.validate().is_empty());
+        let v = serde_json::to_value(&p).unwrap();
+        assert_eq!(v["layers"], json!([]));
+        let round: Profile = serde_json::from_value(v).unwrap();
+        assert!(round.layers.is_empty());
+
+        // 合法层配置：层触发 X1，层内 Middle 覆盖，基础 X2
+        p.bindings = vec![layer_binding(
+            "b-base",
+            TriggerSpec::mouse(PhysicalMouseButton::X2),
+        )];
+        p.layers = vec![sample_layer(
+            "l1",
+            "Fn 层",
+            PhysicalMouseButton::X1,
+            vec![layer_binding(
+                "b-l1",
+                TriggerSpec::mouse(PhysicalMouseButton::Middle),
+            )],
+        )];
+        assert!(p.validate().is_empty(), "{:?}", p.validate());
+        let v = serde_json::to_value(&p).unwrap();
+        let round: Profile = serde_json::from_value(v).unwrap();
+        assert_eq!(round.layers.len(), 1);
+        assert_eq!(round.layers[0].bindings[0].id, "b-l1");
+        assert_eq!(
+            round.layers[0].hold_trigger,
+            TriggerSpec::mouse(PhysicalMouseButton::X1)
+        );
+
+        // 非法层触发键：左键/右键/键盘组合
+        for bad in [
+            TriggerSpec::mouse(PhysicalMouseButton::Left),
+            TriggerSpec::mouse(PhysicalMouseButton::Right),
+            TriggerSpec::KeyboardHotkey {
+                ctrl: true,
+                alt: false,
+                shift: false,
+                win: false,
+                key: KeyRef::named("F8"),
+            },
+        ] {
+            let mut bad_p = p.clone();
+            bad_p.layers[0].hold_trigger = bad;
+            assert!(bad_p
+                .validate()
+                .iter()
+                .any(|d| d.code == codes::CONFIG_SCHEMA_INVALID && d.is_error()));
+        }
+
+        // 层触发键与基础绑定冲突
+        let mut c1 = p.clone();
+        c1.bindings.push(layer_binding(
+            "b-x1",
+            TriggerSpec::mouse(PhysicalMouseButton::X1),
+        ));
+        assert!(c1
+            .validate()
+            .iter()
+            .any(|d| d.code == codes::BINDING_TRIGGER_CONFLICT));
+
+        // 两个层使用相同层触发键
+        let mut c2 = p.clone();
+        c2.layers.push(sample_layer(
+            "l2",
+            "第二层",
+            PhysicalMouseButton::X1,
+            Vec::new(),
+        ));
+        assert!(c2
+            .validate()
+            .iter()
+            .any(|d| d.code == codes::BINDING_TRIGGER_CONFLICT));
+
+        // 层内绑定使用层触发键（任意层）
+        let mut c3 = p.clone();
+        c3.layers[0].bindings.push(layer_binding(
+            "b-bad",
+            TriggerSpec::mouse(PhysicalMouseButton::X1),
+        ));
+        assert!(c3
+            .validate()
+            .iter()
+            .any(|d| d.code == codes::BINDING_TRIGGER_CONFLICT));
+
+        // 层内绑定触发器重复
+        let mut c4 = p.clone();
+        c4.layers[0].bindings.push(layer_binding(
+            "b-dup",
+            TriggerSpec::mouse(PhysicalMouseButton::Middle),
+        ));
+        assert!(c4
+            .validate()
+            .iter()
+            .any(|d| d.code == codes::BINDING_TRIGGER_CONFLICT));
+
+        // 层名空/超长/层 id 重复
+        let mut c5 = p.clone();
+        c5.layers[0].name = "  ".into();
+        assert!(c5
+            .validate()
+            .iter()
+            .any(|d| d.code == codes::CONFIG_SCHEMA_INVALID));
+        let mut c6 = p.clone();
+        c6.layers[0].name = "名".repeat(MAX_LAYER_NAME_CHARS + 1);
+        assert!(c6
+            .validate()
+            .iter()
+            .any(|d| d.code == codes::CONFIG_SCHEMA_INVALID));
+        let mut c7 = p.clone();
+        c7.layers.push(sample_layer(
+            "l1",
+            "重复 id",
+            PhysicalMouseButton::X2,
+            Vec::new(),
+        ));
+        assert!(c7
+            .validate()
+            .iter()
+            .any(|d| d.code == codes::CONFIG_SCHEMA_INVALID));
+
+        // 层内绑定自身校验沿用基础规则（成对模式两支全空非法）
+        let mut c8 = p.clone();
+        let mut bad_pair = Binding::new(
+            "b-pair",
+            TriggerSpec::mouse(PhysicalMouseButton::Middle),
+            PlaybackMode::PressReleasePair,
+        );
+        bad_pair.on_press_macro_id = None;
+        bad_pair.on_release_macro_id = None;
+        c8.layers[0].bindings = vec![bad_pair];
+        assert!(c8
+            .validate()
+            .iter()
+            .any(|d| d.code == codes::CONFIG_SCHEMA_INVALID));
+
+        // 层数超过上限
+        let mut c9 = p.clone();
+        for i in 0..MAX_LAYERS_PER_PROFILE {
+            c9.layers.push(sample_layer(
+                &format!("lx-{i}"),
+                &format!("层{i}"),
+                PhysicalMouseButton::Middle,
+                Vec::new(),
+            ));
+        }
+        assert!(c9
+            .validate()
+            .iter()
+            .any(|d| d.code == codes::CONFIG_SCHEMA_INVALID && d.message.contains("超过上限")));
+    }
+
+    #[test]
+    fn profile_layer_duplicate_and_macro_reference_cleanup() {
+        let mut cfg = AppConfig::new_default("2026-12-29T00:00:00Z", "p-default");
+        cfg.profiles[0].bindings = vec![layer_binding(
+            "b-base",
+            TriggerSpec::mouse(PhysicalMouseButton::X2),
+        )];
+        cfg.profiles[0].layers = vec![sample_layer(
+            "l1",
+            "Fn 层",
+            PhysicalMouseButton::X1,
+            vec![layer_binding(
+                "b-layer",
+                TriggerSpec::mouse(PhysicalMouseButton::Middle),
+            )],
+        )];
+        // 层内绑定宏引用计入悬空引用与引用列表
+        let dangling = cfg.dangling_references();
+        assert_eq!(dangling.len(), 2);
+        let refs = cfg.macro_references("m1");
+        assert_eq!(refs.len(), 2);
+        assert!(refs
+            .iter()
+            .any(|r| r.binding_id == "b-layer" && r.profile_name.contains("Fn 层")));
+
+        // 删除宏引用会清理层内绑定但保留层本体
+        cfg.remove_macro_references("m1");
+        assert!(cfg.profiles[0].bindings.is_empty());
+        assert_eq!(cfg.profiles[0].layers.len(), 1);
+        assert!(cfg.profiles[0].layers[0].bindings.is_empty());
+
+        // 复制方案重新生成层 id 与层内绑定 id（仍共享宏引用）
+        let src = Profile {
+            id: "p-src".into(),
+            name: "源".into(),
+            notes: String::new(),
+            order: 0,
+            bindings: vec![layer_binding(
+                "b-base",
+                TriggerSpec::mouse(PhysicalMouseButton::X2),
+            )],
+            created_at: String::new(),
+            updated_at: String::new(),
+            auto_switch_rule: ProfileAutoSwitchRule::default(),
+            layers: vec![sample_layer(
+                "l-src",
+                "Fn 层",
+                PhysicalMouseButton::X1,
+                vec![layer_binding(
+                    "b-layer",
+                    TriggerSpec::mouse(PhysicalMouseButton::Middle),
+                )],
+            )],
+        };
+        let dup = src.duplicated(
+            "p-new".into(),
+            "副本".into(),
+            vec!["b-new-base".into(), "b-new-layer".into()],
+            vec!["l-new".into()],
+            "2026-12-30T00:00:00Z",
+            1,
+        );
+        assert_eq!(dup.bindings[0].id, "b-new-base");
+        assert_eq!(dup.layers[0].id, "l-new");
+        assert_eq!(dup.layers[0].bindings[0].id, "b-new-layer");
+        assert_eq!(dup.layers[0].bindings[0].macro_id.as_deref(), Some("m1"));
+        assert_eq!(
+            dup.layers[0].hold_trigger,
+            TriggerSpec::mouse(PhysicalMouseButton::X1)
+        );
     }
 }

@@ -11,7 +11,7 @@ use core_types::{
     AdapterInfo, ApiError, AppSettings, AutoSwitchStatusDto, Binding, DetectionDto, DryRunTraceDto,
     EngineStatusDto, ExportXmbcDto, ImportPreviewDto, ImportResolutionDto, LogEntryDto,
     MacroDetailDto, MacroSummaryDto, Profile, ProfileAutoSwitchRule, ProfilesStateDto,
-    RunningTaskDto, SaveCandidateRequest, SaveCandidatesRequest, TestSessionDto,
+    RunningTaskDto, SaveCandidateRequest, SaveCandidatesRequest, TestSessionDto, TriggerSpec,
 };
 use tauri::{AppHandle, State};
 
@@ -193,9 +193,10 @@ pub async fn upsert_binding(
     s: ServiceState<'_>,
     profile_id: String,
     binding: Binding,
+    layer_id: Option<String>,
 ) -> Result<Profile, ApiError> {
     let svc = s.inner().clone();
-    blocking(move || svc.upsert_binding(profile_id, binding)).await
+    blocking(move || svc.upsert_binding_scoped(profile_id, layer_id, binding)).await
 }
 
 #[tauri::command]
@@ -203,9 +204,43 @@ pub async fn remove_binding(
     s: ServiceState<'_>,
     profile_id: String,
     binding_id: String,
+    layer_id: Option<String>,
 ) -> Result<Profile, ApiError> {
     let svc = s.inner().clone();
-    blocking(move || svc.remove_binding(profile_id, binding_id)).await
+    blocking(move || svc.remove_binding_scoped(profile_id, layer_id, binding_id)).await
+}
+
+#[tauri::command]
+pub async fn create_profile_layer(
+    s: ServiceState<'_>,
+    profile_id: String,
+    name: String,
+    hold_trigger: TriggerSpec,
+) -> Result<Profile, ApiError> {
+    let svc = s.inner().clone();
+    blocking(move || svc.create_profile_layer(profile_id, name, hold_trigger)).await
+}
+
+#[tauri::command]
+pub async fn update_profile_layer(
+    s: ServiceState<'_>,
+    profile_id: String,
+    layer_id: String,
+    name: String,
+    hold_trigger: TriggerSpec,
+) -> Result<Profile, ApiError> {
+    let svc = s.inner().clone();
+    blocking(move || svc.update_profile_layer(profile_id, layer_id, name, hold_trigger)).await
+}
+
+#[tauri::command]
+pub async fn delete_profile_layer(
+    s: ServiceState<'_>,
+    profile_id: String,
+    layer_id: String,
+) -> Result<Profile, ApiError> {
+    let svc = s.inner().clone();
+    blocking(move || svc.delete_profile_layer(profile_id, layer_id)).await
 }
 
 #[tauri::command]
@@ -524,6 +559,9 @@ pub fn registered_command_names_in_source_order() -> Vec<&'static str> {
         "reorder_profiles",
         "upsert_binding",
         "remove_binding",
+        "create_profile_layer",
+        "update_profile_layer",
+        "delete_profile_layer",
         "switch_profile",
         "switch_profile_relative",
         "set_master_enabled",
@@ -565,7 +603,7 @@ mod tests {
     #[test]
     fn all_command_names_match_core_ipc_contract_exactly() {
         let ours = super::registered_command_names_in_source_order();
-        assert_eq!(ours.len(), 53);
+        assert_eq!(ours.len(), 56);
         let mut a = ours.clone();
         let mut b: Vec<&'static str> = core_types::ipc::ALL_COMMAND_NAMES.to_vec();
         a.sort_unstable();

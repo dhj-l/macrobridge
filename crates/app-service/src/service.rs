@@ -10,7 +10,7 @@ use std::sync::{mpsc, Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use arc_swap::ArcSwap;
-use core_types::config::MAX_NAME_CHARS;
+use core_types::config::{TriggerEquivalenceKey, MAX_NAME_CHARS};
 use core_types::dto::{ParseOptionsDto, ParseOutcomeDto, SourceInputDto};
 use core_types::encoding::{check_source_text_size, decode_source_bytes};
 use core_types::error_codes as codes;
@@ -24,12 +24,13 @@ use core_types::{
     HookEventKind, HookStatus, HotkeySettings, ImportPreviewDto, ImportResolutionDto, InputSink,
     IrNode, IrProgram, KeyRef, LogEntryDto, MacroDefaults, MacroDefinition, MacroDetailDto,
     MacroMouseButton, MacroSourceAdapter, MacroSourceKind, MacroSummaryDto, OriginMetadata,
-    ParseOptions, PhysicalMouseButton, Profile, ProfileAutoSwitchRule, ProfileSwitchSource,
-    ProfilesStateDto, ProgramValidator, RecordingOptionsDto, RecordingStateDto,
-    RecordingSummaryDto, RunningTaskDto, RuntimeRoutingTable, SaveCandidateRequest,
-    SaveCandidatesRequest, SelfTestEvent, SelfTestEventKind, SourceInput, TestSessionDto,
-    TestSessionStatus, TriggerSpec, XmbcConfigCommitResultDto, XmbcConfigPreviewDto,
-    MAX_BINDINGS_PER_PROFILE, MAX_MACROS, MAX_PROFILES,
+    ParseOptions, PhysicalMouseButton, Profile, ProfileAutoSwitchRule, ProfileLayer,
+    ProfileSwitchSource, ProfilesStateDto, ProgramValidator, RecordingOptionsDto,
+    RecordingStateDto, RecordingSummaryDto, RunningTaskDto, RuntimeRoutingTable,
+    SaveCandidateRequest, SaveCandidatesRequest, SelfTestEvent, SelfTestEventKind, SourceInput,
+    TestSessionDto, TestSessionStatus, TriggerSpec, XmbcConfigCommitResultDto,
+    XmbcConfigPreviewDto, MAX_BINDINGS_PER_PROFILE, MAX_LAYERS_PER_PROFILE, MAX_LAYER_NAME_CHARS,
+    MAX_MACROS, MAX_PROFILES,
 };
 use crossbeam_channel::{Receiver, Sender};
 use engine::EngineCore;
@@ -309,6 +310,69 @@ fn err_invalid(msg: impl Into<String>) -> ApiError {
     ApiError::new(codes::CONFIG_SCHEMA_INVALID, msg)
 }
 
+fn validate_layer_name(name: &str) -> Result<String, ApiError> {
+    let trimmed = name.trim();
+    if trimmed.is_empty() {
+        return Err(err_invalid("临时层名称不能为空"));
+    }
+    if trimmed.chars().count() > MAX_LAYER_NAME_CHARS {
+        return Err(err_invalid(format!(
+            "临时层名称长度不能超过 {MAX_LAYER_NAME_CHARS} 个字符"
+        )));
+    }
+    Ok(trimmed.to_string())
+}
+
+fn validate_layer_hold_trigger(trigger: &TriggerSpec) -> Result<PhysicalMouseButton, ApiError> {
+    match trigger {
+        TriggerSpec::MouseButton { button }
+            if matches!(
+                button,
+                PhysicalMouseButton::Middle | PhysicalMouseButton::X1 | PhysicalMouseButton::X2
+            ) =>
+        {
+            Ok(*button)
+        }
+        _ => Err(err_invalid(
+            "临时层触发键仅允许鼠标中键/X1/X2（禁止左键、右键与键盘组合）",
+        )),
+    }
+}
+
+/// 层触发键冲突检查：不得与基础绑定、其他层触发键或任意层内绑定使用同一触发器。
+fn layer_hold_trigger_conflict(
+    profile: &Profile,
+    exclude_layer_id: Option<&str>,
+    button: PhysicalMouseButton,
+) -> Option<String> {
+    let key = TriggerEquivalenceKey::Mouse(button);
+    if profile
+        .bindings
+        .iter()
+        .any(|b| b.trigger.equivalence_key() == Some(key))
+    {
+        return Some("该鼠标键已被基础绑定占用".to_string());
+    }
+    for layer in &profile.layers {
+        if Some(layer.id.as_str()) == exclude_layer_id {
+            continue;
+        }
+        if layer.hold_trigger.equivalence_key() == Some(key) {
+            return Some(format!("该鼠标键已被临时层「{}」用作层触发键", layer.name));
+        }
+    }
+    for layer in &profile.layers {
+        if layer
+            .bindings
+            .iter()
+            .any(|b| b.trigger.equivalence_key() == Some(key))
+        {
+            return Some(format!("该鼠标键已被临时层「{}」的绑定占用", layer.name));
+        }
+    }
+    None
+}
+
 fn filter_error_diags(diags: Vec<Diagnostic>) -> Vec<Diagnostic> {
     diags.into_iter().filter(Diagnostic::is_error).collect()
 }
@@ -455,6 +519,8 @@ impl AppService {
             today_trigger_count: 0,
             rate_limited_count: 0,
             self_injected_filtered_count: 0,
+            active_layer_id: None,
+            active_layer_name: None,
         };
         let is_admin = win_platform::permissions::is_elevated();
         let ui_access = options
@@ -1500,9 +1566,15 @@ impl AppService {
                 let new_bids: Vec<String> = src
                     .bindings
                     .iter()
+                    .chain(src.layers.iter().flat_map(|l| l.bindings.iter()))
                     .map(|_| profile_store::new_entity_id())
                     .collect();
-                src.duplicated(new_id, final_name, new_bids, &now, max_order + 1)
+                let new_lids: Vec<String> = src
+                    .layers
+                    .iter()
+                    .map(|_| profile_store::new_entity_id())
+                    .collect();
+                src.duplicated(new_id, final_name, new_bids, new_lids, &now, max_order + 1)
             } else {
                 Profile {
                     id: new_id,
@@ -1513,6 +1585,7 @@ impl AppService {
                     created_at: now.clone(),
                     updated_at: now,
                     auto_switch_rule: core_types::ProfileAutoSwitchRule::default(),
+                    layers: Vec::new(),
                 }
             };
             draft.profiles.push(profile.clone());
@@ -1654,6 +1727,16 @@ impl AppService {
         profile_id: String,
         binding: Binding,
     ) -> Result<Profile, ApiError> {
+        self.upsert_binding_scoped(profile_id, None, binding)
+    }
+
+    /// 阶段 4：绑定写入支持可选临时层作用域（`layer_id = None` 表示基础层绑定）。
+    pub fn upsert_binding_scoped(
+        &self,
+        profile_id: String,
+        layer_id: Option<String>,
+        binding: Binding,
+    ) -> Result<Profile, ApiError> {
         let b_errs = filter_error_diags(binding.validate());
         if !b_errs.is_empty() {
             return Err(ApiError::from_diagnostics(b_errs));
@@ -1693,37 +1776,57 @@ impl AppService {
                         format!("方案 `{profile_id}` 不存在"),
                     )
                 })?;
+            let profile_name = p.name.clone();
+            let layer_idx = match layer_id.as_deref() {
+                Some(lid) => Some(p.layers.iter().position(|l| l.id == lid).ok_or_else(|| {
+                    ApiError::new(
+                        codes::LAYER_NOT_FOUND,
+                        format!("方案 `{profile_name}` 中临时层 `{lid}` 不存在"),
+                    )
+                })?),
+                None => None,
+            };
+            let (scope_label, bindings) = match layer_idx {
+                Some(idx) => {
+                    let layer = &mut p.layers[idx];
+                    (
+                        format!("方案 `{profile_name}` 临时层「{}」", layer.name),
+                        &mut layer.bindings,
+                    )
+                }
+                None => (format!("方案 `{profile_name}`"), &mut p.bindings),
+            };
             let key = binding.trigger.equivalence_key();
             if let Some(key) = key {
-                if p.bindings
+                if bindings
                     .iter()
                     .any(|b| b.id != binding.id && b.trigger.equivalence_key() == Some(key))
                 {
                     return Err(ApiError::new(
                         codes::BINDING_TRIGGER_CONFLICT,
                         format!(
-                            "方案 `{}` 中触发器 `{}` 已被其他绑定占用",
-                            p.name,
+                            "{scope_label} 中触发器 `{}` 已被其他绑定占用",
                             binding.trigger.display_label()
                         ),
                     ));
                 }
             }
-            if let Some(existing) = p.bindings.iter_mut().find(|b| b.id == binding.id) {
+            if let Some(existing) = bindings.iter_mut().find(|b| b.id == binding.id) {
                 *existing = binding.clone();
             } else {
-                if p.bindings.len() >= MAX_BINDINGS_PER_PROFILE {
+                if bindings.len() >= MAX_BINDINGS_PER_PROFILE {
                     return Err(ApiError::new(
                         codes::BINDING_LIMIT_EXCEEDED,
-                        format!(
-                            "方案 `{}` 绑定数已达上限 {MAX_BINDINGS_PER_PROFILE}",
-                            p.name
-                        ),
+                        format!("{scope_label} 绑定数已达上限 {MAX_BINDINGS_PER_PROFILE}"),
                     ));
                 }
-                p.bindings.push(binding.clone());
+                bindings.push(binding.clone());
             }
-            p.updated_at = now_iso8601();
+            let now = now_iso8601();
+            if let Some(idx) = layer_idx {
+                p.layers[idx].updated_at = now.clone();
+            }
+            p.updated_at = now;
             Ok(p.clone())
         })?;
         self.reload_engine_routing(&committed)?;
@@ -1737,6 +1840,16 @@ impl AppService {
         profile_id: String,
         binding_id: String,
     ) -> Result<Profile, ApiError> {
+        self.remove_binding_scoped(profile_id, None, binding_id)
+    }
+
+    /// 阶段 4：删除绑定支持可选临时层作用域（`layer_id = None` 表示基础层绑定）。
+    pub fn remove_binding_scoped(
+        &self,
+        profile_id: String,
+        layer_id: Option<String>,
+        binding_id: String,
+    ) -> Result<Profile, ApiError> {
         let (updated, committed) = self.mutate_config(|draft| {
             let p = draft
                 .profiles
@@ -1748,13 +1861,190 @@ impl AppService {
                         format!("方案 `{profile_id}` 不存在"),
                     )
                 })?;
-            if !p.bindings.iter().any(|b| b.id == binding_id) {
+            let profile_name = p.name.clone();
+            let layer_idx = match layer_id.as_deref() {
+                Some(lid) => Some(p.layers.iter().position(|l| l.id == lid).ok_or_else(|| {
+                    ApiError::new(
+                        codes::LAYER_NOT_FOUND,
+                        format!("方案 `{profile_name}` 中临时层 `{lid}` 不存在"),
+                    )
+                })?),
+                None => None,
+            };
+            let (scope_label, bindings) = match layer_idx {
+                Some(idx) => {
+                    let layer = &mut p.layers[idx];
+                    (
+                        format!("方案 `{profile_name}` 临时层「{}」", layer.name),
+                        &mut layer.bindings,
+                    )
+                }
+                None => (format!("方案 `{profile_name}`"), &mut p.bindings),
+            };
+            if !bindings.iter().any(|b| b.id == binding_id) {
                 return Err(ApiError::new(
                     codes::BINDING_NOT_FOUND,
-                    format!("方案 `{profile_id}` 中绑定 `{binding_id}` 不存在"),
+                    format!("{scope_label} 中绑定 `{binding_id}` 不存在"),
                 ));
             }
-            p.bindings.retain(|b| b.id != binding_id);
+            bindings.retain(|b| b.id != binding_id);
+            let now = now_iso8601();
+            if let Some(idx) = layer_idx {
+                p.layers[idx].updated_at = now.clone();
+            }
+            p.updated_at = now;
+            Ok(p.clone())
+        })?;
+        self.reload_engine_routing(&committed)?;
+        self.clear_hook_suppression();
+        self.runtime_manager.sync_active_profile();
+        Ok(updated)
+    }
+
+    // ===== 阶段 4：按住临时层（Fn 层）CRUD =====
+
+    pub fn create_profile_layer(
+        &self,
+        profile_id: String,
+        name: String,
+        hold_trigger: TriggerSpec,
+    ) -> Result<Profile, ApiError> {
+        let layer_name = validate_layer_name(&name)?;
+        let button = validate_layer_hold_trigger(&hold_trigger)?;
+        let (updated, committed) = self.mutate_config(|draft| {
+            let p = draft
+                .profiles
+                .iter_mut()
+                .find(|p| p.id == profile_id)
+                .ok_or_else(|| {
+                    ApiError::new(
+                        codes::PROFILE_NOT_FOUND,
+                        format!("方案 `{profile_id}` 不存在"),
+                    )
+                })?;
+            if p.layers.len() >= MAX_LAYERS_PER_PROFILE {
+                return Err(err_invalid(format!(
+                    "方案 `{}` 临时层数量已达上限 {MAX_LAYERS_PER_PROFILE}",
+                    p.name
+                )));
+            }
+            if p.layers.iter().any(|l| l.name.trim() == layer_name) {
+                return Err(err_invalid(format!(
+                    "方案 `{}` 已存在同名临时层「{layer_name}」",
+                    p.name
+                )));
+            }
+            if let Some(reason) = layer_hold_trigger_conflict(p, None, button) {
+                return Err(ApiError::new(
+                    codes::BINDING_TRIGGER_CONFLICT,
+                    format!("层触发键不可用：{reason}"),
+                ));
+            }
+            let now = now_iso8601();
+            p.layers.push(ProfileLayer {
+                id: profile_store::new_entity_id(),
+                name: layer_name,
+                hold_trigger,
+                bindings: Vec::new(),
+                created_at: now.clone(),
+                updated_at: now.clone(),
+            });
+            p.updated_at = now;
+            Ok(p.clone())
+        })?;
+        self.reload_engine_routing(&committed)?;
+        self.clear_hook_suppression();
+        self.runtime_manager.sync_active_profile();
+        Ok(updated)
+    }
+
+    pub fn update_profile_layer(
+        &self,
+        profile_id: String,
+        layer_id: String,
+        name: String,
+        hold_trigger: TriggerSpec,
+    ) -> Result<Profile, ApiError> {
+        let layer_name = validate_layer_name(&name)?;
+        let button = validate_layer_hold_trigger(&hold_trigger)?;
+        let (updated, committed) = self.mutate_config(|draft| {
+            let p = draft
+                .profiles
+                .iter_mut()
+                .find(|p| p.id == profile_id)
+                .ok_or_else(|| {
+                    ApiError::new(
+                        codes::PROFILE_NOT_FOUND,
+                        format!("方案 `{profile_id}` 不存在"),
+                    )
+                })?;
+            let idx = p
+                .layers
+                .iter()
+                .position(|l| l.id == layer_id)
+                .ok_or_else(|| {
+                    ApiError::new(
+                        codes::LAYER_NOT_FOUND,
+                        format!("方案 `{}` 中临时层 `{layer_id}` 不存在", p.name),
+                    )
+                })?;
+            if p.layers
+                .iter()
+                .enumerate()
+                .any(|(i, l)| i != idx && l.name.trim() == layer_name)
+            {
+                return Err(err_invalid(format!(
+                    "方案 `{}` 已存在同名临时层「{layer_name}」",
+                    p.name
+                )));
+            }
+            if let Some(reason) = layer_hold_trigger_conflict(p, Some(&layer_id), button) {
+                return Err(ApiError::new(
+                    codes::BINDING_TRIGGER_CONFLICT,
+                    format!("层触发键不可用：{reason}"),
+                ));
+            }
+            let now = now_iso8601();
+            let layer = &mut p.layers[idx];
+            layer.name = layer_name;
+            layer.hold_trigger = hold_trigger;
+            layer.updated_at = now.clone();
+            p.updated_at = now;
+            Ok(p.clone())
+        })?;
+        self.reload_engine_routing(&committed)?;
+        self.clear_hook_suppression();
+        self.runtime_manager.sync_active_profile();
+        Ok(updated)
+    }
+
+    pub fn delete_profile_layer(
+        &self,
+        profile_id: String,
+        layer_id: String,
+    ) -> Result<Profile, ApiError> {
+        let (updated, committed) = self.mutate_config(|draft| {
+            let p = draft
+                .profiles
+                .iter_mut()
+                .find(|p| p.id == profile_id)
+                .ok_or_else(|| {
+                    ApiError::new(
+                        codes::PROFILE_NOT_FOUND,
+                        format!("方案 `{profile_id}` 不存在"),
+                    )
+                })?;
+            let idx = p
+                .layers
+                .iter()
+                .position(|l| l.id == layer_id)
+                .ok_or_else(|| {
+                    ApiError::new(
+                        codes::LAYER_NOT_FOUND,
+                        format!("方案 `{}` 中临时层 `{layer_id}` 不存在", p.name),
+                    )
+                })?;
+            p.layers.remove(idx);
             p.updated_at = now_iso8601();
             Ok(p.clone())
         })?;
@@ -2831,6 +3121,7 @@ impl AppService {
                         process_names: p.process_rule.clone(),
                         exclude_path_substrings: Vec::new(),
                     },
+                    layers: Vec::new(),
                 };
                 draft.profiles.push(profile);
                 imported_profile_ids.push(profile_id);

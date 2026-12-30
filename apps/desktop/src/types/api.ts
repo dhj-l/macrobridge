@@ -222,6 +222,10 @@ export interface CommandContractMap {
     args: CreateProfileArgs;
     result: Profile;
   };
+  create_profile_layer: {
+    args: CreateProfileLayerArgs;
+    result: Profile;
+  };
   delete_macro: {
     args: DeleteMacroArgs;
     result: null;
@@ -229,6 +233,10 @@ export interface CommandContractMap {
   delete_profile: {
     args: IdArgs;
     result: ProfilesStateDto;
+  };
+  delete_profile_layer: {
+    args: DeleteProfileLayerArgs;
+    result: Profile;
   };
   detect_source: {
     args: DetectSourceArgs;
@@ -398,6 +406,10 @@ export interface CommandContractMap {
     args: UpdateProfileAutoSwitchRuleArgs;
     result: Profile;
   };
+  update_profile_layer: {
+    args: UpdateProfileLayerArgs;
+    result: Profile;
+  };
   update_settings: {
     args: UpdateSettingsArgs;
     result: AppSettings;
@@ -530,6 +542,10 @@ export interface Profile {
   bindings: Binding[];
   createdAt: string;
   id: string;
+  /**
+   * 按住临时层（阶段 4 新增；缺省空列表保证旧配置兼容）。
+   */
+  layers?: ProfileLayer[];
   name: string;
   notes: string;
   order: number;
@@ -560,6 +576,25 @@ export interface Binding {
   retriggerPolicy: RetriggerPolicy;
   trigger: TriggerSpec;
 }
+/**
+ * 阶段 4：按住临时层（Fn 层）。`hold_trigger` 仅允许鼠标中键/X1/X2。
+ */
+export interface ProfileLayer {
+  bindings?: Binding[];
+  createdAt?: string;
+  holdTrigger: TriggerSpec;
+  id: string;
+  name: string;
+  updatedAt?: string;
+}
+/**
+ * 阶段 4：新建按住临时层（Fn 层）。`holdTrigger` 仅允许鼠标中键/X1/X2。
+ */
+export interface CreateProfileLayerArgs {
+  holdTrigger: TriggerSpec;
+  name: string;
+  profileId: string;
+}
 export interface DeleteMacroArgs {
   id: string;
   unbindReferences?: boolean;
@@ -578,6 +613,13 @@ export interface ProfilesStateDto {
    */
   masterEnabled: boolean;
   profiles: Profile[];
+}
+/**
+ * 阶段 4：删除按住临时层及其层内绑定。
+ */
+export interface DeleteProfileLayerArgs {
+  layerId: string;
+  profileId: string;
 }
 export interface DetectSourceArgs {
   input: SourceInput;
@@ -629,6 +671,11 @@ export interface DuplicateMacroArgs {
   newName?: string | null;
 }
 export interface EngineStatusDto {
+  /**
+   * 阶段 4：当前生效的按住临时层 id/名称（可选，无层生效时省略）。
+   */
+  activeLayerId?: string | null;
+  activeLayerName?: string | null;
   activeProfileId: string;
   activeProfileName: string;
   activeTaskCount: number;
@@ -815,6 +862,10 @@ export interface MacroSummaryDto {
 export interface RunningTaskDto {
   elapsedMs: number;
   isLiveTest: boolean;
+  /**
+   * 阶段 4：层内任务所属临时层 id（基础层任务省略）。
+   */
+  layerId?: string | null;
   macroId?: string | null;
   macroName: string;
   mode: PlaybackMode;
@@ -1007,6 +1058,10 @@ export interface RecompileMacroFromXmbcArgs {
 }
 export interface RemoveBindingArgs {
   bindingId: string;
+  /**
+   * 阶段 4：可选临时层作用域；缺省或 `null` 表示基础层绑定。
+   */
+  layerId?: string | null;
   profileId: string;
 }
 export interface RenameMacroArgs {
@@ -1117,11 +1172,24 @@ export interface UpdateProfileAutoSwitchRuleArgs {
   profileId: string;
   rule: ProfileAutoSwitchRule;
 }
+/**
+ * 阶段 4：编辑按住临时层的名称与层触发键（不改变层 id 与层内绑定）。
+ */
+export interface UpdateProfileLayerArgs {
+  holdTrigger: TriggerSpec;
+  layerId: string;
+  name: string;
+  profileId: string;
+}
 export interface UpdateSettingsArgs {
   patch: AppSettings;
 }
 export interface UpsertBindingArgs {
   binding: Binding;
+  /**
+   * 阶段 4：可选临时层作用域；缺省或 `null` 表示基础层绑定。
+   */
+  layerId?: string | null;
   profileId: string;
 }
 export interface EventContractMap {

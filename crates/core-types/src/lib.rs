@@ -50,7 +50,8 @@ pub use config::{
     unique_name, AppConfig, AppSettings, AutoSwitchSettings, Binding, DanglingReference,
     ExecutionMode, HotkeyCombo, HotkeyLookupKey, HotkeySettings, MacroDefaults, MacroDefinition,
     MacroReference, OriginMetadata, PlaybackMode, PrecisionMode, Profile, ProfileAutoSwitchRule,
-    RetriggerPolicy, TriggerSpec, MAX_AUTO_SWITCH_PATTERNS, MAX_AUTO_SWITCH_PATTERN_CHARS,
+    ProfileLayer, RetriggerPolicy, TriggerSpec, MAX_AUTO_SWITCH_PATTERNS,
+    MAX_AUTO_SWITCH_PATTERN_CHARS, MAX_LAYERS_PER_PROFILE, MAX_LAYER_NAME_CHARS,
 };
 pub use diagnostic::{
     build_source_excerpt, compute_span, Diagnostic, Severity, SourceSpan, SuggestedFix,
@@ -68,9 +69,9 @@ pub use dto::{
 pub use engine_contract::{
     EngineControlCommand, EngineHeldInputs, EngineNotification, EngineRunState, EngineRuntimeStats,
     HookEvent, HookEventKind, HookStatus, LogLevel, MacroEngine, MacroRunSummary,
-    PhysicalTriggerKey, ProfileSwitchSource, RunOutcome, RuntimeRoute, RuntimeRoutingTable,
-    TaskRunState, HOOK_FLAG_EXTENDED, HOOK_FLAG_INJECTED, HOOK_FLAG_SELF_INJECTED,
-    MACRO_ENGINE_VERSION,
+    PhysicalTriggerKey, ProfileSwitchSource, RunOutcome, RuntimeLayerRoute, RuntimeRoute,
+    RuntimeRoutingTable, TaskRunState, HOOK_FLAG_EXTENDED, HOOK_FLAG_INJECTED,
+    HOOK_FLAG_SELF_INJECTED, MACRO_ENGINE_VERSION,
 };
 pub use events::{
     EngineStatusEvent, LogsBatchEvent, ProfileChangedEvent, SelfTestEvent, SelfTestEventKind,

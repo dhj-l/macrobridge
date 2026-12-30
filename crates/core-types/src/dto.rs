@@ -305,6 +305,11 @@ pub struct EngineStatusDto {
     /// 当前是否处于手动切换后的自动切换锁定状态（阶段 1 新增可选字段，默认 false）。
     #[serde(default)]
     pub auto_switch_locked: bool,
+    /// 阶段 4：当前生效的按住临时层 id/名称（可选，无层生效时省略）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_layer_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_layer_name: Option<String>,
 }
 
 /// 按应用自动切换状态（阶段 1 V1.1-2）。
@@ -351,6 +356,8 @@ impl EngineStatusDto {
             self_injected_filtered_count: stats.self_injected_filtered_count,
             active_test_session,
             auto_switch_locked: false,
+            active_layer_id: stats.active_layer_id.clone(),
+            active_layer_name: stats.active_layer_name.clone(),
         }
     }
 }
@@ -372,6 +379,9 @@ pub struct RunningTaskDto {
     pub step_count: u64,
     pub state: TaskRunState,
     pub is_live_test: bool,
+    /// 阶段 4：层内任务所属临时层 id（基础层任务省略）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub layer_id: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
@@ -755,6 +765,7 @@ mod tests {
             created_at: "2026-12-29T00:00:00Z".into(),
             updated_at: "2026-12-29T00:00:00Z".into(),
             auto_switch_rule: crate::config::ProfileAutoSwitchRule::default(),
+            layers: Vec::new(),
         };
         let d = MacroDetailDto::from_macro(&m, std::slice::from_ref(&p));
         assert_eq!(d.reference_count, 1);

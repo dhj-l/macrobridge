@@ -8,12 +8,14 @@ import {
   NCollapseItem,
   NInput,
   NModal,
+  NRadio,
+  NRadioGroup,
   NTag,
   NTooltip,
   useDialog,
   useMessage,
 } from "naive-ui";
-import { invokeCommand, toApiError, type AutoSwitchStatusDto, type Binding, type HotkeyCombo, type PhysicalMouseButton, type Profile, type TriggerSpec } from "../api";
+import { invokeCommand, toApiError, type AutoSwitchStatusDto, type Binding, type HotkeyCombo, type PhysicalMouseButton, type Profile, type ProfileLayer, type TriggerSpec } from "../api";
 import { useEngineStore } from "../stores/engine";
 import {
   describeAutoSwitchStatus,
@@ -21,6 +23,17 @@ import {
   parseRuleListInput,
 } from "../utils/autoSwitch";
 import { triggerEquivalenceKey } from "../utils/bindingRules";
+import {
+  LAYER_HOLD_BUTTONS,
+  LAYER_HOLD_BUTTON_LABELS,
+  MAX_LAYERS_PER_PROFILE,
+  layerBindings,
+  layerHoldButton,
+  suggestLayerHoldButton,
+  validateLayerHoldTrigger,
+  validateLayerName,
+  type LayerHoldButton,
+} from "../utils/layers";
 import { attachContextMenuGuard } from "../utils/mouseIdentification";
 import {
   PLAYBACK_MODE_LABELS,
@@ -80,6 +93,8 @@ const captureHotkeyOpen = ref(false);
 const bindingEditorOpen = ref(false);
 const editingBinding = ref<Binding | null>(null);
 const presetTrigger = ref<TriggerSpec | null>(null);
+/** 阶段 4：绑定编辑弹窗当前作用域（null=基础层，非空=该临时层）。 */
+const bindingLayerScope = ref<ProfileLayer | null>(null);
 
 function macroNameById(id: string | null | undefined): string {
   if (!id) return "未分配";
@@ -469,12 +484,14 @@ async function moveViewed(delta: -1 | 1) {
 }
 
 function openSlotEditor(button: PhysicalMouseButton) {
+  bindingLayerScope.value = null;
   editingBinding.value = bindingForMouse(button);
   presetTrigger.value = { type: "mouse_button", button };
   bindingEditorOpen.value = true;
 }
 
 function openEditExisting(b: Binding) {
+  bindingLayerScope.value = null;
   editingBinding.value = b;
   presetTrigger.value = null;
   bindingEditorOpen.value = true;
@@ -519,9 +536,134 @@ function onKeyboardCaptured(combo: HotkeyCombo | null) {
     openEditExisting(existing);
     return;
   }
+  bindingLayerScope.value = null;
   editingBinding.value = null;
   presetTrigger.value = trigger;
   bindingEditorOpen.value = true;
+}
+
+// ===== 阶段 4：按住临时层（Fn 层） =====
+const layers = computed<ProfileLayer[]>(() => viewedProfile.value?.layers ?? []);
+const activeLayerName = computed(() => engineStore.engineStatus?.activeLayerName ?? null);
+const layerEditorOpen = ref(false);
+const editingLayer = ref<ProfileLayer | null>(null);
+const layerFormName = ref("");
+const layerFormHold = ref<LayerHoldButton>("X1");
+const layerFormError = ref("");
+const layerFormSubmitting = ref(false);
+
+function openLayerCreate() {
+  const p = viewedProfile.value;
+  if (!p) return;
+  editingLayer.value = null;
+  layerFormName.value = "";
+  layerFormHold.value = suggestLayerHoldButton(p);
+  layerFormError.value = "";
+  layerEditorOpen.value = true;
+}
+
+function openLayerEdit(layer: ProfileLayer) {
+  editingLayer.value = layer;
+  layerFormName.value = layer.name;
+  layerFormHold.value = layerHoldButton(layer.holdTrigger) ?? "X1";
+  layerFormError.value = "";
+  layerEditorOpen.value = true;
+}
+
+async function submitLayerForm() {
+  const p = viewedProfile.value;
+  if (!p) return;
+  layerFormError.value = "";
+  const otherNames = layers.value
+    .filter((l) => l.id !== editingLayer.value?.id)
+    .map((l) => l.name);
+  const nameErr = validateLayerName(layerFormName.value, otherNames, editingLayer.value?.name);
+  if (nameErr) {
+    layerFormError.value = nameErr;
+    return;
+  }
+  const trigger: TriggerSpec = { type: "mouse_button", button: layerFormHold.value };
+  const holdErr = validateLayerHoldTrigger(trigger, p, editingLayer.value?.id);
+  if (holdErr) {
+    layerFormError.value = holdErr;
+    return;
+  }
+  layerFormSubmitting.value = true;
+  try {
+    if (editingLayer.value) {
+      await invokeCommand("update_profile_layer", {
+        profileId: p.id,
+        layerId: editingLayer.value.id,
+        name: layerFormName.value.trim(),
+        holdTrigger: trigger,
+      });
+      message.success("临时层已更新，引擎路由已热更新");
+    } else {
+      await invokeCommand("create_profile_layer", {
+        profileId: p.id,
+        name: layerFormName.value.trim(),
+        holdTrigger: trigger,
+      });
+      message.success("临时层已创建；按住对应鼠标键即可临时启用该层绑定");
+    }
+    await engineStore.refreshProfiles();
+    layerEditorOpen.value = false;
+  } catch (e) {
+    const err = toApiError(e);
+    layerFormError.value = `${err.message}（${err.code}）`;
+  } finally {
+    layerFormSubmitting.value = false;
+  }
+}
+
+function confirmDeleteLayer(layer: ProfileLayer) {
+  const p = viewedProfile.value;
+  if (!p) return;
+  dialog.warning({
+    title: `删除临时层「${layer.name}」？`,
+    content: `将同时删除该层内的 ${layerBindings(layer).length} 条绑定；按住该层触发键时所有触发器将回退基础绑定。若当前正按住该层，删除后层状态会立即清空并安全释放相关任务。此操作不可撤销。`,
+    positiveText: "确认删除",
+    negativeText: "取消",
+    onPositiveClick: async () => {
+      try {
+        await invokeCommand("delete_profile_layer", { profileId: p.id, layerId: layer.id });
+        await engineStore.refreshProfiles();
+        message.success("临时层已删除");
+      } catch (e) {
+        applyError(e, "删除临时层失败");
+      }
+    },
+  });
+}
+
+function openLayerBindingNew(layer: ProfileLayer) {
+  bindingLayerScope.value = layer;
+  editingBinding.value = null;
+  presetTrigger.value = null;
+  bindingEditorOpen.value = true;
+}
+
+function openLayerBindingEdit(layer: ProfileLayer, b: Binding) {
+  bindingLayerScope.value = layer;
+  editingBinding.value = b;
+  presetTrigger.value = null;
+  bindingEditorOpen.value = true;
+}
+
+async function unbindLayerBinding(layer: ProfileLayer, b: Binding) {
+  const p = viewedProfile.value;
+  if (!p) return;
+  try {
+    await invokeCommand("remove_binding", {
+      profileId: p.id,
+      layerId: layer.id,
+      bindingId: b.id,
+    });
+    await engineStore.refreshProfiles();
+    message.success("已解绑层内绑定");
+  } catch (e) {
+    applyError(e, "解绑层内绑定失败");
+  }
 }
 </script>
 
@@ -659,6 +801,9 @@ function onKeyboardCaptured(combo: HotkeyCombo | null) {
               </NTag>
               <NTag v-else type="warning" size="small">
                 正在查看 / 编辑（非当前激活方案）
+              </NTag>
+              <NTag v-if="activeLayerName" type="info" size="small">
+                当前生效层：{{ activeLayerName }}
               </NTag>
             </div>
             <NButton
@@ -898,6 +1043,100 @@ function onKeyboardCaptured(combo: HotkeyCombo | null) {
           </div>
           <div v-else class="muted" style="padding: 14px 0">当前方案还没有键盘组合热键绑定。</div>
         </div>
+
+        <!-- 阶段 4：按住临时层（Fn 层） -->
+        <div class="panel">
+          <div class="panel-header">
+            <h2 class="panel-title">按住临时层（Fn 层）（{{ layers.length }}/{{ MAX_LAYERS_PER_PROFILE }}）</h2>
+            <NButton
+              size="small"
+              type="primary"
+              :disabled="!viewedProfile || layers.length >= MAX_LAYERS_PER_PROFILE || busy"
+              @click="openLayerCreate"
+            >
+              ＋ 新建临时层
+            </NButton>
+          </div>
+          <p class="muted" style="margin-top: 0">
+            按住层触发键（仅支持鼠标中键/X1/X2）期间临时启用该层绑定：命中层内绑定的触发器按层内规则执行，未覆盖的触发器沿用基础绑定；松开层触发键恢复基础绑定，并取消该层发起的按住循环/开关切换任务（基础层任务不受影响）。层触发键自身始终拦截且成对释放，不传给系统。
+          </p>
+          <div v-if="layers.length === 0" class="muted" style="padding: 10px 0">
+            当前方案还没有按住临时层。可按需创建（如「Fn 层」），把临时按键映射集中放在层内。
+          </div>
+          <div v-else class="stack" style="gap: 10px">
+            <div
+              v-for="layer in layers"
+              :key="layer.id"
+              style="border: 1px solid #e2e8f0; border-radius: 8px; padding: 10px 12px"
+            >
+              <div class="row-between" style="flex-wrap: wrap; gap: 8px">
+                <div class="tag-row" style="flex-wrap: wrap; gap: 6px">
+                  <strong>{{ layer.name }}</strong>
+                  <NTag size="tiny" type="info" :bordered="false">
+                    按住 {{ triggerLabel(layer.holdTrigger) }} 生效
+                  </NTag>
+                  <NTag size="tiny" :bordered="false">
+                    层内绑定 {{ layerBindings(layer).length }} 条
+                  </NTag>
+                  <NTag
+                    v-if="engineStore.engineStatus?.activeLayerId === layer.id"
+                    size="tiny"
+                    type="success"
+                  >
+                    当前生效
+                  </NTag>
+                </div>
+                <div class="btn-row">
+                  <NButton size="tiny" type="primary" secondary @click="openLayerBindingNew(layer)">
+                    ＋ 添加层内绑定
+                  </NButton>
+                  <NButton size="tiny" secondary @click="openLayerEdit(layer)">编辑层</NButton>
+                  <NButton size="tiny" type="error" secondary @click="confirmDeleteLayer(layer)">
+                    删除层
+                  </NButton>
+                </div>
+              </div>
+              <div v-if="layerBindings(layer).length > 0" class="table-wrap" style="margin-top: 8px">
+                <table class="data-table">
+                  <thead>
+                    <tr>
+                      <th>触发组合</th>
+                      <th>模式</th>
+                      <th>执行宏</th>
+                      <th>拦截原键</th>
+                      <th>操作</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    <tr v-for="b in layerBindings(layer)" :key="b.id">
+                      <td><span class="kbd-badge">{{ triggerLabel(b.trigger) }}</span></td>
+                      <td>{{ PLAYBACK_MODE_LABELS[b.mode] }}</td>
+                      <td>{{ bindingSummary(b) }}</td>
+                      <td>
+                        <NTag size="tiny" :type="b.blockOriginal ? 'warning' : 'default'" :bordered="false">
+                          {{ b.blockOriginal ? "是" : "否" }}
+                        </NTag>
+                      </td>
+                      <td>
+                        <div class="btn-row">
+                          <NButton size="tiny" secondary @click="openLayerBindingEdit(layer, b)">
+                            编辑
+                          </NButton>
+                          <NButton size="tiny" type="error" secondary @click="unbindLayerBinding(layer, b)">
+                            解绑
+                          </NButton>
+                        </div>
+                      </td>
+                    </tr>
+                  </tbody>
+                </table>
+              </div>
+              <div v-else class="muted small-text" style="margin-top: 8px">
+                该层还没有绑定；按住该层触发键时所有触发器回退基础绑定。
+              </div>
+            </div>
+          </div>
+        </div>
       </div>
 
       <div v-else class="panel">
@@ -976,11 +1215,51 @@ function onKeyboardCaptured(combo: HotkeyCombo | null) {
       @confirm="onKeyboardCaptured"
     />
 
+    <!-- 阶段 4：新建/编辑按住临时层 -->
+    <NModal
+      :show="layerEditorOpen"
+      preset="card"
+      :title="editingLayer ? `编辑临时层（${viewedProfile?.name ?? ''}）` : `新建临时层（${viewedProfile?.name ?? ''}）`"
+      style="width: 460px; max-width: 94vw"
+      :mask-closable="false"
+      @update:show="(v: boolean) => !v && (layerEditorOpen = false)"
+    >
+      <div class="stack" style="gap: 12px">
+        <div>
+          <div class="field-label">层名称（1～40 字符）</div>
+          <NInput
+            v-model:value="layerFormName"
+            placeholder="例如：Fn 层 / 修图层"
+            @keyup.enter="submitLayerForm"
+          />
+        </div>
+        <div>
+          <div class="field-label">层触发键（按住生效，仅支持鼠标中键/X1/X2）</div>
+          <NRadioGroup v-model:value="layerFormHold">
+            <NRadio v-for="b in LAYER_HOLD_BUTTONS" :key="b" :value="b">
+              {{ LAYER_HOLD_BUTTON_LABELS[b] }}
+            </NRadio>
+          </NRadioGroup>
+        </div>
+        <NAlert v-if="layerFormError" type="error" :bordered="false">{{ layerFormError }}</NAlert>
+        <NAlert type="info" :bordered="false">
+          层触发键会被始终拦截（不传给系统）并成对释放；同一时间仅一层生效，已有层按住时再按另一层触发键会被忽略。层触发键不可与基础绑定、其他层触发键或任意层内绑定重复。
+        </NAlert>
+        <div class="btn-row" style="justify-content: flex-end">
+          <NButton secondary @click="layerEditorOpen = false">取消</NButton>
+          <NButton type="primary" :loading="layerFormSubmitting" @click="submitLayerForm">
+            保存
+          </NButton>
+        </div>
+      </div>
+    </NModal>
+
     <BindingEditorModal
       :show="bindingEditorOpen"
       :profile="viewedProfile"
       :binding="editingBinding"
       :preset-trigger="presetTrigger"
+      :layer="bindingLayerScope"
       @update:show="(v: boolean) => (bindingEditorOpen = v)"
     />
   </div>

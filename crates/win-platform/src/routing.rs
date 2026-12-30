@@ -46,6 +46,7 @@ mod tests {
             ignore_third_party_injected_triggers: false,
             mouse_routes: [None, None, None, None, None],
             keyboard_routes: Default::default(),
+            layers: Vec::new(),
         });
         let holder = RoutingSnapshotHolder::new(r1.clone());
         assert!(Arc::ptr_eq(&holder.load_full(), &r1));

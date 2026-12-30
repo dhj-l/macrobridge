@@ -619,6 +619,18 @@ const unlisten = await listenEvent(EVENT_NAMES.profileChanged, (p) => {
 - **采集与核心语义（`app-service::recorder` 纯状态机 + 钩子源头旁路通道）**：`HookSenderSet` 新增可选 `record_tx`（`with_recorder` 构建，旧 `new` 保持 3 参签名）；`deliver_hook_event_ex` 在分流前把事件副本投递到专用无界通道，由独立 `macrobridge-recorder` 线程按真实顺序消费，不受 Release 优先分流/桥接并发影响；`stop/get/save` 通过屏障先排空此前入队事件。忽略注入/自身注入（`injected`）、滚轮（`wheel`）、未配对抬起（`unmatched_up`）与内置系统组合热键（Alt+Tab/Alt+F4/Alt+Esc `alt_combo`、Ctrl+Shift+Esc `ctrl_shift_esc`、Ctrl+Alt+Del `ctrl_alt_del`、Win 组合 `win_combo`，同时丢弃组合中的修饰键）；可配置 `ignored_keys`（`ignored_key`）。按键/鼠标按下-抬起合并为 `KeyTap`/`MouseClick` 并保留实测保持时长（>10s 截断并警告）；未抬起的按下在停止时丢弃并警告（`unmatched_down`，绝不生成卡键）；动作按按下时间排序，空闲间隔生成 `DelayMs`（上限 600,000ms）；相邻相同点击间隔 ≤ `mergeGapMs` 合并为 `RepeatTimes { count, steps: [tap] }`（`actionCount` 仍为原始有效点击次数）；达到最大时长或最大动作数自动停止并标记 `truncated` 与警告。
 - **前端**：宏库新增「按键录制（录制为宏）」入口与弹窗（选项、实时状态轮询 500ms 且弹窗关闭/窗口隐藏停止、忽略统计/警告/截断提示、保存为宏）；宏列表/来源筛选/绑定选择器支持「按键录制」；宏详情 Tab A 展示录制元数据与警告；`utils/recorder.ts` 纯工具与 `tests/recorder.test.mjs` 覆盖 Mock 流程。
 
+#### 阶段 4 增补：按住临时层 / Fn 层（V1.1-4）
+
+- **契约增量（56 个命令，旧 53 个签名/语义不变）**：
+  - 新增 `create_profile_layer { profileId, name, holdTrigger }` → `ProfileDto`；
+  - 新增 `update_profile_layer { profileId, layerId, name, holdTrigger }` → `ProfileDto`（不改变层 id 与层内绑定）；
+  - 新增 `delete_profile_layer { profileId, layerId }` → `ProfileDto`；
+  - 扩展 `upsert_binding { profileId, binding, layerId? }` → `ProfileDto` 与 `remove_binding { profileId, bindingId, layerId? }` → `ProfileDto`：`layerId` 缺省/`null` 为基础层绑定，非空表示写入/删除该临时层内绑定；旧调用无需改动；
+  - 新错误码 `LAYER_NOT_FOUND`（临时层 id 不存在）。
+- **数据模型（`core-types`，向后兼容）**：`Profile` 新增 `#[serde(default)] layers: Vec<ProfileLayer>`；`ProfileLayer { id, name, holdTrigger, bindings, createdAt, updatedAt }`。`holdTrigger` 仅允许鼠标 `Middle`/`X1`/`X2`（`Left`/`Right`/键盘组合报 `CONFIG_SCHEMA_INVALID`）；每方案最多 `MAX_LAYERS_PER_PROFILE = 5` 层（由于层触发键必须唯一且仅 3 个可用鼠标键，实际最多 3 层），每层绑定上限沿用 `MAX_BINDINGS_PER_PROFILE = 64`；层名非空且 ≤ `MAX_LAYER_NAME_CHARS = 40` 字符、同方案内不可重名（服务层拒绝）；层 id 非空唯一；层触发键不得同时出现在基础绑定、其他层触发键或任意层内绑定中（`BINDING_TRIGGER_CONFLICT`）；层内绑定校验与基础绑定一致（宏存在、触发器唯一、成对模式分支、repeatIntervalMs 范围等）；旧配置缺 `layers` 按空列表加载。宏引用/悬空引用/删除宏清理（`macroReferences`/`danglingReferences`/`remove_macro_references`）、方案复制（`duplicated`）与配置包导入（`merge_bundle`）均已覆盖临时层。
+- **运行时路由与引擎**：`RuntimeRoutingTable` 新增 `layers: Vec<RuntimeLayerRoute>`（`layerId`/`layerName`/`holdButton`/`mouseRoutes`/`keyboardRoutes`），`RuntimeRoute` 新增 `layerId`；`from_profile(_with_runtime)` 构建基础路由与各层 overlay 路由。钩子同步路径 `SuppressionState` 跟踪当前按住的层触发键（同一时间仅一层，已有层按住时再按另一层触发键被忽略但仍吞掉并成对清理）；层触发键在 `triggersEnabled` 时**始终吞掉**并成对闭合掩码；普通触发器命中当前层绑定按层绑定 `blockOriginal` 决定，未覆盖时回退基础绑定；`clear_all_suppression` 同时清空层状态。引擎按事件流维护 `active_layer`（绑定 `profile_generation`），层内任务记录 `layerId`（`RunningTaskDto.layerId`）；`EngineStatusDto` 新增可选 `activeLayerId`/`activeLayerName`（`EngineRuntimeStats` 同名字段）。`OnPress`/`HoldRepeat`/`Toggle`/`PressReleasePair` 在层内沿用基础语义并按 `(layerId, trigger)` 隔离任务；**松开层触发键**时清空层状态、取消该层发起的 `HoldRepeat`/`Toggle` 任务（`CancelledByRelease`）并释放账本，基础层已运行任务不受影响，随后把其它仍按住的物理键加入释放屏障直到其物理松开才允许重新触发；切方案、急停、总开关关闭、路由热更新（层增删/改绑）均清空层状态并安全释放；`AppService` 在层 CRUD/层内绑定变更后热更新路由、清空钩子吞键状态并同步沙箱运行时；沙箱运行时宏绑定同样支持放在层内。
+- **前端**：方案配置页新增「按住临时层（Fn 层）」区域（层列表/新建/编辑/删除、层触发键仅中键/X1/X2、每层层内绑定列表复用 `BindingEditorModal` 支持 layer 作用域、`utils/layers.ts` 纯校验与冲突列表）；顶栏与方案页显示当前生效层徽章；Mock 实现全部层命令与作用域校验；`tests/layers.test.mjs` 覆盖工具函数与 Mock 流程。
+
 ---
 
 ## 8. 错误码总表
@@ -648,6 +660,7 @@ const unlisten = await listenEvent(EVENT_NAMES.profileChanged, (p) => {
 | `CONFIG_READ_ONLY` | Error | 高版本 Schema 只读模式禁止写入 |
 | `PROFILE_NOT_FOUND` / `PROFILE_MIN_REQUIRED` / `PROFILE_LIMIT_EXCEEDED` | Error | 方案不存在 / 少于 1 套 / 超过 100 套 |
 | `BINDING_LIMIT_EXCEEDED` / `BINDING_NOT_FOUND` | Error | 单方案超 64 条绑定 / 绑定 ID 不存在 |
+| `LAYER_NOT_FOUND` | Error（阶段 4） | 临时层（Fn 层）ID 不存在 |
 | `MACRO_NOT_FOUND` | Error（命令）或 Warning（加载路由降级禁用） | 宏不存在；在 `RuntimeRoutingTable::from_profile` 中以 Warning 发出 |
 | `MACRO_LIMIT_EXCEEDED` | Error | 宏库超过 1000 个 |
 | `BUNDLE_FORMAT_INVALID` / `BUNDLE_VERSION_UNSUPPORTED` | Error | 配置包标识/版本非法 |
