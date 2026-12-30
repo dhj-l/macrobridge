@@ -10,6 +10,7 @@ const props = defineProps<{
   binding: Binding | null;
   macros: MacroSummaryDto[];
   danger?: boolean;
+  pressFlash?: boolean;
 }>();
 
 const emit = defineEmits<{
@@ -34,7 +35,11 @@ const primaryMacroId = computed(() => {
 <template>
   <div
     class="slot-card"
-    :class="[binding ? '' : 'slot-unbound', danger ? 'slot-danger' : '']"
+    :class="[
+      binding ? '' : 'slot-unbound',
+      danger ? 'slot-danger' : '',
+      pressFlash ? 'is-press-flash' : '',
+    ]"
   >
     <div class="slot-title">
       <span>

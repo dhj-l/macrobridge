@@ -77,6 +77,9 @@ interface MockStore {
   cancelledRequests: Set<string>;
   selfTestActive: boolean;
   selfTestCleanup: (() => void) | null;
+  keyFlashActive: boolean;
+  keyFlashCleanup: (() => void) | null;
+  keyFlashTimers: Set<ReturnType<typeof setTimeout>>;
   todayTriggerCount: number;
   rateLimitedCount: number;
   selfInjectedFilteredCount: number;
@@ -365,6 +368,9 @@ function seedStore(): MockStore {
     cancelledRequests: new Set(),
     selfTestActive: false,
     selfTestCleanup: null,
+    keyFlashActive: false,
+    keyFlashCleanup: null,
+    keyFlashTimers: new Set(),
     todayTriggerCount: 0,
     rateLimitedCount: 0,
     selfInjectedFilteredCount: 0,
@@ -1152,6 +1158,52 @@ export function createMockTransport(): IpcTransport {
     emit("engine://self-test", ev);
   }
 
+  function emitKeyFlash(ev: SelfTestEvent): void {
+    if (!state.keyFlashActive) return;
+    emit("engine://key-flash", ev);
+  }
+
+  /** 浏览器 Mock：开启按键位置高亮时监听 window 的 mousedown / mouseup 并推送 engine://key-flash。 */
+  function attachBrowserKeyFlashListeners(): void {
+    if (state.keyFlashCleanup) return;
+    if (typeof window === "undefined" || typeof window.addEventListener !== "function") return;
+    const btnFromDom = (btn: number): PhysicalMouseButton | null => {
+      if (btn === 0) return "Left";
+      if (btn === 1) return "Middle";
+      if (btn === 2) return "Right";
+      if (btn === 3) return "X1";
+      if (btn === 4) return "X2";
+      return null;
+    };
+    const onMouse = (kind: "mouseDown" | "mouseUp") => (e: Event) => {
+      const me = e as MouseEvent;
+      const button = btnFromDom(me.button);
+      if (!button) return;
+      emitKeyFlash({
+        kind,
+        key: null,
+        button,
+        vk: MOUSE_VK[button] ?? null,
+        isInjected: false,
+        isSelfInjected: false,
+        summary: `物理鼠标 ${button} ${kind === "mouseDown" ? "按下" : "松开"}（浏览器 Mock 模拟）`,
+        timestampMicros: monoMicros(),
+        wouldTrigger: false,
+      });
+    };
+    const onMd = onMouse("mouseDown");
+    const onMu = onMouse("mouseUp");
+    window.addEventListener("mousedown", onMd);
+    window.addEventListener("mouseup", onMu);
+    state.keyFlashCleanup = () => {
+      window.removeEventListener("mousedown", onMd);
+      window.removeEventListener("mouseup", onMu);
+      for (const t of state.keyFlashTimers) clearTimeout(t);
+      state.keyFlashTimers.clear();
+      state.keyFlashCleanup = null;
+    };
+  }
+
   function attachBrowserSelfTestListeners(): void {
     if (state.selfTestCleanup) return;
     if (typeof window === "undefined" || typeof window.addEventListener !== "function") return;
@@ -1245,7 +1297,7 @@ export function createMockTransport(): IpcTransport {
     command: C,
     rawArgs: CommandArgs<C>,
   ): Promise<CommandResult<C>> {
-    // 非泛型分发器配合 exhaustive never 检查保证所有 42 个命令有显式处理分支
+    // 非泛型分发器配合 exhaustive never 检查保证所有命令（42 冻结 + set_key_flash_enabled）有显式处理分支
     const result = await dispatch(command, rawArgs as never);
     return result as CommandResult<C>;
   }
@@ -2143,6 +2195,21 @@ export function createMockTransport(): IpcTransport {
       case "cancel_request": {
         const a = args as CommandArgs<"cancel_request">;
         state.cancelledRequests.add(a.requestId);
+        return null;
+      }
+      case "set_key_flash_enabled": {
+        const a = args as CommandArgs<"set_key_flash_enabled">;
+        const was = state.keyFlashActive;
+        state.keyFlashActive = a.enabled;
+        if (a.enabled) {
+          attachBrowserKeyFlashListeners();
+          if (!was) {
+            pushLog("info", "鼠标按键位置高亮已开启（Mock：监听浏览器 mousedown/mouseup）");
+          }
+        } else {
+          if (state.keyFlashCleanup) state.keyFlashCleanup();
+          if (was) pushLog("info", "鼠标按键位置高亮已关闭");
+        }
         return null;
       }
       default: {

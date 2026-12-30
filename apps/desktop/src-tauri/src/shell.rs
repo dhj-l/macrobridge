@@ -1,4 +1,4 @@
-//! Tauri 壳层与系统集成的非命令部分：5 事件推送、托盘菜单、非抢焦点提示小窗、单实例 Mutex 与消息框。
+//! Tauri 壳层与系统集成的非命令部分：事件推送（含阶段 2 增补 engine://key-flash）、托盘菜单、非抢焦点提示小窗、单实例 Mutex 与消息框。
 
 use std::cell::RefCell;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -7,8 +7,8 @@ use std::time::{Duration, Instant};
 
 use app_service::{AppEvent, AppService, EventSink, ShellHooks};
 use core_types::{
-    EngineStatusDto, ProfileChangedEvent, ProfileSwitchSource, EVENT_ENGINE_STATUS, EVENT_LOGS,
-    EVENT_PROFILE_CHANGED, EVENT_SELF_TEST, EVENT_TASKS_CHANGED,
+    EngineStatusDto, ProfileChangedEvent, ProfileSwitchSource, EVENT_ENGINE_STATUS,
+    EVENT_KEY_FLASH, EVENT_LOGS, EVENT_PROFILE_CHANGED, EVENT_SELF_TEST, EVENT_TASKS_CHANGED,
 };
 use tauri::menu::{CheckMenuItemBuilder, MenuBuilder, MenuItemBuilder};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
@@ -91,7 +91,7 @@ pub fn show_native_message(title: &str, body: &str, is_error: bool) {
     }
 }
 
-/// 把 `AppService` 的 5 个类型安全事件翻译为冻结的 `engine://...` 事件名推送。
+/// 把 `AppService` 的类型安全事件翻译为冻结的 `engine://...` 事件名推送。
 pub struct TauriEventSink {
     pub handle: Arc<OnceLock<AppHandle>>,
 }
@@ -116,6 +116,9 @@ impl EventSink for TauriEventSink {
             }
             AppEvent::SelfTest(dto) => {
                 let _ = h.emit(EVENT_SELF_TEST, dto);
+            }
+            AppEvent::KeyFlash(dto) => {
+                let _ = h.emit(EVENT_KEY_FLASH, dto);
             }
         }
     }

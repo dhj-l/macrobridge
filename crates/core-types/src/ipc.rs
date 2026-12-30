@@ -17,7 +17,8 @@ use crate::dto::{
 };
 use crate::events::{
     EngineStatusEvent, LogsBatchEvent, ProfileChangedEvent, SelfTestEvent, TasksChangedEvent,
-    EVENT_ENGINE_STATUS, EVENT_LOGS, EVENT_PROFILE_CHANGED, EVENT_SELF_TEST, EVENT_TASKS_CHANGED,
+    EVENT_ENGINE_STATUS, EVENT_KEY_FLASH, EVENT_LOGS, EVENT_PROFILE_CHANGED, EVENT_SELF_TEST,
+    EVENT_TASKS_CHANGED,
 };
 use crate::{AppConfig, ParseOptions, ParseOutcome, SourceInput};
 
@@ -152,6 +153,13 @@ pub struct SetMasterEnabledArgs {
     pub enabled: bool,
 }
 
+/// 阶段 2 增补：开启/关闭鼠标按键位置实时高亮推送（幂等）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct SetKeyFlashEnabledArgs {
+    pub enabled: bool,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct StopTaskArgs {
@@ -269,6 +277,7 @@ pub const ALL_COMMAND_NAMES: &[&str] = &[
     "stop_input_self_test",
     "test_simulate_mouse_action",
     "cancel_request",
+    "set_key_flash_enabled",
 ];
 
 fn cmd<R: JsonSchema>(gen: &mut SchemaGenerator) -> Value {
@@ -455,6 +464,10 @@ pub fn collect_all_schemas() -> Value {
         "cancel_request".into(),
         cmd_with::<CancelRequestArgs, ()>(&mut gen),
     );
+    cmd_props.insert(
+        "set_key_flash_enabled".into(),
+        cmd_with::<SetKeyFlashEnabledArgs, ()>(&mut gen),
+    );
 
     let mut ev_props = Map::new();
     ev_props.insert(
@@ -475,6 +488,10 @@ pub fn collect_all_schemas() -> Value {
     );
     ev_props.insert(
         EVENT_SELF_TEST.to_string(),
+        event_payload::<SelfTestEvent>(&mut gen),
+    );
+    ev_props.insert(
+        EVENT_KEY_FLASH.to_string(),
         event_payload::<SelfTestEvent>(&mut gen),
     );
 

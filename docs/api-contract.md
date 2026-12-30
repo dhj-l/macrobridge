@@ -104,7 +104,9 @@
 
 ---
 
-## 4. Tauri Command 清单（42 个，冻结）
+## 4. Tauri Command 清单（42 个冻结 + 阶段 2 增补 `set_key_flash_enabled`，共 43 个）
+
+> 说明：阶段 2 增补 1 个幂等命令 `set_key_flash_enabled`（鼠标按键位置实时高亮开关），仅新增命令常量/入参类型，不改动原有 42 个命令签名与结构体字段；其余 42 个命令保持冻结不变。
 
 以下参数键名与 `src/types/api.ts` 的 `CommandContractMap` 一一对应（`api.ts` 为准）。
 
@@ -174,10 +176,11 @@
 | `stop_input_self_test` | `{}` | `null` | 停止自检推送 |
 | `test_simulate_mouse_action` | `{ buttonNumber: number }` | `null` | **仅自检会话处于开启状态且主窗口前台可见时允许**，否则返回 `CONFIG_SCHEMA_INVALID`（说明需先开启自检）。`buttonNumber` 为 **G HUB 动作编号 1..=5**（经 `ghubActionButtonMap` 映射），模拟一次 `PressAndRelease` 单击（含 `clickHoldMs` 间隔后松开，绝不只按不放） |
 | `cancel_request`（PRD 16.1 明确提及） | `{ requestId: string }` | `null` | 置取消标记（幂等） |
+| `set_key_flash_enabled`（阶段 2 增补） | `{ enabled: boolean }` | `null` | 幂等开启/关闭 `engine://key-flash` 鼠标按键位置高亮推送（旁路观察）：只切换独立 `key_flash_active` 标志并按并集同步钩子离散事件开关；绝不改 `self_test_active`、不取消自检模拟会话、不发引擎控制命令、不动宏总开关、不写配置持久化；仅状态变化时记一条 Info 日志 |
 
 ---
 
-## 5. 推送事件（5 个，冻结）
+## 5. 推送事件（原 5 个冻结 + 阶段 2 增补 `engine://key-flash`）
 
 | 事件名常量 | 字符串字面量 | TS 负载类型 | 节流与触发条件（PRD 16.3） |
 |---|---|---|---|
@@ -186,6 +189,7 @@
 | `EVENT_TASKS_CHANGED` | `"engine://tasks-changed"` | `TasksChangedEvent` `{ tasks, activeCount, maxConcurrentTasks }` | 任务开始/结束标 dirty，合并后**最多 10Hz** 推送聚合快照；严禁每次点击或每个 IR 步骤发 event |
 | `EVENT_LOGS` | `"engine://logs"` | `LogsBatchEvent` `{ entries: LogEntryDto[] }` | 最多每 **200ms** 或累计 **50 条**推送一批；磁盘日志由 tracing appender 独立落盘 |
 | `EVENT_SELF_TEST` | `"engine://self-test"` | `SelfTestEvent` | 仅自检会话激活期间推送离散事件，**绝不包含鼠标移动** |
+| `EVENT_KEY_FLASH`（阶段 2 增补） | `"engine://key-flash"` | `SelfTestEvent`（复用负载） | 仅 `set_key_flash_enabled(true)` 期间推送**非注入物理鼠标按下/松开**事件（低延迟立即发送，不套用自检 50ms 合批）；滚轮、键盘、鼠标移动、`is_self_injected` 与第三方 `is_injected` 事件一律不推送 |
 
 前端订阅时使用 `EVENT_NAMES`（在 `api.ts` footer 导出，值已做 `satisfies Record<string, EngineEventName>` 类型校验）或字符串字面量：
 
@@ -539,6 +543,14 @@ const unlisten = await listenEvent(EVENT_NAMES.profileChanged, (p) => {
 3. **只读模式安全豁免**：`read_only=true` 拒绝一切持久化写命令（`CONFIG_READ_ONLY`）并绝不覆盖磁盘高版本文件；但急停、总开关切换、运行时切方案等安全控制仍返回 `Ok` 生效于运行时，仅跳过磁盘写入并记日志。
 4. **非抢焦点提示窗与主线程零死锁**：Tauri 小窗 `visible(false)`/`focused(false)`/`focusable(false)`（tao 对应 `WS_EX_NOACTIVATE` 与 `SW_SHOWNOACTIVATE`）创建，绝不调用 `set_focus`，后台计时 1.5s 关闭；单实例 Mutex 用主线程 `thread_local` 持有与释放，新实例抢 Mutex 最多 50ms 间隔重试 1.5 秒。托盘 `set_menu`/`set_tooltip` 只在非阻塞 `run_on_main_thread` 闭包内调用；引擎宿主先回 `pending_replies` 再调 `shell_hooks`。
 5. **前端 UI 测试**：`pnpm test:ui` 运行 `apps/desktop/tests/` 下的 `node:test` 测试；`lint` 当前等同于 `typecheck`（未临时引入 ESLint）。
+
+#### 阶段 2 增补：鼠标按键位置实时高亮（ADR 0005）
+
+- **契约增补**：新增幂等命令 `set_key_flash_enabled { enabled: boolean } -> null` 与事件 `engine://key-flash`（负载复用 `SelfTestEvent`，字段命名与 `engine://self-test` 完全一致）；`core-types` 仅新增命令常量/`SetKeyFlashEnabledArgs` 与 `EVENT_KEY_FLASH`，原有 42 个命令签名与既有结构体字段零改动，经 `pnpm api:generate` 同步 `api.ts` 与 `api.schema.json`。
+- **开关隔离**：`app-service` 新增独立原子标志 `key_flash_active`（与 `self_test_active` 完全独立），并用小锁 `InputEventSwitches::sync_lock` 保证“更新标志 → 计算并集 → `hook.set_self_test_enabled(panel || flash)`”两步原子执行（锁顺序固定：先 switches 锁，后 `hook_handle` 锁）。`start_input_self_test` / `stop_input_self_test` / `set_key_flash_enabled` 统一走同一并集同步辅助函数；`stop_input_self_test` 原有的取消自检模拟会话逻辑仅在关闭面板自检时执行，关闭按键高亮绝不取消模拟会话、不发引擎控制命令、不动总开关、不写配置。
+- **单泵双路分发**：只保留 `macrobridge-self-test-pump` 一个 `self_test_rx` 消费者。每收到事件先无条件更新 Ctrl/Alt/Shift/Win 修饰键快照；`panel_active` 为真时按原有 50ms/32 条合批规则推送 `AppEvent::SelfTest`；`key_flash_active` 为真时对通过过滤的物理鼠标事件**立即**推送 `AppEvent::KeyFlash`（低延迟，不进入 50ms 合批缓冲）。过滤规则：仅保留 `!is_self_injected() && !is_injected()` 的 `MouseDown`/`MouseUp` 且能解析出 `PhysicalMouseButton` 的事件；滚轮、键盘与注入事件一律忽略。
+- **钩子重装恢复开关**：`spawn_hook_monitor` 重装新 `HookHandle` 时，在同一 `InputEventSwitches::sync_lock` 临界区内计算并集并调用 `new_h.set_self_test_enabled(target)` 后再替换 `hook_handle`，确保钩子异常重连后若按键高亮仍开启则高亮自动继续工作。
+- **前端**：`apps/desktop/src/utils/keyFlash.ts` 提供纯逻辑 `KeyFlashController`（5 槽位独立状态与定时器、最短可见高亮 220ms、长按松开立即熄灭、连点/多键互不覆盖、`dispose()` 清理）、事件过滤/分发与 `createKeyFlashLifecycle`（开启先订阅再启用、停止先取消订阅再关闭；重复调用幂等、竞态不留幽灵订阅）；「方案配置」页「鼠标按键位置指示」卡片通过组件局部 `listenEvent` 监听 `engine://key-flash`，不使用 `engineStore` 全局累积事件数组。浏览器 Mock 的 `set_key_flash_enabled` 在开启时挂 `window` 的 `mousedown`/`mouseup` 并映射 DOM `button` 0/1/2/3/4 → Left/Middle/Right/X1/X2，关闭时移除监听并清理定时器，重复调用幂等。
 
 ---
 

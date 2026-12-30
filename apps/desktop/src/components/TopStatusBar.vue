@@ -157,17 +157,15 @@ function onRestartAsAdmin() {
     <div class="topbar-divider" />
 
     <div class="topbar-group">
+      <span class="topbar-label">宏触发总开关</span>
       <NSwitch
         :value="masterOn"
         size="medium"
         :loading="busy"
         @update:value="onMasterChange"
-      >
-        <template #checked>启用</template>
-        <template #unchecked>暂停</template>
-      </NSwitch>
+      />
       <span class="master-status-text" :class="masterOn ? 'is-on' : 'is-off'">
-        {{ masterOn ? "宏已启用" : "宏已暂停" }}
+        {{ masterOn ? "已启用（宏可触发）" : "已暂停" }}
       </span>
       <NTooltip v-if="isEmergency">
         <template #trigger>

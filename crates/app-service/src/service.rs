@@ -1,4 +1,4 @@
-//! `AppService` 应用服务门面：实现全部 42 个命令对应的业务逻辑与后台线程生命周期管理。
+//! `AppService` 应用服务门面：实现全部命令（42 个冻结命令 + 阶段 2 增补 `set_key_flash_enabled`）对应的业务逻辑与后台线程生命周期管理。
 //!
 //! 本结构为纯服务层（不依赖 Tauri），`src-tauri` 的 command 仅做参数透传与 `spawn_blocking` 包装。
 
@@ -105,7 +105,7 @@ pub struct AppService {
     hook_senders: HookSenderSet,
     raw_hotkey_tx: Sender<HotkeyAction>,
     self_test_tx: Sender<HookEvent>,
-    self_test_active: Arc<AtomicBool>,
+    input_switches: Arc<InputEventSwitches>,
     preview_cache: ImportPreviewCache,
     live_test: Arc<LiveTestShared>,
     sim_sessions: Arc<Mutex<Vec<(String, Instant)>>>,
@@ -122,6 +122,51 @@ pub struct AppService {
 
 fn lock_or_poison<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|p| p.into_inner())
+}
+
+/// 自检面板与鼠标按键位置高亮共享的钩子离散事件开关（两者标志完全独立，钩子侧始终按并集开启）。
+///
+/// `sync_lock` 保证“更新标志 → 计算并集 → 同步 `hook.set_self_test_enabled`”两步原子执行，
+/// 避免两个命令并发时一个刚算出 `true` 另一个随后写入 `false` 的竞态。
+#[derive(Default)]
+pub(crate) struct InputEventSwitches {
+    panel_active: AtomicBool,
+    key_flash_active: AtomicBool,
+    sync_lock: Mutex<()>,
+}
+
+impl InputEventSwitches {
+    fn new() -> Self {
+        Self::default()
+    }
+
+    /// 在临界区内先执行 `mutate` 更新标志，再把两者并集交给 `sync` 同步到钩子句柄。
+    fn apply<M, S>(&self, mutate: M, sync: S)
+    where
+        M: FnOnce(&Self),
+        S: FnOnce(bool),
+    {
+        let _guard = lock_or_poison(&self.sync_lock);
+        mutate(self);
+        sync(self.union_unlocked());
+    }
+
+    fn union_unlocked(&self) -> bool {
+        self.panel_active.load(Ordering::Relaxed) || self.key_flash_active.load(Ordering::Relaxed)
+    }
+
+    fn panel_active(&self) -> bool {
+        self.panel_active.load(Ordering::Relaxed)
+    }
+
+    fn key_flash_active(&self) -> bool {
+        self.key_flash_active.load(Ordering::Relaxed)
+    }
+
+    /// 钩子离散事件通道当前是否应开启（自检面板或按键高亮任一开启即开启）。
+    fn hook_enabled(&self) -> bool {
+        self.union_unlocked()
+    }
 }
 
 /// 仅当热键集合真的发生变化时才调用 OS 热键重注册；未变化时直接跳过，返回是否触发了重注册。
@@ -311,6 +356,7 @@ impl AppService {
         let (ctrl_tx, ctrl_rx) = make_ctrl_channel();
         let queues = create_hook_event_queues();
         let (self_test_tx, self_test_rx) = crossbeam_channel::bounded::<HookEvent>(1_024);
+        let input_switches = Arc::new(InputEventSwitches::new());
         let hook_senders = HookSenderSet::new(
             queues.normal_tx.clone(),
             queues.release_tx.clone(),
@@ -467,6 +513,7 @@ impl AppService {
                 routing_arcswap.clone(),
                 options.event_sink.clone(),
                 shutdown.clone(),
+                input_switches.clone(),
             )?,
             spawn_flush_worker(
                 flush_rx,
@@ -483,7 +530,7 @@ impl AppService {
                 hook_handle.clone(),
                 hook_senders.clone(),
                 routing_arcswap.clone(),
-                self_test_tx.clone(),
+                input_switches.clone(),
                 hook_status_code.clone(),
                 timer.clone(),
                 monitor_stop_rx,
@@ -510,7 +557,7 @@ impl AppService {
             hook_senders,
             raw_hotkey_tx,
             self_test_tx,
-            self_test_active: Arc::new(AtomicBool::new(false)),
+            input_switches,
             preview_cache: ImportPreviewCache::default(),
             live_test,
             sim_sessions: Arc::new(Mutex::new(Vec::new())),
@@ -1968,25 +2015,29 @@ impl AppService {
         Ok(())
     }
 
-    pub fn start_input_self_test(&self) -> Result<(), ApiError> {
-        self.self_test_active.store(true, Ordering::Relaxed);
+    /// 在 `input_switches` 临界区内把并集目标同步到当前钩子句柄（锁顺序固定：先 switches，后 hook_handle）。
+    fn apply_hook_self_test_enabled(&self, enabled: bool) {
         let hook = lock_or_poison(&self.hook_handle);
         if let Some(h) = hook.as_ref() {
-            h.set_self_test_enabled(true);
+            h.set_self_test_enabled(enabled);
         }
+    }
+
+    fn update_input_switches<M: FnOnce(&InputEventSwitches)>(&self, mutate: M) {
+        self.input_switches.apply(mutate, |target| {
+            self.apply_hook_self_test_enabled(target);
+        });
+    }
+
+    pub fn start_input_self_test(&self) -> Result<(), ApiError> {
+        self.update_input_switches(|s| s.panel_active.store(true, Ordering::Relaxed));
         self.log_hub
             .info("已开启输入自检会话（仅推送离散按键/鼠标 down/up，不含鼠标移动）");
         Ok(())
     }
 
     pub fn stop_input_self_test(&self) -> Result<(), ApiError> {
-        self.self_test_active.store(false, Ordering::Relaxed);
-        {
-            let hook = lock_or_poison(&self.hook_handle);
-            if let Some(h) = hook.as_ref() {
-                h.set_self_test_enabled(false);
-            }
-        }
+        self.update_input_switches(|s| s.panel_active.store(false, Ordering::Relaxed));
         // 关闭自检时立即取消仍在保持按下的自检模拟点击，释放鼠标键账本。
         let sim_ids: Vec<String> = {
             let mut v = lock_or_poison(&self.sim_sessions);
@@ -2005,8 +2056,31 @@ impl AppService {
         Ok(())
     }
 
+    /// 开启/关闭鼠标按键位置实时高亮（幂等，旁路观察）：
+    /// 只切换 `key_flash_active` 并按并集同步钩子离散事件开关；
+    /// 绝不修改自检面板标志、不取消自检模拟会话、不发引擎控制命令、不动宏总开关、不写配置持久化。
+    pub fn set_key_flash_enabled(&self, enabled: bool) -> Result<(), ApiError> {
+        let mut changed = false;
+        self.input_switches.apply(
+            |s| {
+                changed = s.key_flash_active.load(Ordering::Relaxed) != enabled;
+                s.key_flash_active.store(enabled, Ordering::Relaxed);
+            },
+            |target| self.apply_hook_self_test_enabled(target),
+        );
+        if changed {
+            if enabled {
+                self.log_hub
+                    .info("已开启鼠标按键位置高亮（旁路观察，不改变宏是否执行）");
+            } else {
+                self.log_hub.info("已关闭鼠标按键位置高亮");
+            }
+        }
+        Ok(())
+    }
+
     pub fn test_simulate_mouse_action(&self, button_number: u8) -> Result<(), ApiError> {
-        if !self.self_test_active.load(Ordering::Relaxed) {
+        if !self.input_switches.panel_active() {
             return Err(err_invalid(
                 "模拟鼠标动作仅在自检会话开启时允许：请先点击「开启自检」",
             ));
@@ -2063,14 +2137,12 @@ impl AppService {
         let clock_ref = self.clock.clone();
         let hold_ms_u64 = u64::from(hold_ms);
         let shutdown_ref = self.shutdown.clone();
-        let self_test_active_ref = self.self_test_active.clone();
+        let switches_ref = self.input_switches.clone();
         let _ = std::thread::Builder::new()
             .name("macrobridge-self-test-up".to_string())
             .spawn(move || {
                 std::thread::sleep(Duration::from_millis(hold_ms_u64));
-                if !shutdown_ref.load(Ordering::Acquire)
-                    && self_test_active_ref.load(Ordering::Relaxed)
-                {
+                if !shutdown_ref.load(Ordering::Acquire) && switches_ref.panel_active() {
                     let up_ev = HookEvent::mouse_button(
                         physical,
                         false,
@@ -2103,11 +2175,7 @@ impl AppService {
 
     /// 注入模拟物理事件（使用与真实 Win32 钩子回调完全相同的 `deliver_hook_event` 分流与队列）。
     pub fn inject_physical_event(&self, ev: HookEvent) {
-        deliver_hook_event(
-            ev,
-            &self.hook_senders,
-            self.self_test_active.load(Ordering::Relaxed),
-        );
+        deliver_hook_event(ev, &self.hook_senders, self.input_switches.hook_enabled());
         // 注意：刻意不调用 timer.wake()，用于验证“桥接转发线程负责唤醒引擎”链路。
     }
 
@@ -2229,27 +2297,45 @@ fn spawn_hotkey_bridge_thread(
         })
 }
 
+/// Ctrl / Alt / Shift / Win 修饰键快照（供自检 `would_trigger` 判定）。
+type ModifierSnapshot = (bool, bool, bool, bool);
+
+/// 单泵双路分发：只保留这一个读取 `self_test_rx` 的后台线程（绝不另起消费者抢消息）。
+/// - 每收到一个事件都先无条件更新修饰键快照，保证后续开启自检时修饰状态准确；
+/// - `panel_active` 为真时按原有 50ms / 32 条合批规则推送 `AppEvent::SelfTest`；
+/// - `key_flash_active` 为真时对非注入物理鼠标按下/松开事件立即推送 `AppEvent::KeyFlash`（低延迟，不套用 50ms 合批）。
 fn spawn_self_test_pump(
     rx: Receiver<HookEvent>,
     routing: Arc<ArcSwap<RuntimeRoutingTable>>,
     sink: Arc<dyn EventSink>,
     shutdown: Arc<AtomicBool>,
+    switches: Arc<InputEventSwitches>,
 ) -> Result<std::thread::JoinHandle<()>, ApiError> {
     std::thread::Builder::new()
         .name("macrobridge-self-test-pump".to_string())
         .spawn(move || {
-            let mut buffer: Vec<HookEvent> = Vec::new();
+            let mut buffer: Vec<(HookEvent, ModifierSnapshot)> = Vec::new();
             let mut last_flush = Instant::now();
             let mut mods = (false, false, false, false);
             while !shutdown.load(Ordering::Acquire) {
                 match rx.recv_timeout(Duration::from_millis(40)) {
-                    Ok(ev) => buffer.push(ev),
+                    Ok(ev) => {
+                        pump_dispatch_event(ev, &switches, sink.as_ref(), &mut buffer, &mut mods);
+                    }
                     Err(crossbeam_channel::RecvTimeoutError::Timeout) => {}
                     Err(crossbeam_channel::RecvTimeoutError::Disconnected) => break,
                 }
                 while buffer.len() < 64 {
                     match rx.try_recv() {
-                        Ok(ev) => buffer.push(ev),
+                        Ok(ev) => {
+                            pump_dispatch_event(
+                                ev,
+                                &switches,
+                                sink.as_ref(),
+                                &mut buffer,
+                                &mut mods,
+                            );
+                        }
                         Err(_) => break,
                     }
                 }
@@ -2258,17 +2344,11 @@ fn spawn_self_test_pump(
                 }
                 let due = buffer.len() >= 32 || last_flush.elapsed() >= Duration::from_millis(50);
                 if due {
-                    let mut emitted = Vec::with_capacity(buffer.len());
-                    for ev in buffer.drain(..) {
-                        if let Some((se, m_next)) =
-                            make_self_test_event(&ev, &routing.load_full(), mods)
-                        {
-                            mods = m_next;
-                            emitted.push(se);
+                    let routing = routing.load_full();
+                    for (ev, mods_at_event) in buffer.drain(..) {
+                        if let Some(se) = make_self_test_event(&ev, &routing, mods_at_event) {
+                            sink.emit_event(AppEvent::SelfTest(se));
                         }
-                    }
-                    for se in emitted {
-                        sink.emit_event(AppEvent::SelfTest(se));
                     }
                     last_flush = Instant::now();
                 }
@@ -2282,12 +2362,80 @@ fn spawn_self_test_pump(
         })
 }
 
+fn pump_dispatch_event(
+    ev: HookEvent,
+    switches: &InputEventSwitches,
+    sink: &dyn EventSink,
+    buffer: &mut Vec<(HookEvent, ModifierSnapshot)>,
+    mods: &mut ModifierSnapshot,
+) {
+    *mods = update_modifier_snapshot(*mods, &ev);
+    if switches.key_flash_active() {
+        if let Some(fe) = make_key_flash_event(&ev) {
+            sink.emit_event(AppEvent::KeyFlash(fe));
+        }
+    }
+    if switches.panel_active() {
+        buffer.push((ev, *mods));
+    }
+}
+
+/// 根据按键按下/松开事件更新 Ctrl/Alt/Shift/Win 修饰键快照（供自检 `would_trigger` 判定）。
+fn update_modifier_snapshot(mut mods: ModifierSnapshot, ev: &HookEvent) -> ModifierSnapshot {
+    match ev.kind {
+        HookEventKind::KeyDown => match ev.code {
+            0xA2 | 0xA3 => mods.0 = true,
+            0xA4 | 0xA5 => mods.1 = true,
+            0xA0 | 0xA1 => mods.2 = true,
+            0x5B | 0x5C => mods.3 = true,
+            _ => {}
+        },
+        HookEventKind::KeyUp => match ev.code {
+            0xA2 | 0xA3 => mods.0 = false,
+            0xA4 | 0xA5 => mods.1 = false,
+            0xA0 | 0xA1 => mods.2 = false,
+            0x5B | 0x5C => mods.3 = false,
+            _ => {}
+        },
+        _ => {}
+    }
+    mods
+}
+
+/// 按键位置高亮事件过滤：仅保留真实物理（非注入、非自有注入）鼠标按下/松开事件；
+/// 鼠标滚轮、键盘事件、鼠标移动（钩子本就不发）与第三方/自有注入事件一律返回 None。
+fn make_key_flash_event(ev: &HookEvent) -> Option<SelfTestEvent> {
+    if ev.is_self_injected() || ev.is_injected() {
+        return None;
+    }
+    let (kind, button) = match ev.kind {
+        HookEventKind::MouseDown => (SelfTestEventKind::MouseDown, ev.mouse_button_from_code()?),
+        HookEventKind::MouseUp => (SelfTestEventKind::MouseUp, ev.mouse_button_from_code()?),
+        HookEventKind::Wheel | HookEventKind::KeyDown | HookEventKind::KeyUp => return None,
+    };
+    let action = if kind == SelfTestEventKind::MouseDown {
+        "按下"
+    } else {
+        "松开"
+    };
+    Some(SelfTestEvent {
+        timestamp_micros: ev.timestamp_micros,
+        kind,
+        button: Some(button),
+        key: None,
+        vk: Some(ev.code),
+        is_injected: false,
+        is_self_injected: false,
+        would_trigger: false,
+        summary: format!("鼠标 {} {action}", button.label_zh()),
+    })
+}
+
 fn make_self_test_event(
     ev: &HookEvent,
     routing: &RuntimeRoutingTable,
-    mods: (bool, bool, bool, bool),
-) -> Option<(SelfTestEvent, (bool, bool, bool, bool))> {
-    let mut m = mods;
+    mods: ModifierSnapshot,
+) -> Option<SelfTestEvent> {
     let (kind, button, key, label): (
         SelfTestEventKind,
         Option<PhysicalMouseButton>,
@@ -2313,13 +2461,6 @@ fn make_self_test_event(
             )
         }
         HookEventKind::KeyDown => {
-            match ev.code {
-                0xA2 | 0xA3 => m.0 = true,
-                0xA4 | 0xA5 => m.1 = true,
-                0xA0 | 0xA1 => m.2 = true,
-                0x5B | 0x5C => m.3 = true,
-                _ => {}
-            }
             let key = KeyRef::virtual_key(ev.code);
             let name = key_label_short(&key);
             (
@@ -2330,13 +2471,6 @@ fn make_self_test_event(
             )
         }
         HookEventKind::KeyUp => {
-            match ev.code {
-                0xA2 | 0xA3 => m.0 = false,
-                0xA4 | 0xA5 => m.1 = false,
-                0xA0 | 0xA1 => m.2 = false,
-                0x5B | 0x5C => m.3 = false,
-                _ => {}
-            }
             let key = KeyRef::virtual_key(ev.code);
             let name = key_label_short(&key);
             (
@@ -2358,7 +2492,9 @@ fn make_self_test_event(
                     KeyRef::VirtualKey { code } => *code,
                     _ => ev.code,
                 };
-                routing.lookup_keyboard(vk, m.0, m.1, m.2, m.3).is_some()
+                routing
+                    .lookup_keyboard(vk, mods.0, mods.1, mods.2, mods.3)
+                    .is_some()
             }
             (None, None) => false,
         };
@@ -2367,20 +2503,17 @@ fn make_self_test_event(
     } else {
         label
     };
-    Some((
-        SelfTestEvent {
-            timestamp_micros: ev.timestamp_micros,
-            kind,
-            button,
-            key,
-            vk: Some(ev.code),
-            is_injected: ev.is_injected(),
-            is_self_injected: ev.is_self_injected(),
-            would_trigger,
-            summary,
-        },
-        m,
-    ))
+    Some(SelfTestEvent {
+        timestamp_micros: ev.timestamp_micros,
+        kind,
+        button,
+        key,
+        vk: Some(ev.code),
+        is_injected: ev.is_injected(),
+        is_self_injected: ev.is_self_injected(),
+        would_trigger,
+        summary,
+    })
 }
 
 fn key_label_short(key: &KeyRef) -> String {
@@ -2450,14 +2583,13 @@ fn spawn_hook_monitor(
     hook_handle: Arc<Mutex<Option<HookHandle>>>,
     senders: HookSenderSet,
     routing: Arc<ArcSwap<RuntimeRoutingTable>>,
-    self_test_tx: Sender<HookEvent>,
+    input_switches: Arc<InputEventSwitches>,
     hook_status_code: Arc<AtomicU8>,
     timer: Arc<HighResWaitTimer>,
     stop_rx: Receiver<()>,
     shutdown: Arc<AtomicBool>,
     log_hub: Arc<LogHub>,
 ) -> Result<std::thread::JoinHandle<()>, ApiError> {
-    let _ = self_test_tx;
     std::thread::Builder::new()
         .name("macrobridge-hook-monitor".to_string())
         .spawn(move || {
@@ -2484,13 +2616,21 @@ fn spawn_hook_monitor(
                     continue;
                 }
 
-                // 移除已失效句柄并尝试重新安装（保留原有 self-test 开关状态在下次自检开启时生效）。
+                // 移除已失效句柄并尝试重新安装；重装后按“自检面板 || 按键高亮”并集恢复离散事件开关。
                 if let Some(old) = lock_or_poison(&hook_handle).take() {
                     old.stop();
                 }
                 match HookHandle::start(routing.clone(), senders.clone()) {
                     Ok(new_h) => {
-                        lock_or_poison(&hook_handle).replace(new_h);
+                        // 在 switches 临界区内设置并集并替换句柄（锁顺序：switches → hook_handle），
+                        // 确保重连后若“鼠标按键位置指示”仍开着，高亮能自动继续工作。
+                        input_switches.apply(
+                            |_| {},
+                            |target| {
+                                new_h.set_self_test_enabled(target);
+                                lock_or_poison(&hook_handle).replace(new_h);
+                            },
+                        );
                         consecutive_failures = 0;
                         hook_status_code.store(0, Ordering::Relaxed);
                         log_hub.info("检测到钩子异常退出，已自动重新安装并恢复");
@@ -2554,5 +2694,134 @@ mod tests {
         .expect("变更热键应走重注册");
         assert!(reloaded);
         assert_eq!(reload_calls.get(), 1);
+    }
+
+    #[test]
+    fn input_event_switches_keep_panel_and_key_flash_independent_and_sync_union() {
+        let switches = InputEventSwitches::new();
+        let targets = std::cell::RefCell::new(Vec::new());
+        let set_panel = |on: bool| {
+            switches.apply(
+                |s| s.panel_active.store(on, Ordering::Relaxed),
+                |target| targets.borrow_mut().push(target),
+            );
+        };
+        let set_flash = |on: bool| {
+            switches.apply(
+                |s| s.key_flash_active.store(on, Ordering::Relaxed),
+                |target| targets.borrow_mut().push(target),
+            );
+        };
+
+        set_panel(true);
+        assert!(switches.panel_active() && !switches.key_flash_active());
+        set_flash(true);
+        assert!(switches.panel_active() && switches.key_flash_active());
+        set_panel(false);
+        assert!(!switches.panel_active() && switches.key_flash_active());
+        set_flash(false);
+        assert!(!switches.panel_active() && !switches.key_flash_active());
+        set_flash(true);
+        set_panel(true);
+        set_flash(false);
+        assert!(switches.panel_active() && !switches.key_flash_active());
+        set_panel(false);
+
+        assert_eq!(
+            *targets.borrow(),
+            vec![true, true, true, false, true, true, true, false],
+            "钩子侧 set_self_test_enabled 目标必须始终是面板自检与按键高亮的并集"
+        );
+        assert!(!switches.hook_enabled());
+    }
+
+    #[test]
+    fn key_flash_event_filter_drops_injected_wheel_and_keyboard_but_keeps_physical_mouse() {
+        // 自有注入与第三方注入默认都忽略（只高亮真实物理鼠标事件）。
+        let self_injected = HookEvent::mouse_button(PhysicalMouseButton::Left, true, true, true, 1);
+        assert!(make_key_flash_event(&self_injected).is_none());
+        let third_party = HookEvent::mouse_button(PhysicalMouseButton::Left, true, true, false, 2);
+        assert!(make_key_flash_event(&third_party).is_none());
+
+        // 滚轮与键盘事件不进入按键位置高亮。
+        let wheel = HookEvent {
+            timestamp_micros: 3,
+            code: 0,
+            scan_code: 0,
+            kind: HookEventKind::Wheel,
+            flags: 0,
+            extra_data: 120,
+        };
+        assert!(make_key_flash_event(&wheel).is_none());
+        let key_down = HookEvent::keyboard(0x41, 0x1E, true, false, false, false, 4);
+        assert!(make_key_flash_event(&key_down).is_none());
+
+        // 普通物理鼠标 X1/X2/Middle 的按下/松开均保留，并携带正确的 button 枚举。
+        let cases = [
+            (PhysicalMouseButton::X1, true, SelfTestEventKind::MouseDown),
+            (PhysicalMouseButton::X1, false, SelfTestEventKind::MouseUp),
+            (PhysicalMouseButton::X2, true, SelfTestEventKind::MouseDown),
+            (PhysicalMouseButton::X2, false, SelfTestEventKind::MouseUp),
+            (
+                PhysicalMouseButton::Middle,
+                true,
+                SelfTestEventKind::MouseDown,
+            ),
+            (
+                PhysicalMouseButton::Middle,
+                false,
+                SelfTestEventKind::MouseUp,
+            ),
+            (
+                PhysicalMouseButton::Left,
+                true,
+                SelfTestEventKind::MouseDown,
+            ),
+            (
+                PhysicalMouseButton::Right,
+                false,
+                SelfTestEventKind::MouseUp,
+            ),
+        ];
+        for (button, down, expected_kind) in cases {
+            let ev = HookEvent::mouse_button(button, down, false, false, 10);
+            let fe = make_key_flash_event(&ev).expect("物理鼠标事件必须保留");
+            assert_eq!(fe.kind, expected_kind);
+            assert_eq!(fe.button, Some(button));
+            assert_eq!(fe.vk, Some(ev.code));
+            assert_eq!(fe.key, None);
+            assert!(!fe.is_injected);
+            assert!(!fe.is_self_injected);
+            assert!(!fe.would_trigger);
+        }
+    }
+
+    #[test]
+    fn modifier_snapshot_updates_only_for_modifier_keys() {
+        let mut mods = (false, false, false, false);
+        mods = update_modifier_snapshot(
+            mods,
+            &HookEvent::keyboard(0xA2, 0x1D, true, false, false, false, 1),
+        );
+        assert!(mods.0);
+        mods = update_modifier_snapshot(
+            mods,
+            &HookEvent::keyboard(0xA4, 0x38, true, false, false, false, 2),
+        );
+        assert!(mods.1);
+        mods = update_modifier_snapshot(
+            mods,
+            &HookEvent::keyboard(0x41, 0x1E, true, false, false, false, 3),
+        );
+        assert_eq!(mods, (true, true, false, false));
+        mods = update_modifier_snapshot(
+            mods,
+            &HookEvent::keyboard(0xA2, 0x1D, false, false, false, false, 4),
+        );
+        mods = update_modifier_snapshot(
+            mods,
+            &HookEvent::keyboard(0xA4, 0x38, false, false, false, false, 5),
+        );
+        assert_eq!(mods, (false, false, false, false));
     }
 }

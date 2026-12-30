@@ -10,7 +10,8 @@ use core_types::error_codes as codes;
 use core_types::{
     AppConfig, Binding, EngineRunState, HookEvent, HookEventKind, InputAction, MacroMouseButton,
     ParseOptions, PhysicalMouseButton, PlaybackMode, Profile, ProfileSwitchSource,
-    SaveCandidateRequest, SaveCandidatesRequest, SourceInput, TestSessionStatus, TriggerSpec,
+    SaveCandidateRequest, SaveCandidatesRequest, SelfTestEvent, SelfTestEventKind, SourceInput,
+    TestSessionStatus, TriggerSpec,
 };
 use engine::test_support::MockInputSink;
 use serde_json::json;
@@ -37,6 +38,18 @@ impl RecordingEventSink {
             .iter()
             .filter(|e| matches!(e, AppEvent::SelfTest(_)))
             .count()
+    }
+
+    fn key_flash_events(&self) -> Vec<SelfTestEvent> {
+        self.events
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .iter()
+            .filter_map(|e| match e {
+                AppEvent::KeyFlash(ev) => Some(ev.clone()),
+                _ => None,
+            })
+            .collect()
     }
 
     fn log_batch_events(&self) -> usize {
@@ -156,14 +169,16 @@ fn read_disk_config(dir: &std::path::Path) -> serde_json::Value {
     serde_json::from_slice(&bytes).expect("parse config.json json")
 }
 
-// ===== 1. 42 命令注册与主路径全覆盖冒烟 =====
+// ===== 1. 43 命令注册（42 冻结 + 阶段 2 增补 set_key_flash_enabled）与主路径全覆盖冒烟 =====
 
 #[test]
-fn contract_has_exactly_42_command_names() {
-    assert_eq!(core_types::ipc::ALL_COMMAND_NAMES.len(), 42);
+fn contract_has_exactly_43_command_names() {
+    assert_eq!(core_types::ipc::ALL_COMMAND_NAMES.len(), 43);
     let unique: std::collections::HashSet<&&str> =
         core_types::ipc::ALL_COMMAND_NAMES.iter().collect();
-    assert_eq!(unique.len(), 42);
+    assert_eq!(unique.len(), 43);
+    assert!(core_types::ipc::ALL_COMMAND_NAMES.contains(&"set_key_flash_enabled"));
+    assert_eq!(core_types::EVENT_KEY_FLASH, "engine://key-flash");
 }
 
 #[test]
@@ -267,6 +282,11 @@ fn smoke_41_service_command_methods_plus_admin_launch_boundary() {
     s.test_simulate_mouse_action(4).unwrap();
     s.stop_input_self_test().unwrap();
     s.cancel_request("some-request-id".to_string()).unwrap();
+    // 阶段 2 增补命令：幂等开关按键位置高亮（不影响面板自检状态）
+    s.set_key_flash_enabled(true).unwrap();
+    s.set_key_flash_enabled(true).unwrap();
+    s.set_key_flash_enabled(false).unwrap();
+    s.set_key_flash_enabled(false).unwrap();
 
     // 第 42 个命令 restart_as_admin 的第 ① 步为平台层 ShellExecuteW("runas") 封装，单测仅核对错误码映射纯函数。
     let uac_cancel = win_platform::permissions::map_shell_execute_error(1223);
@@ -1127,6 +1147,185 @@ fn self_test_gates_discrete_only_and_stop_releases_simulated_click() {
         s.test_simulate_mouse_action(1).unwrap_err().code,
         codes::CONFIG_SCHEMA_INVALID
     );
+}
+
+#[test]
+fn key_flash_toggle_is_independent_from_panel_self_test_and_does_not_cancel_sim_click() {
+    let h = new_harness();
+    let s = &h.service;
+
+    // 开启按键高亮不影响面板自检：未开启自检时模拟鼠标动作仍被拒绝。
+    s.set_key_flash_enabled(true).unwrap();
+    s.set_key_flash_enabled(true).unwrap(); // 幂等
+    assert_eq!(
+        s.test_simulate_mouse_action(4).unwrap_err().code,
+        codes::CONFIG_SCHEMA_INVALID
+    );
+
+    // 开启面板自检后，关闭按键高亮绝不能取消进行中的自检模拟会话。
+    s.update_settings({
+        let mut st = s.get_settings().unwrap();
+        st.click_hold_ms = 2_000;
+        st
+    })
+    .unwrap();
+    s.start_input_self_test().unwrap();
+    h.sink.clear_recorded();
+    s.test_simulate_mouse_action(5).unwrap(); // 默认映射 5 -> X2
+    wait_until("长保持模拟点击按下 X2", 1_000, || {
+        h.sink.all_actions().contains(&InputAction::MouseDown {
+            button: MacroMouseButton::X2,
+        })
+    });
+    s.set_key_flash_enabled(false).unwrap();
+    s.set_key_flash_enabled(false).unwrap(); // 幂等
+    std::thread::sleep(Duration::from_millis(120));
+    assert!(
+        !h.sink.all_actions().contains(&InputAction::MouseUp {
+            button: MacroMouseButton::X2,
+        }),
+        "关闭按键高亮不得取消自检模拟会话或提前松开 X2"
+    );
+    assert!(!h.sink.currently_held_inputs().is_empty());
+    // 面板自检标志未受影响：仍允许执行模拟鼠标动作。
+    s.test_simulate_mouse_action(4).unwrap();
+    // 关闭面板自检才取消模拟会话并释放 X2。
+    s.stop_input_self_test().unwrap();
+    wait_until(
+        "关闭自检立即取消模拟点击并释放 X2",
+        1_000,
+        || {
+            h.sink.all_actions().contains(&InputAction::MouseUp {
+                button: MacroMouseButton::X2,
+            }) && h.sink.currently_held_inputs().is_empty()
+        },
+    );
+    // 面板自检关闭后按键高亮仍可独立开启并推送事件。
+    s.set_key_flash_enabled(true).unwrap();
+    let base = h.events.key_flash_events().len();
+    s.inject_physical_event(HookEvent::mouse_button(
+        PhysicalMouseButton::X1,
+        true,
+        false,
+        false,
+        500,
+    ));
+    wait_until("按键高亮收到物理 X1 按下", 500, || {
+        h.events.key_flash_events().len() > base
+    });
+    s.set_key_flash_enabled(false).unwrap();
+}
+
+#[test]
+fn key_flash_pump_emits_low_latency_and_filters_injected_wheel_and_keyboard() {
+    let h = new_harness();
+    let s = &h.service;
+    s.set_key_flash_enabled(true).unwrap();
+
+    // 物理 X1 按下应立即推送（不套用自检面板 50ms 合批等待）。
+    let start = Instant::now();
+    s.inject_physical_event(HookEvent::mouse_button(
+        PhysicalMouseButton::X1,
+        true,
+        false,
+        false,
+        1_000,
+    ));
+    wait_until("高亮事件低延迟推送", 200, || {
+        !h.events.key_flash_events().is_empty()
+    });
+    let elapsed = start.elapsed();
+    assert!(
+        elapsed < Duration::from_millis(200),
+        "高亮事件延迟过高：{elapsed:?}"
+    );
+    {
+        let evs = h.events.key_flash_events();
+        let fe = evs.last().unwrap();
+        assert_eq!(fe.kind, SelfTestEventKind::MouseDown);
+        assert_eq!(fe.button, Some(PhysicalMouseButton::X1));
+    }
+
+    // X2 松开与 Middle 按下均保留并携带正确 button 枚举。
+    s.inject_physical_event(HookEvent::mouse_button(
+        PhysicalMouseButton::X2,
+        false,
+        false,
+        false,
+        2_000,
+    ));
+    s.inject_physical_event(HookEvent::mouse_button(
+        PhysicalMouseButton::Middle,
+        true,
+        false,
+        false,
+        3_000,
+    ));
+    wait_until("高亮收到 X2 松开与 Middle 按下", 300, || {
+        let evs = h.events.key_flash_events();
+        evs.iter().any(|e| {
+            e.kind == SelfTestEventKind::MouseUp && e.button == Some(PhysicalMouseButton::X2)
+        }) && evs.iter().any(|e| {
+            e.kind == SelfTestEventKind::MouseDown && e.button == Some(PhysicalMouseButton::Middle)
+        })
+    });
+
+    // 第三方注入、自有注入、滚轮与键盘均不得产生高亮事件。
+    let base = h.events.key_flash_events().len();
+    s.inject_physical_event(HookEvent::mouse_button(
+        PhysicalMouseButton::Left,
+        true,
+        true,
+        false,
+        4_000,
+    ));
+    s.inject_physical_event(HookEvent::mouse_button(
+        PhysicalMouseButton::Right,
+        true,
+        true,
+        true,
+        5_000,
+    ));
+    s.inject_physical_event(HookEvent {
+        timestamp_micros: 6_000,
+        code: 0,
+        scan_code: 0,
+        kind: HookEventKind::Wheel,
+        flags: 0,
+        extra_data: 120,
+    });
+    s.inject_physical_event(HookEvent::keyboard(
+        0x41, 0x1E, true, false, false, false, 7_000,
+    ));
+    std::thread::sleep(Duration::from_millis(120));
+    assert_eq!(
+        h.events.key_flash_events().len(),
+        base,
+        "注入/滚轮/键盘事件不得触发按键位置高亮"
+    );
+
+    // 关闭高亮后即使面板自检仍开启，也不再推送 key-flash 事件。
+    s.start_input_self_test().unwrap();
+    s.set_key_flash_enabled(false).unwrap();
+    let base2 = h.events.key_flash_events().len();
+    let st_base = h.events.self_test_count();
+    s.inject_physical_event(HookEvent::mouse_button(
+        PhysicalMouseButton::X1,
+        true,
+        false,
+        false,
+        8_000,
+    ));
+    wait_until("面板自检仍收到离散事件", 500, || {
+        h.events.self_test_count() > st_base
+    });
+    std::thread::sleep(Duration::from_millis(100));
+    assert_eq!(
+        h.events.key_flash_events().len(),
+        base2,
+        "关闭按键高亮后不得继续推送 engine://key-flash"
+    );
+    s.stop_input_self_test().unwrap();
 }
 
 // ===== 6. 方案删除边界、配置包原子导入、只读模式与隐私日志 =====

@@ -285,11 +285,21 @@ async function doDeleteMacro(unbindReferences: boolean) {
         </div>
 
         <div class="stack" style="gap: 6px; margin-bottom: 10px">
-          <div class="btn-row" style="flex-wrap: nowrap">
-            <NButton type="primary" size="small" block @click="enterImportMode('', 'auto', false)">
+          <div class="btn-row">
+            <NButton
+              type="primary"
+              size="small"
+              style="flex: 1; min-width: 0"
+              @click="enterImportMode('', 'auto', false)"
+            >
               导入 / 粘贴
             </NButton>
-            <NButton size="small" secondary block @click="enterImportMode('{LMB}', 'xmbc.simkeys', true)">
+            <NButton
+              size="small"
+              secondary
+              style="flex: 1; min-width: 0"
+              @click="enterImportMode('{LMB}', 'xmbc.simkeys', true)"
+            >
               新建手动宏
             </NButton>
           </div>

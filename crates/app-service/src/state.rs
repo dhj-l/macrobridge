@@ -120,7 +120,8 @@ impl ConfigState {
     }
 }
 
-/// 对外的 5 个冻结事件（类型安全枚举，`src-tauri` 转译为对应 `engine://...` 字符串事件名）。
+/// 对外的冻结事件（类型安全枚举，`src-tauri` 转译为对应 `engine://...` 字符串事件名）。
+/// `KeyFlash` 为阶段 2 增补的鼠标按键位置高亮事件（负载复用 `SelfTestEvent`）。
 #[derive(Debug, Clone)]
 pub enum AppEvent {
     Status(EngineStatusDto),
@@ -128,6 +129,7 @@ pub enum AppEvent {
     TasksChanged(TasksChangedEvent),
     Logs(LogsBatchEvent),
     SelfTest(SelfTestEvent),
+    KeyFlash(SelfTestEvent),
 }
 
 pub trait EventSink: Send + Sync {

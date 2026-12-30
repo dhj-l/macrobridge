@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onMounted, ref } from "vue";
+import { computed, nextTick, onBeforeUnmount, onMounted, reactive, ref } from "vue";
 import { useRouter } from "vue-router";
 import {
   NAlert,
@@ -22,6 +22,7 @@ import {
   triggerLabel,
 } from "../utils/labels";
 import MouseSlotCard from "../components/MouseSlotCard.vue";
+import MouseKeyIndicator from "../components/MouseKeyIndicator.vue";
 import BindingEditorModal from "../components/BindingEditorModal.vue";
 import HotkeyCaptureModal from "../components/HotkeyCaptureModal.vue";
 
@@ -95,6 +96,68 @@ function bindingForMouse(button: PhysicalMouseButton): Binding | null {
     ) ?? null
   );
 }
+
+// ===== 鼠标按键位置指示器联动：卡片高亮与点击图示直达绑定配置 =====
+const advancedNames = ref<Array<string | number> | null>(null);
+const slotFlash = reactive<Record<PhysicalMouseButton, boolean>>({
+  Left: false,
+  Right: false,
+  Middle: false,
+  X1: false,
+  X2: false,
+});
+const slotFlashTimers = new Map<PhysicalMouseButton, ReturnType<typeof setTimeout>>();
+const slotCardRefs = new Map<PhysicalMouseButton, HTMLElement>();
+
+function setSlotCardRef(button: PhysicalMouseButton, el: unknown): void {
+  const candidate =
+    el && typeof el === "object" && "$el" in el
+      ? (el as { $el?: unknown }).$el
+      : el;
+  if (candidate instanceof HTMLElement) {
+    slotCardRefs.set(button, candidate);
+  } else {
+    slotCardRefs.delete(button);
+  }
+}
+
+function pulseSlotCard(button: PhysicalMouseButton, ms = 650): void {
+  slotFlash[button] = true;
+  const existing = slotFlashTimers.get(button);
+  if (existing) clearTimeout(existing);
+  const timer = setTimeout(() => {
+    slotFlash[button] = false;
+    slotFlashTimers.delete(button);
+  }, ms);
+  slotFlashTimers.set(button, timer);
+}
+
+function onIndicatorFlash(button: PhysicalMouseButton, active: boolean): void {
+  slotFlash[button] = active;
+}
+
+async function onIndicatorConfigure(button: PhysicalMouseButton): Promise<void> {
+  if (button === "Left" || button === "Right") {
+    const names = Array.isArray(advancedNames.value)
+      ? [...advancedNames.value]
+      : advancedNames.value === null || advancedNames.value === undefined
+        ? []
+        : [advancedNames.value];
+    if (!names.includes("advanced")) names.push("advanced");
+    advancedNames.value = names;
+    await nextTick();
+  }
+  pulseSlotCard(button);
+  const card = slotCardRefs.get(button);
+  card?.scrollIntoView({ block: "nearest" });
+  openSlotEditor(button);
+}
+
+onBeforeUnmount(() => {
+  for (const timer of slotFlashTimers.values()) clearTimeout(timer);
+  slotFlashTimers.clear();
+  slotCardRefs.clear();
+});
 
 const keyboardBindings = computed(() =>
   (viewedProfile.value?.bindings ?? []).filter(
@@ -508,12 +571,20 @@ function onKeyboardCaptured(combo: HotkeyCombo | null) {
             <h2 class="panel-title">常用鼠标槽位</h2>
             <span class="muted">默认只展示侧键与中键，避免误改左/右键</span>
           </div>
+          <MouseKeyIndicator
+            :profile="viewedProfile"
+            :macros="engineStore.macros"
+            @configure="onIndicatorConfigure"
+            @flash-card="onIndicatorFlash"
+          />
           <div class="slot-grid">
             <MouseSlotCard
               title="X1（后退侧键）"
               button="X1"
               :binding="bindingForMouse('X1')"
               :macros="engineStore.macros"
+              :press-flash="slotFlash.X1"
+              :ref="(el) => setSlotCardRef('X1', el)"
               @configure="openSlotEditor('X1')"
               @unbind="bindingForMouse('X1') && unbind(bindingForMouse('X1')!)"
               @edit-macro="editMacroJump"
@@ -523,6 +594,8 @@ function onKeyboardCaptured(combo: HotkeyCombo | null) {
               button="X2"
               :binding="bindingForMouse('X2')"
               :macros="engineStore.macros"
+              :press-flash="slotFlash.X2"
+              :ref="(el) => setSlotCardRef('X2', el)"
               @configure="openSlotEditor('X2')"
               @unbind="bindingForMouse('X2') && unbind(bindingForMouse('X2')!)"
               @edit-macro="editMacroJump"
@@ -532,13 +605,15 @@ function onKeyboardCaptured(combo: HotkeyCombo | null) {
               button="Middle"
               :binding="bindingForMouse('Middle')"
               :macros="engineStore.macros"
+              :press-flash="slotFlash.Middle"
+              :ref="(el) => setSlotCardRef('Middle', el)"
               @configure="openSlotEditor('Middle')"
               @unbind="bindingForMouse('Middle') && unbind(bindingForMouse('Middle')!)"
               @edit-macro="editMacroJump"
             />
           </div>
 
-          <NCollapse style="margin-top: 12px">
+          <NCollapse v-model:expanded-names="advancedNames" style="margin-top: 12px">
             <NCollapseItem name="advanced" title="高级鼠标槽位：左键 / 右键（⚠ 防误触警示）">
               <NAlert type="warning" :bordered="false" style="margin-bottom: 10px">
                 ⚠ 左键与右键是 Windows 日常操作的核心按键。若给左/右键绑定宏并开启「拦截原键」，正常点击行为将被接管。建议优先使用侧键/中键或键盘热键；如已拦截左/右键，可随时关闭顶部总开关恢复鼠标。
@@ -550,6 +625,8 @@ function onKeyboardCaptured(combo: HotkeyCombo | null) {
                   :binding="bindingForMouse('Left')"
                   :macros="engineStore.macros"
                   danger
+                  :press-flash="slotFlash.Left"
+                  :ref="(el) => setSlotCardRef('Left', el)"
                   @configure="openSlotEditor('Left')"
                   @unbind="bindingForMouse('Left') && unbind(bindingForMouse('Left')!)"
                   @edit-macro="editMacroJump"
@@ -560,6 +637,8 @@ function onKeyboardCaptured(combo: HotkeyCombo | null) {
                   :binding="bindingForMouse('Right')"
                   :macros="engineStore.macros"
                   danger
+                  :press-flash="slotFlash.Right"
+                  :ref="(el) => setSlotCardRef('Right', el)"
                   @configure="openSlotEditor('Right')"
                   @unbind="bindingForMouse('Right') && unbind(bindingForMouse('Right')!)"
                   @edit-macro="editMacroJump"

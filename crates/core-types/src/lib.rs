@@ -66,8 +66,8 @@ pub use engine_contract::{
 };
 pub use events::{
     EngineStatusEvent, LogsBatchEvent, ProfileChangedEvent, SelfTestEvent, SelfTestEventKind,
-    TasksChangedEvent, EVENT_ENGINE_STATUS, EVENT_LOGS, EVENT_PROFILE_CHANGED, EVENT_SELF_TEST,
-    EVENT_TASKS_CHANGED,
+    TasksChangedEvent, EVENT_ENGINE_STATUS, EVENT_KEY_FLASH, EVENT_LOGS, EVENT_PROFILE_CHANGED,
+    EVENT_SELF_TEST, EVENT_TASKS_CHANGED,
 };
 pub use ghub::{
     map_ghub_action_button, map_ghub_action_button_with_map, map_ghub_event_arg_to_trigger_mouse,
