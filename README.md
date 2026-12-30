@@ -1,0 +1,155 @@
+# MacroBridge
+
+MacroBridge 是一款 Windows x64 本地桌面工具，用于把 **XMBC SimKeys 文本** 与 **罗技 G HUB Lua 文本** 中的安全静态子集统一编译为受限 IR（中间表示），再由软件内部状态机解释执行，从而实现跨品牌的鼠标宏复用。
+
+它**不执行任何外部代码、不创建 Lua 虚拟机、不提供驱动或反作弊绕过能力**；所有解析、校验与执行均在严格的静态白名单与安全边界内完成。
+
+- 发布版本与安装包：[GitHub Releases](https://github.com/dhj-l/macrobridge/releases)
+- 许可证：[MIT](LICENSE)
+
+## 主要功能
+
+- **多来源宏导入**：解析 XMBC SimKeys 与 G HUB Lua（安全静态子集），生成统一 IR；对不支持的语法明确报错，不静默忽略或伪造结果。
+- **宏库管理**：宏列表与详情、步骤预览、诊断信息、XMBC 导出与回编译、宏试运行。
+- **方案配置**：鼠标按键槽位与触发绑定（含单次、按住循环、按下/松开配对等模式），支持热键、按键识别模式（点击物理鼠标键直接录入，左键永不屏蔽，识别期间只投递自测事件、不触发宏）。
+- **运行控制与监控**：总开关（默认 `Ctrl+Alt+M`）、急停（默认 `Ctrl+Alt+Shift+F12`）、实时任务状态、运行日志与自检。
+- **本地数据管理**：方案/宏配置原子写入、Schema 版本校验、配置包导入导出。
+
+## 技术架构
+
+| 路径 | 职责 |
+|---|---|
+| `crates/core-types` | 领域模型、受限 IR、键表与扫描码、错误码、IPC 契约与 Schema 定义 |
+| `crates/source-xmbc` | XMBC SimKeys 解析与导出（白名单标签，禁用危险标签如 `{RUN:...}`） |
+| `crates/source-ghub-lua` | G HUB Lua 静态子集解析（仅 AST 静态分析，不创建 Lua VM） |
+| `crates/engine` | 纯状态机执行引擎（不直接调用系统输入 API，不阻塞等待） |
+| `crates/win-platform` | Windows 低层钩子、`SendInput`、全局热键、高精度定时器等平台能力 |
+| `crates/profile-store` | 配置存储、原子写盘、导入预览与配置包合并 |
+| `crates/app-service` | 应用服务层：引擎调度、事件聚合、日志、权限与生命周期协调 |
+| `apps/desktop` | Vue 3 + Naive UI 前端界面与 Tauri 2 桌面壳层 |
+| `docs/schema/api.schema.json` | 机器生成的 IPC JSON Schema（与 Rust 类型保持同步） |
+| `fixtures` | 解析器、引擎与配置存储的测试夹具 |
+| `scripts` | 本地构建、签名、清单检查与发布产物校验脚本 |
+
+核心设计：
+
+- **统一受限 IR**：外部文本只在导入时解析一次，经静态校验后成为不可变强类型 IR，运行时只解释已编译程序。
+- **安全边界**：宏任务具备独立输入账本、逆序释放与释放屏障；自有注入事件通过 `dwExtraInfo` 魔术值识别，避免自触发。
+- **Fail-Closed**：急停、取消、异常保护会取消任务并释放所有已按下输入，总开关关闭后需用户显式恢复。
+- **IPC 契约单一事实源**：以 `crates/core-types` 为准；修改后运行 `pnpm api:generate` 同步 `apps/desktop/src/types/api.ts` 与 `docs/schema/api.schema.json`，`pnpm api:check` 在 CI 中校验无漂移。
+
+## 环境要求
+
+- Windows 10/11 x64
+- [Rust](https://rustup.rs/) `1.101.0`（`rust-toolchain.toml` 会由 rustup 自动安装，含 `rustfmt` 与 `clippy`）
+- Visual Studio 2022 Build Tools（MSVC v143 x64 生成工具与 Windows SDK）
+- Node.js 24 与 pnpm `10.2.0`
+- WebView2 Runtime（Windows 11 自带；Windows 10 通常已随 Edge 安装）
+
+> 仓库内 `.cargo/config.toml` 默认使用 `rsproxy.cn` 镜像加速 crates 下载。如在其他网络环境下构建，可将其中的 `[source.crates-io]` 替换配置注释或删除后改用 crates.io。
+
+## 快速开始
+
+```powershell
+# 安装前端依赖（冻结锁文件）
+pnpm install --frozen-lockfile
+
+# 校验生成的 TypeScript 类型与 JSON Schema 是否与 Rust 契约一致
+pnpm api:check
+
+# 前端类型检查与构建
+pnpm --dir apps/desktop typecheck
+pnpm --dir apps/desktop build
+
+# Rust 全工作区测试
+cargo test --workspace
+```
+
+### 开发模式
+
+在 Tauri 窗口中运行完整应用（前端热更新 + Rust 后端）：
+
+```powershell
+pnpm --dir apps/desktop tauri dev
+```
+
+仅在浏览器中调试前端界面（自动使用内存 Mock 传输层，不启动 Rust 后端）：
+
+```powershell
+pnpm --dir apps/desktop dev
+# 打开 http://localhost:1420
+```
+
+### 质量检查（与 CI 一致）
+
+```powershell
+pnpm api:check
+pnpm --dir apps/desktop typecheck
+pnpm --dir apps/desktop lint
+pnpm --dir apps/desktop test:ui
+pnpm --dir apps/desktop build
+cargo fmt --all -- --check
+cargo clippy --workspace --all-targets -- -D warnings
+cargo test --workspace -- --test-threads=4
+```
+
+如果 PowerShell 中未加载 MSVC 环境或 `cargo` 不在 `PATH`，可使用仓库脚本：
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File scripts/cargo-msvc.ps1 test --workspace
+```
+
+### 构建安装包
+
+普通构建：
+
+```powershell
+pnpm --dir apps/desktop tauri build
+```
+
+产物位于 `target/release/`：
+
+- `macrobridge-desktop.exe`：主程序
+- `bundle/nsis/MacroBridge_0.1.0_x64-setup.exe`：NSIS 安装包（`perMachine` 模式）
+
+### 签名 Release 构建（UIAccess）
+
+Release 版主程序嵌入 `uiAccess="true"` 清单，用于在无需以管理员身份运行的情况下向更高完整性级别的窗口发送输入。Windows 要求此类程序必须带有受信任的有效签名，因此本地开发需先生成本机自签名证书并信任其根证书，再通过脚本在正确的打包时机签名：
+
+```powershell
+# 1. 生成本机自签名开发证书（私钥保留在当前用户证书存储中，不导出）
+powershell -NoProfile -ExecutionPolicy Bypass -File scripts/setup-uiaccess-dev-cert.ps1
+
+# 2. 将根证书导入本机受信任根存储（会触发一次 UAC 确认，可双击运行）
+.\scripts\install-trusted-dev-cert.cmd
+
+# 3. 构建并签名 Release 可执行文件与 NSIS 安装包
+powershell -NoProfile -ExecutionPolicy Bypass -File scripts/build-signed-release.ps1
+
+# 4. 校验产物签名、清单与安装后副本
+powershell -NoProfile -ExecutionPolicy Bypass -File scripts/verify-release-artifacts.ps1
+```
+
+说明：上述自签名证书仅适合本机开发与内部测试；面向普通用户的公开发行应使用正规代码签名证书。安装到 `C:\Program Files\MacroBridge` 需要管理员权限。
+
+## 安全边界与非目标
+
+- 不运行原始 Lua，不创建任何 Lua 虚拟机；仅对白名单静态子集做解析与静态求值。
+- 不执行外部程序、不提供网络/剪贴板/Shell 等危险操作；XMBC `{RUN:...}` 等标签恒被拒绝。
+- 不提供内核驱动、不尝试绕过反作弊或操作系统安全机制。
+- 动态循环、未知标签、无法无损导出的 IR 均明确返回错误或列明原因，绝不静默降级。
+- 请仅在合法合规的场景中使用本软件，并遵守相关游戏/软件的服务条款；因使用本软件产生的任何账号处罚或损失由使用者自行承担。
+
+## 贡献指南
+
+欢迎提交 Issue 与 Pull Request：
+
+1. 从 `main` 创建分支并完成修改。
+2. 保持与 CI 一致：`cargo fmt --all -- --check`、`cargo clippy --workspace --all-targets -- -D warnings`、`cargo test --workspace`、前端检查与 `pnpm api:check` 全部通过。
+3. 修改 `crates/core-types` 后必须运行 `pnpm api:generate` 同步生成文件，**不要手动编辑** `apps/desktop/src/types/api.ts` 与 `docs/schema/api.schema.json`。
+4. 新增或修改解析/执行行为时，请同步补充 `fixtures/` 用例与自动化测试。
+5. 遵守上述安全边界，不接受绕过白名单、执行外部代码或反作弊规避类改动。
+
+## 许可证
+
+本项目基于 [MIT License](LICENSE) 开源。
