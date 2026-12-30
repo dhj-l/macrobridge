@@ -53,6 +53,7 @@ const hookInfo = computed(() =>
 );
 
 const isAdmin = computed(() => Boolean(engineStore.engineStatus?.isAdmin));
+const uiAccess = computed(() => engineStore.engineStatus?.uiAccess === true);
 
 async function runAction(fn: () => Promise<unknown>, okText?: string) {
   busy.value = true;
@@ -100,10 +101,11 @@ function onEmergency() {
 
 function onRestartAsAdmin() {
   dialog.warning({
-    title: "以管理员身份重启 MacroBridge",
+    title: "以管理员身份重启 MacroBridge（兜底方式）",
     content:
-      "执行顺序：① 先弹出 Windows UAC 提权窗口请求启动管理员新实例（您在 UAC 点“取消”时，当前软件原样保持运行）；② 新实例启动成功后，旧实例才安全停宏释放按键、卸载钩子并退出。\n" +
-      "如果您在 UAC 窗口点击“取消”，当前软件会继续保持运行，不会退出。是否在继续？",
+      "优先推荐按指引把签名版安装到 Program Files 以启用 UIAccess（日常普通权限即可向高权限窗口发送输入）。\n" +
+      "管理员重启仅作为兜底：执行顺序：① 先弹出 Windows UAC 提权窗口请求启动管理员新实例（您在 UAC 点“取消”时，当前软件原样保持运行）；② 新实例启动成功后，旧实例才安全停宏释放按键、卸载钩子并退出。\n" +
+      "如果您在 UAC 窗口点击“取消”，当前软件会继续保持运行，不会退出。是否继续？",
     positiveText: "确认并重启",
     negativeText: "取消",
     onPositiveClick: async () => {
@@ -204,10 +206,32 @@ function onRestartAsAdmin() {
         </div>
       </NTooltip>
 
-      <NTag v-if="isAdmin" type="success" size="small" :bordered="false">管理员权限</NTag>
-      <NButton v-else size="tiny" secondary @click="onRestartAsAdmin">
-        普通权限 · 以管理员身份重启
-      </NButton>
+      <NTag v-if="isAdmin" type="success" size="small" :bordered="false">
+        管理员权限运行
+      </NTag>
+      <template v-else>
+        <NTooltip v-if="uiAccess">
+          <template #trigger>
+            <NTag type="info" size="small" :bordered="false">
+              普通权限 · UIAccess 已启用
+            </NTag>
+          </template>
+          <div style="max-width: 260px; font-size: 12px; line-height: 1.5">
+            已获得微软 UIAccess 豁免，无需管理员身份即可向高权限窗口发送输入。
+          </div>
+        </NTooltip>
+        <NTooltip v-else>
+          <template #trigger>
+            <NTag size="small" :bordered="false">
+              普通权限 · 未开启 UIAccess
+            </NTag>
+          </template>
+          <div style="max-width: 260px; font-size: 12px; line-height: 1.5">
+            未签名或不在 Program Files 目录时 UIAccess 不生效；如需跨权限运行可点「以管理员身份重启」，或按指引安装签名版。
+          </div>
+        </NTooltip>
+        <NButton size="tiny" secondary @click="onRestartAsAdmin">以管理员身份重启</NButton>
+      </template>
     </div>
   </header>
 </template>

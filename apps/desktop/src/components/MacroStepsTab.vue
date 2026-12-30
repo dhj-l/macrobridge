@@ -1,6 +1,16 @@
 <script setup lang="ts">
 import { computed, ref, watch } from "vue";
-import { NAlert, NButton, NInput, NInputNumber, NSelect, NTag, useMessage } from "naive-ui";
+import {
+  NAlert,
+  NButton,
+  NInput,
+  NInputNumber,
+  NModal,
+  NSelect,
+  NTag,
+  useDialog,
+  useMessage,
+} from "naive-ui";
 import {
   invokeCommand,
   toApiError,
@@ -38,6 +48,7 @@ import {
   mouseButtonLabel,
 } from "../utils/labels";
 import { extractDiagnostics } from "../utils/diagnostics";
+import { raiseShortHoldMs } from "../utils/macroDuration";
 import KeyRefEditor from "./KeyRefEditor.vue";
 import DiagnosticList from "./DiagnosticList.vue";
 
@@ -59,6 +70,7 @@ const emit = defineEmits<{
 }>();
 
 const message = useMessage();
+const dialog = useDialog();
 const engineStore = useEngineStore();
 
 const draftProgram = ref<IrProgram>(cloneIrProgram(props.macro.program));
@@ -321,6 +333,57 @@ function discardDraft() {
   message.info("已放弃本地草稿修改，恢复为当前生效版本");
 }
 
+// ===== 批量调整保持时长（只提升 key_tap / mouse_click 中过短或为空的 holdMs） =====
+const holdAdjustOpen = ref(false);
+const holdAdjustMinMs = ref<number | null>(30);
+
+const holdAdjustResult = computed(() => {
+  const minMs = holdAdjustMinMs.value;
+  if (typeof minMs !== "number" || !Number.isInteger(minMs) || minMs < 1 || minMs > 500) {
+    return null;
+  }
+  return raiseShortHoldMs(draftProgram.value, minMs);
+});
+
+function confirmHoldAdjust() {
+  const res = holdAdjustResult.value;
+  const minMs = holdAdjustMinMs.value;
+  if (!res || typeof minMs !== "number" || res.changedCount === 0) return;
+  dialog.warning({
+    title: "确认批量调整保持时长？",
+    content: `将把当前草稿中 ${res.changedCount} 处 key_tap / mouse_click 的 holdMs 提升到至少 ${minMs} ms，并直接通过 apply_macro_ir_draft 原子保存为新 revision（不可撤销，可随后手动改回）。`,
+    positiveText: "确认调整并保存",
+    negativeText: "取消",
+    onPositiveClick: async () => {
+      applying.value = true;
+      applyError.value = null;
+      try {
+        const detail = await invokeCommand("apply_macro_ir_draft", {
+          id: props.macro.id,
+          draftIr: res.program,
+        });
+        draftProgram.value = cloneIrProgram(detail.program);
+        loadNodeFormFromSelection();
+        await engineStore.refreshMacros();
+        holdAdjustOpen.value = false;
+        message.success(
+          `已批量调整 ${res.changedCount} 处保持时长，revision 更新为 ${detail.revision}`,
+        );
+        emit("applied", detail);
+      } catch (e) {
+        const err = toApiError(e);
+        applyError.value = {
+          code: err.code,
+          message: err.message,
+          diagnostics: extractDiagnostics(err.details),
+        };
+      } finally {
+        applying.value = false;
+      }
+    },
+  });
+}
+
 // 表单安全读取辅助（避免模板联合类型收窄歧义）
 function numProp(name: string): number | null {
   const v = (nodeForm.value as unknown as Record<string, unknown>)[name];
@@ -383,6 +446,7 @@ function onLocateDiagnostic(nodePath: string) {
         <span class="muted small-text">节点总数：{{ macro.nodeCount }}</span>
       </div>
       <div class="btn-row">
+        <NButton size="small" secondary @click="holdAdjustOpen = true">批量调整保持时长…</NButton>
         <NButton size="small" secondary :disabled="!dirty" @click="discardDraft">放弃草稿</NButton>
         <NButton type="primary" size="small" :disabled="!dirty" :loading="applying" @click="applyDraft">
           应用修改
@@ -732,5 +796,47 @@ function onLocateDiagnostic(nodePath: string) {
         </div>
       </div>
     </div>
+
+    <NModal
+      :show="holdAdjustOpen"
+      preset="card"
+      title="批量调整保持时长"
+      style="width: 460px; max-width: 94vw"
+      @update:show="(v: boolean) => (holdAdjustOpen = v)"
+    >
+      <div class="stack" style="gap: 12px">
+        <div>
+          <div class="field-label">最小保持时长 minHoldMs（1～500 ms）</div>
+          <NInputNumber
+            v-model:value="holdAdjustMinMs"
+            :min="1"
+            :max="500"
+            :precision="0"
+            style="width: 200px"
+          />
+        </div>
+        <NAlert type="info" :bordered="false">
+          只调整 key_tap 与 mouse_click 中 holdMs 为空或小于该值的节点，不改 delay_ms 和 key_down / mouse_down 等节点；包含嵌套 sequence / repeat_times。
+        </NAlert>
+        <div v-if="holdAdjustResult" class="small-text">
+          当前草稿预计影响
+          <strong>{{ holdAdjustResult.changedCount }}</strong>
+          处节点。
+          <span v-if="holdAdjustResult.changedCount === 0">（无需调整，可直接关闭）</span>
+        </div>
+        <div v-else class="text-warning small-text">请输入 1～500 的整数毫秒。</div>
+        <div class="btn-row" style="justify-content: flex-end">
+          <NButton secondary @click="holdAdjustOpen = false">取消</NButton>
+          <NButton
+            type="primary"
+            :loading="applying"
+            :disabled="!holdAdjustResult || holdAdjustResult.changedCount === 0"
+            @click="confirmHoldAdjust"
+          >
+            确认调整并保存
+          </NButton>
+        </div>
+      </div>
+    </NModal>
   </div>
 </template>

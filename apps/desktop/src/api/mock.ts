@@ -80,6 +80,7 @@ interface MockStore {
   keyFlashActive: boolean;
   keyFlashCleanup: (() => void) | null;
   keyFlashTimers: Set<ReturnType<typeof setTimeout>>;
+  mouseIdentActive: boolean;
   todayTriggerCount: number;
   rateLimitedCount: number;
   selfInjectedFilteredCount: number;
@@ -371,6 +372,7 @@ function seedStore(): MockStore {
     keyFlashActive: false,
     keyFlashCleanup: null,
     keyFlashTimers: new Set(),
+    mouseIdentActive: false,
     todayTriggerCount: 0,
     rateLimitedCount: 0,
     selfInjectedFilteredCount: 0,
@@ -668,6 +670,7 @@ export function createMockTransport(): IpcTransport {
       profileGeneration: state.generation,
       hookStatus: state.hookStatus,
       isAdmin: state.isAdmin,
+      uiAccess: false,
       activeTaskCount: state.runningTasks.size,
       maxConcurrentTasks: state.config.settings.maxConcurrentTasks,
       todayTriggerCount: state.todayTriggerCount,
@@ -1297,7 +1300,7 @@ export function createMockTransport(): IpcTransport {
     command: C,
     rawArgs: CommandArgs<C>,
   ): Promise<CommandResult<C>> {
-    // 非泛型分发器配合 exhaustive never 检查保证所有命令（42 冻结 + set_key_flash_enabled）有显式处理分支
+    // 非泛型分发器配合 exhaustive never 检查保证所有命令（42 冻结 + set_key_flash_enabled + set_mouse_identification_mode）有显式处理分支
     const result = await dispatch(command, rawArgs as never);
     return result as CommandResult<C>;
   }
@@ -2209,6 +2212,22 @@ export function createMockTransport(): IpcTransport {
         } else {
           if (state.keyFlashCleanup) state.keyFlashCleanup();
           if (was) pushLog("info", "鼠标按键位置高亮已关闭");
+        }
+        return null;
+      }
+      case "set_mouse_identification_mode": {
+        const a = args as CommandArgs<"set_mouse_identification_mode">;
+        const was = state.mouseIdentActive;
+        state.mouseIdentActive = a.enabled;
+        if (a.enabled) {
+          if (!was) {
+            pushLog(
+              "info",
+              "已开启鼠标按键识别模式（Mock：右键/中键/X1/X2 仅高亮识别，屏蔽默认行为且不触发宏，左键保持正常）",
+            );
+          }
+        } else if (was) {
+          pushLog("info", "已关闭鼠标按键识别模式，已恢复鼠标默认行为");
         }
         return null;
       }

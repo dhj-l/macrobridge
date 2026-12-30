@@ -160,6 +160,13 @@ pub struct SetKeyFlashEnabledArgs {
     pub enabled: bool,
 }
 
+/// 方案页「按键识别模式」：开启后仅识别右键/中键/X1/X2 并高亮，屏蔽系统默认行为且不触发宏（幂等，兼作心跳续期）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct SetMouseIdentificationModeArgs {
+    pub enabled: bool,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct StopTaskArgs {
@@ -278,6 +285,7 @@ pub const ALL_COMMAND_NAMES: &[&str] = &[
     "test_simulate_mouse_action",
     "cancel_request",
     "set_key_flash_enabled",
+    "set_mouse_identification_mode",
 ];
 
 fn cmd<R: JsonSchema>(gen: &mut SchemaGenerator) -> Value {
@@ -467,6 +475,10 @@ pub fn collect_all_schemas() -> Value {
     cmd_props.insert(
         "set_key_flash_enabled".into(),
         cmd_with::<SetKeyFlashEnabledArgs, ()>(&mut gen),
+    );
+    cmd_props.insert(
+        "set_mouse_identification_mode".into(),
+        cmd_with::<SetMouseIdentificationModeArgs, ()>(&mut gen),
     );
 
     let mut ev_props = Map::new();

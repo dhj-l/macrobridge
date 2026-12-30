@@ -16,6 +16,13 @@ pub fn is_elevated() -> bool {
     win32::sysinfo::is_process_elevated()
 }
 
+/// 检测当前进程令牌是否真正持有 Windows `UIAccess` 特权（`GetTokenInformation(TokenUIAccess=26)`）。
+/// 只有清单 `uiAccess="true"` + 受信任根链签名 + 位于安全目录（如 `%ProgramFiles%`）同时满足时才返回 `true`；
+/// 任何 Win32 失败均安全返回 `false`（不 panic）。
+pub fn has_ui_access() -> bool {
+    win32::sysinfo::has_ui_access()
+}
+
 /// 查询系统 ANSI 代码页（`GetACP()`）并映射为 `encoding_rs` 编码；未知代码页返回 `None`。
 pub fn system_ansi_encoding() -> Option<&'static encoding_rs::Encoding> {
     let cp = win32::sysinfo::system_ansi_codepage();
@@ -158,6 +165,12 @@ mod tests {
     #[test]
     fn is_elevated_query_does_not_panic() {
         let _elevated: bool = is_elevated();
+    }
+
+    #[test]
+    fn has_ui_access_query_returns_bool_without_panicking() {
+        // 测试环境未签名/不在 Program Files 时通常为 false；若运行环境已授权返回 true 也接受，不断言死值。
+        let _ui_access: bool = has_ui_access();
     }
 
     #[test]

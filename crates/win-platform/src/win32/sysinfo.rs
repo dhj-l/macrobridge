@@ -5,7 +5,9 @@ use core::ffi::c_void;
 use windows::core::PCWSTR;
 use windows::Win32::Foundation::{CloseHandle, GetLastError, ERROR_ALREADY_EXISTS, HANDLE};
 use windows::Win32::Globalization::GetACP;
-use windows::Win32::Security::{GetTokenInformation, TokenElevation, TOKEN_ELEVATION, TOKEN_QUERY};
+use windows::Win32::Security::{
+    GetTokenInformation, TokenElevation, TokenUIAccess, TOKEN_ELEVATION, TOKEN_QUERY,
+};
 use windows::Win32::System::Threading::{
     CreateMutexW, GetCurrentProcess, OpenProcessToken, ReleaseMutex,
 };
@@ -84,6 +86,34 @@ pub(crate) fn is_process_elevated() -> bool {
         .is_ok()
     };
     ok && elevation.TokenIsElevated != 0
+}
+
+/// 查询当前进程令牌的 `TokenUIAccess`（信息类 26）：返回非 0 DWORD 表示真正持有 UIAccess 特权。
+/// 任何 Win32 调用失败均安全返回 `false`（绝不 panic）。
+pub(crate) fn has_ui_access() -> bool {
+    // SAFETY: GetCurrentProcess 返回当前进程的伪句柄常量，调用本身无副作用且无需关闭。
+    let process = unsafe { GetCurrentProcess() };
+    let mut token = HANDLE::default();
+    // SAFETY: process 为有效伪句柄，&mut token 指向栈上有效 HANDLE 变量，OpenProcessToken 成功时返回有效令牌句柄。
+    let opened = unsafe { OpenProcessToken(process, TOKEN_QUERY, &mut token).is_ok() };
+    if !opened || token.0.is_null() {
+        return false;
+    }
+    let guard = OwnedKernelHandle(token);
+    let mut ui_access = 0_u32;
+    let mut return_len = 0_u32;
+    // SAFETY: guard.0 为未关闭的有效访问令牌句柄；ui_access 指向大小为 u32 的可写内存，长度参数匹配。
+    let ok = unsafe {
+        GetTokenInformation(
+            guard.0,
+            TokenUIAccess,
+            Some(std::ptr::from_mut(&mut ui_access).cast::<c_void>()),
+            std::mem::size_of::<u32>() as u32,
+            &mut return_len,
+        )
+        .is_ok()
+    };
+    ok && ui_access != 0
 }
 
 pub(crate) fn system_ansi_codepage() -> u32 {

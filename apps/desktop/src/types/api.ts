@@ -311,6 +311,10 @@ export interface CommandContractMap {
     args: SetMasterEnabledArgs;
     result: EngineStatusDto;
   };
+  set_mouse_identification_mode: {
+    args: SetMouseIdentificationModeArgs;
+    result: null;
+  };
   start_input_self_test: {
     args: NoArgs;
     result: null;
@@ -533,6 +537,10 @@ export interface EngineStatusDto {
   selfInjectedFilteredCount: number;
   statusMessage?: string | null;
   todayTriggerCount: number;
+  /**
+   * 当前进程是否真正持有 Windows `UIAccess` 特权（`TokenUIAccess` 非 0；阶段 2 追加字段，默认 false）。
+   */
+  uiAccess?: boolean;
 }
 export interface TestSessionDto {
   countdownMs: number;
@@ -808,6 +816,12 @@ export interface SetKeyFlashEnabledArgs {
   enabled: boolean;
 }
 export interface SetMasterEnabledArgs {
+  enabled: boolean;
+}
+/**
+ * 方案页「按键识别模式」：开启后仅识别右键/中键/X1/X2 并高亮，屏蔽系统默认行为且不触发宏（幂等，兼作心跳续期）。
+ */
+export interface SetMouseIdentificationModeArgs {
   enabled: boolean;
 }
 export interface StopTaskArgs {

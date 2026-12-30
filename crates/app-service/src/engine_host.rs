@@ -102,7 +102,9 @@ pub struct EngineHostContext {
     pub timer: Arc<HighResWaitTimer>,
     pub hook_handle: Arc<Mutex<Option<HookHandle>>>,
     pub hook_status_code: Arc<AtomicU8>,
+    pub input_switches: Arc<crate::service::InputEventSwitches>,
     pub is_admin: bool,
+    pub ui_access: bool,
     pub win_sink: Option<Arc<Mutex<WinSendInputBackend>>>,
     pub live_test: Arc<LiveTestShared>,
     pub log_hub: Arc<LogHub>,
@@ -187,6 +189,12 @@ fn schedule_hotkey_profile_switch(
             cfg.config.active_profile_id = id;
         }
         let _ = ctx.flush_tx.try_send(());
+        crate::service::disable_identification_now(
+            &ctx.input_switches,
+            &ctx.hook_handle,
+            &ctx.log_hub,
+            "热键切换方案",
+        );
         clear_hook_suppression(&ctx.hook_handle);
     }
 }
@@ -261,6 +269,12 @@ fn handle_hotkey_action(
                 cfg.config.master_enabled = next;
             }
             let _ = ctx.flush_tx.try_send(());
+            crate::service::disable_identification_now(
+                &ctx.input_switches,
+                &ctx.hook_handle,
+                &ctx.log_hub,
+                "热键切换总开关",
+            );
             clear_hook_suppression(&ctx.hook_handle);
         }
         HotkeyAction::EmergencyStop => {
@@ -271,6 +285,12 @@ fn handle_hotkey_action(
                 cfg.config.master_enabled = false;
             }
             let _ = ctx.flush_tx.try_send(());
+            crate::service::disable_identification_now(
+                &ctx.input_switches,
+                &ctx.hook_handle,
+                &ctx.log_hub,
+                "热键急停",
+            );
             clear_hook_suppression(&ctx.hook_handle);
         }
     }
@@ -320,6 +340,10 @@ pub fn run_engine_host(
     let mut last_live_rev = ctx.live_test.revision();
     let mut ready_tx = Some(ready_tx);
     let mut pending_profile_events: Vec<core_types::ProfileChangedEvent> = Vec::new();
+    // 真实物理触发宏任务启动日志：按任务/绑定 ID 记录已见集合与 500ms 节流时间戳。
+    let mut seen_task_ids: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut start_log_at: std::collections::HashMap<String, Instant> =
+        std::collections::HashMap::new();
 
     loop {
         if ctx.shutdown.load(Ordering::Acquire) {
@@ -424,6 +448,7 @@ pub fn run_engine_host(
         // 同步钩子路由快照与实时状态快照。
         let stats = engine.runtime_stats();
         let tasks = engine.running_tasks();
+        log_macro_task_starts(&ctx, &tasks, &mut seen_task_ids, &mut start_log_at);
         let (sync_key, routing_table) = {
             let cfg = lock_or_recover(&ctx.shared_config);
             let profile = cfg
@@ -516,12 +541,13 @@ pub fn run_engine_host(
         let live_changed = live_rev_now != last_live_rev || live_rev_before != live_rev_now;
         last_live_rev = live_rev_now;
 
-        let status_dto = EngineStatusDto::from_runtime(
+        let mut status_dto = EngineStatusDto::from_runtime(
             &stats,
             hook_status_from_u8(ctx.hook_status_code.load(Ordering::Relaxed)),
             ctx.is_admin,
             ctx.live_test.dto(),
         );
+        status_dto.ui_access = ctx.ui_access;
         let prev_status = last_status_dto.as_ref();
         let state_critical_change = prev_status
             .map(|p| {
@@ -618,12 +644,13 @@ pub fn run_engine_host(
     let final_tasks = engine.running_tasks();
     ctx.tasks_arcswap.store(Arc::new(final_tasks));
     let final_stats = engine.runtime_stats();
-    let final_dto = EngineStatusDto::from_runtime(
+    let mut final_dto = EngineStatusDto::from_runtime(
         &final_stats,
         hook_status_from_u8(ctx.hook_status_code.load(Ordering::Relaxed)),
         ctx.is_admin,
         None,
     );
+    final_dto.ui_access = ctx.ui_access;
     ctx.status_arcswap.store(Arc::new(final_dto));
     ctx.event_sink
         .emit_event(AppEvent::Logs(core_types::LogsBatchEvent {
@@ -710,6 +737,97 @@ fn fire_due_live_test(
     }
 }
 
+/// 当前运行权限中文标签（写入宏启动日志）：管理员优先，其次 UIAccess 豁免，最后普通权限。
+pub(crate) fn runtime_permission_label(is_admin: bool, ui_access: bool) -> &'static str {
+    if is_admin {
+        "管理员"
+    } else if ui_access {
+        "UIAccess豁免"
+    } else {
+        "普通权限"
+    }
+}
+
+/// 播放模式中文全名（用于宏启动日志，含英文枚举名便于对照界面设置）。
+pub(crate) fn playback_mode_label_zh(mode: core_types::PlaybackMode) -> &'static str {
+    use core_types::PlaybackMode;
+    match mode {
+        PlaybackMode::OnPress => "单击执行一次 onPress",
+        PlaybackMode::HoldRepeat => "按住循环 holdRepeat",
+        PlaybackMode::Toggle => "开关切换 toggle",
+        PlaybackMode::PressReleasePair => "按下/松开成对 pressReleasePair",
+    }
+}
+
+/// 结束日志用中文结果解释；`CancelledByRelease` 且为 `HoldRepeat` 时追加改为一次性连招的建议。
+pub(crate) fn macro_run_finished_message(summary: &MacroRunSummary) -> String {
+    let outcome_zh = match summary.outcome {
+        core_types::RunOutcome::Completed => "完整执行完毕",
+        core_types::RunOutcome::CancelledByRelease => "触发键松开停止",
+        core_types::RunOutcome::CancelledByProfileSwitch => "切换方案取消",
+        core_types::RunOutcome::EmergencyStopped => "急停取消",
+        core_types::RunOutcome::MasterDisabled => "总开关关闭取消",
+        core_types::RunOutcome::InputSendFailed => "输入发送失败",
+        core_types::RunOutcome::RateLimitTripped => "超速率保护停机",
+        core_types::RunOutcome::StoppedByUser => "用户手动停止",
+    };
+    let mut msg = format!(
+        "方案 `{}` 的一次宏任务运行结束（outcome={:?}，结果={}，耗时 {} ms）",
+        summary.profile_name, summary.outcome, outcome_zh, summary.duration_ms
+    );
+    if summary.outcome == core_types::RunOutcome::CancelledByRelease
+        && summary.mode == core_types::PlaybackMode::HoldRepeat
+    {
+        msg.push_str(
+            "。若这是一套一次性连招而非循环动作，建议把触发模式改为「单击执行一次 onPress」，按一下即可完整执行。",
+        );
+    }
+    msg
+}
+
+/// 真实物理触发启动非 LiveTest 宏任务时写 Info 日志（同一绑定/任务 500ms 内合并节流防刷爆）。
+fn log_macro_task_starts(
+    ctx: &EngineHostContext,
+    tasks: &[core_types::RunningTaskDto],
+    seen_task_ids: &mut std::collections::HashSet<String>,
+    start_log_at: &mut std::collections::HashMap<String, Instant>,
+) {
+    let mut still_running: std::collections::HashSet<&str> =
+        std::collections::HashSet::with_capacity(tasks.len());
+    for task in tasks {
+        still_running.insert(task.task_id.as_str());
+        if task.is_live_test {
+            continue;
+        }
+        if task.macro_id.is_none() {
+            continue;
+        }
+        if !seen_task_ids.insert(task.task_id.clone()) {
+            continue;
+        }
+        let now = Instant::now();
+        if let Some(last) = start_log_at.get(&task.task_id) {
+            if now.duration_since(*last) < Duration::from_millis(500) {
+                continue;
+            }
+        }
+        start_log_at.insert(task.task_id.clone(), now);
+        let trigger_label = task
+            .trigger
+            .as_ref()
+            .map(|t| t.display_label())
+            .unwrap_or_else(|| "未知触发键".to_string());
+        ctx.log_hub.info(format!(
+            "宏任务已启动：宏「{}」由 {} 触发（模式={}），当前运行权限={}",
+            task.macro_name,
+            trigger_label,
+            playback_mode_label_zh(task.mode),
+            runtime_permission_label(ctx.is_admin, ctx.ui_access)
+        ));
+    }
+    seen_task_ids.retain(|id| still_running.contains(id.as_str()));
+}
+
 fn process_notifications(
     ctx: &EngineHostContext,
     notes: &[EngineNotification],
@@ -761,10 +879,7 @@ fn process_notifications(
                 ctx.log_hub.push(
                     LogLevel::Info,
                     Some("MACRO_RUN_FINISHED".to_string()),
-                    format!(
-                        "方案 `{}` 的一次宏任务运行结束（outcome={:?}，耗时 {} ms）",
-                        summary.profile_name, summary.outcome, summary.duration_ms
-                    ),
+                    macro_run_finished_message(summary),
                 );
             }
             EngineNotification::ProfileChanged {
@@ -786,5 +901,76 @@ fn process_notifications(
                 *force_status_emit = true;
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use core_types::{PlaybackMode, RunOutcome};
+
+    #[test]
+    fn runtime_permission_label_prefers_admin_then_uiaccess_then_normal() {
+        assert_eq!(runtime_permission_label(true, false), "管理员");
+        assert_eq!(runtime_permission_label(true, true), "管理员");
+        assert_eq!(runtime_permission_label(false, true), "UIAccess豁免");
+        assert_eq!(runtime_permission_label(false, false), "普通权限");
+    }
+
+    #[test]
+    fn playback_mode_labels_cover_all_four_modes() {
+        assert_eq!(
+            playback_mode_label_zh(PlaybackMode::OnPress),
+            "单击执行一次 onPress"
+        );
+        assert_eq!(
+            playback_mode_label_zh(PlaybackMode::HoldRepeat),
+            "按住循环 holdRepeat"
+        );
+        assert_eq!(
+            playback_mode_label_zh(PlaybackMode::Toggle),
+            "开关切换 toggle"
+        );
+        assert_eq!(
+            playback_mode_label_zh(PlaybackMode::PressReleasePair),
+            "按下/松开成对 pressReleasePair"
+        );
+    }
+
+    fn summary(outcome: RunOutcome, mode: PlaybackMode) -> MacroRunSummary {
+        MacroRunSummary {
+            macro_id: Some("m1".to_string()),
+            profile_id: "p1".to_string(),
+            profile_name: "办公方案".to_string(),
+            mode,
+            outcome,
+            duration_ms: 123,
+        }
+    }
+
+    #[test]
+    fn finished_message_explains_completed_and_hold_repeat_release_suggestion() {
+        let done =
+            macro_run_finished_message(&summary(RunOutcome::Completed, PlaybackMode::OnPress));
+        assert!(done.contains("完整执行完毕"), "{done}");
+        assert!(!done.contains("单击执行一次 onPress"), "{done}");
+
+        let hold_released = macro_run_finished_message(&summary(
+            RunOutcome::CancelledByRelease,
+            PlaybackMode::HoldRepeat,
+        ));
+        assert!(hold_released.contains("触发键松开停止"), "{hold_released}");
+        assert!(
+            hold_released.contains("若这是一套一次性连招而非循环动作"),
+            "{hold_released}"
+        );
+
+        // 非 HoldRepeat 模式的松开取消不追加一次性连招建议。
+        let on_press_released = macro_run_finished_message(&summary(
+            RunOutcome::CancelledByRelease,
+            PlaybackMode::OnPress,
+        ));
+        assert!(on_press_released.contains("触发键松开停止"));
+        assert!(!on_press_released.contains("单击执行一次 onPress"));
     }
 }
