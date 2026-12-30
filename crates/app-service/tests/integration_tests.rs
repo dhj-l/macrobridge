@@ -188,11 +188,11 @@ fn read_disk_config(dir: &std::path::Path) -> serde_json::Value {
 // ===== 1. 44 命令注册（42 冻结 + 阶段 2 增补 set_key_flash_enabled / set_mouse_identification_mode）与主路径全覆盖冒烟 =====
 
 #[test]
-fn contract_has_exactly_47_command_names() {
-    assert_eq!(core_types::ipc::ALL_COMMAND_NAMES.len(), 47);
+fn contract_has_exactly_49_command_names() {
+    assert_eq!(core_types::ipc::ALL_COMMAND_NAMES.len(), 49);
     let unique: std::collections::HashSet<&&str> =
         core_types::ipc::ALL_COMMAND_NAMES.iter().collect();
-    assert_eq!(unique.len(), 47);
+    assert_eq!(unique.len(), 49);
     assert!(core_types::ipc::ALL_COMMAND_NAMES.contains(&"set_key_flash_enabled"));
     assert!(core_types::ipc::ALL_COMMAND_NAMES.contains(&"set_mouse_identification_mode"));
     assert_eq!(core_types::EVENT_KEY_FLASH, "engine://key-flash");

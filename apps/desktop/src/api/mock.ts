@@ -40,6 +40,8 @@ import type {
   StepSummary,
   TestSessionDto,
   TriggerSpec,
+  XmbcConfigCommitResultDto,
+  XmbcConfigPreviewDto,
 } from "../types/api";
 import type { IpcTransport, UnlistenFn } from "./ipc";
 
@@ -91,6 +93,7 @@ interface MockStore {
   autoSwitchForeground?: string;
   autoSwitchMatchedProfileId?: string;
   autoSwitchLastAt?: string;
+  xmbcPreviews: Map<string, XmbcConfigPreviewDto>;
 }
 
 type AnyListener = (payload: unknown) => void;
@@ -392,6 +395,7 @@ function seedStore(): MockStore {
     selfInjectedFilteredCount: 0,
     runningTasks: new Map(),
     autoSwitchLocked: false,
+    xmbcPreviews: new Map(),
   };
 }
 
@@ -2372,6 +2376,307 @@ export function createMockTransport(): IpcTransport {
           pushLog("info", "已关闭鼠标按键识别模式，已恢复鼠标默认行为");
         }
         return null;
+      }
+      case "preview_xmbc_config_file": {
+        const a = args as CommandArgs<"preview_xmbc_config_file">;
+        if (!a.path || !a.path.trim()) {
+          throw new ApiRequestError("XMBC_CONFIG_XML_INVALID", "XMBC 配置文件路径为空");
+        }
+        const token = makeId("xmbc-preview");
+        const disabledDiag = {
+          severity: "info" as const,
+          code: "XMBC_BUTTON_DISABLED",
+          message: "按钮在 XMBC 配置中 active=\"false\"（已禁用）；仍解析展示，可按需勾选导入",
+        };
+        const preview: XmbcConfigPreviewDto = {
+          previewToken: token,
+          sourcePath: a.path,
+          fileName: a.path.split(/[\\/]/).pop() || "XMBCSettings.xml",
+          xmbcVersion: "2.20.5",
+          profiles: [
+            {
+              key: "default:layer0",
+              name: "默认方案（XMBC）",
+              sourceLayer: 0,
+              processRule: [],
+              bindings: [],
+              macroCount: 0,
+              importable: false,
+              diagnostics: [
+                {
+                  severity: "info",
+                  code: "XMBC_DEFAULT_EMPTY",
+                  message: "<Default> 全局默认配置未包含模拟按键映射（保留默认方案占位）",
+                },
+              ],
+            },
+            {
+              key: "app:yuanshen.exe:layer0",
+              name: "原神（XMBC）",
+              sourceLayer: 0,
+              sourceApplication: "yuanshen.exe",
+              processRule: ["yuanshen.exe"],
+              bindings: [
+                {
+                  key: "app:yuanshen.exe:layer0:XLeft",
+                  button: "XLeft",
+                  actionCode: 28,
+                  desc: "冰神",
+                  keysSource: "{LMB}{WAITMS:100}{LMB}",
+                  trigger: "X1",
+                  playbackMode: "onPress",
+                  blockOriginal: true,
+                  macroName: "冰神",
+                  importable: true,
+                  disabledInXmbc: true,
+                  diagnostics: [disabledDiag],
+                },
+                {
+                  key: "app:yuanshen.exe:layer0:XRight",
+                  button: "XRight",
+                  actionCode: 28,
+                  desc: "火神",
+                  keysSource: "{RMB}{WAITMS:100}{RMB}",
+                  trigger: "X2",
+                  playbackMode: "onPress",
+                  blockOriginal: true,
+                  macroName: "火神",
+                  importable: true,
+                  disabledInXmbc: true,
+                  diagnostics: [disabledDiag],
+                },
+              ],
+              macroCount: 2,
+              importable: true,
+              diagnostics: [],
+            },
+            {
+              key: "app:yuanshen.exe:layer1",
+              name: "原神 · 第 2 层（XMBC）",
+              sourceLayer: 1,
+              sourceApplication: "yuanshen.exe",
+              processRule: ["yuanshen.exe"],
+              bindings: [
+                {
+                  key: "app:yuanshen.exe:layer1:XLeft_Layer1",
+                  button: "XLeft_Layer1",
+                  actionCode: 28,
+                  desc: "火神",
+                  keysSource: "{LMB}{WAITMS:80}{LMB}",
+                  trigger: "X1",
+                  playbackMode: "onPress",
+                  blockOriginal: true,
+                  macroName: "火神 (2)",
+                  importable: true,
+                  disabledInXmbc: true,
+                  diagnostics: [disabledDiag],
+                },
+              ],
+              macroCount: 1,
+              importable: true,
+              diagnostics: [],
+            },
+          ],
+          summary: { profiles: 3, bindings: 3, macros: 3, blocked: 0, unsupported: 3 },
+          unsupported: [
+            {
+              profileName: "原神（XMBC）",
+              sourceLayer: 0,
+              button: "TiltLeft",
+              actionCode: 40,
+              desc: "",
+              keysSource: "",
+              category: "tiltWheel",
+              reason: "TiltLeft/TiltRight/WheelUp/WheelDown 按钮在当前版本无对应触发器，未导入",
+            },
+            {
+              profileName: "原神 · 第 2 层（XMBC）",
+              sourceLayer: 1,
+              button: "Left_Layer1",
+              actionCode: 74,
+              desc: "",
+              keysSource: "",
+              category: "nativeAction",
+              reason: "原生动作码 action=74 无法映射为模拟按键，未导入",
+            },
+            {
+              profileName: "原神（XMBC）",
+              sourceLayer: 0,
+              button: "XLeft",
+              actionCode: 0,
+              desc: "",
+              keysSource: "",
+              category: "mts",
+              reason: "mts 鼠标移动/滚轮增强元素不在 MVP 映射范围，未导入",
+            },
+          ],
+          diagnostics: [
+            {
+              severity: "info",
+              code: "XMBC_SETTING_UNMAPPED",
+              message: "应用「yuanshen.exe」设置 MatchType=1 无法映射为 MacroBridge 配置，未导入",
+            },
+            {
+              severity: "info",
+              code: "XMBC_SETTING_UNMAPPED",
+              message: "应用「yuanshen.exe」设置 EnableScript=false 无法映射为 MacroBridge 配置，未导入",
+            },
+            {
+              severity: "info",
+              code: "XMBC_IMPORT_SAFETY",
+              message:
+                "导入不会自动切换方案、不会运行宏，也不会改变总开关/急停状态；请核对预览并勾选要导入的绑定",
+            },
+          ],
+        };
+        state.xmbcPreviews.set(token, preview);
+        return structuredClone(preview);
+      }
+      case "commit_xmbc_config_import": {
+        const a = args as CommandArgs<"commit_xmbc_config_import">;
+        const preview = state.xmbcPreviews.get(a.previewToken);
+        if (!preview) {
+          throw new ApiRequestError(
+            "IMPORT_PREVIEW_NOT_FOUND",
+            "XMBC 导入预览已过期或不存在，请重新选择文件预览",
+          );
+        }
+        state.xmbcPreviews.delete(a.previewToken);
+        const allBindings = preview.profiles.flatMap((p) =>
+          p.bindings.map((b) => ({ profile: p, binding: b })),
+        );
+        let selected: Set<string> | null = null;
+        if (a.selections) {
+          selected = new Set(a.selections);
+          for (const key of selected) {
+            const found = allBindings.find((x) => x.binding.key === key);
+            if (!found) {
+              throw new ApiRequestError("CONFIG_SCHEMA_INVALID", `未知的 XMBC 绑定键 \`${key}\``);
+            }
+            if (!found.binding.importable) {
+              throw new ApiRequestError("CANDIDATE_BLOCKED", `绑定 \`${key}\` 未通过校验，不能导入`);
+            }
+          }
+        }
+        const chosen = allBindings.filter((x) =>
+          selected ? selected.has(x.binding.key) : x.binding.importable,
+        );
+        if (chosen.length === 0) {
+          throw new ApiRequestError("CONFIG_SCHEMA_INVALID", "没有选中任何可导入的 XMBC 绑定");
+        }
+        const skippedBindings = allBindings
+          .filter((x) => !chosen.includes(x))
+          .map((x) => x.binding.key);
+        const includedProfiles = preview.profiles.filter(
+          (p) =>
+            p.bindings.some((b) => chosen.some((x) => x.binding.key === b.key)) ||
+            (a.selections === undefined &&
+              p.key === "default:layer0" &&
+              p.bindings.length === 0),
+        );
+        if (state.config.profiles.length + includedProfiles.length > 100) {
+          throw new ApiRequestError("PROFILE_LIMIT_EXCEEDED", "导入后方案数将超过上限 100，已整体回滚");
+        }
+        const newMacroCount = chosen.length;
+        if (Object.keys(state.config.macros).length + newMacroCount > 1000) {
+          throw new ApiRequestError("MACRO_LIMIT_EXCEEDED", "导入后宏数量将超过上限 1000，已整体回滚");
+        }
+        const now = nowIso();
+        const existingProfileNames = state.config.profiles.map((p) => p.name);
+        const existingMacroNames = Object.values(state.config.macros).map((m) => m.name);
+        let maxOrder = state.config.profiles.reduce((acc, p) => Math.max(acc, p.order), -1);
+        const importedProfileIds: string[] = [];
+        const importedMacroIds: string[] = [];
+        let importedBindingCount = 0;
+        for (const p of includedProfiles) {
+          maxOrder += 1;
+          const profileId = makeId("profile");
+          let profileName = p.name;
+          let n = 2;
+          while (existingProfileNames.includes(profileName)) {
+            profileName = `${p.name} (${n})`;
+            n += 1;
+          }
+          existingProfileNames.push(profileName);
+          const bindings: Binding[] = [];
+          for (const b of p.bindings.filter((b) => chosen.some((x) => x.binding.key === b.key))) {
+            const macroId = makeId("macro");
+            let macroName = b.macroName;
+            let mn = 2;
+            while (existingMacroNames.includes(macroName)) {
+              macroName = `${b.macroName} (${mn})`;
+              mn += 1;
+            }
+            existingMacroNames.push(macroName);
+            const macro: MacroDefinition = {
+              id: macroId,
+              name: macroName,
+              notes: `来自 XMBC 配置：按钮 ${b.button}（${p.name}）`,
+              revision: 1,
+              irVersion: 1,
+              origin: {
+                adapterId: "xmbc.config",
+                adapterVersion: preview.xmbcVersion,
+                sourceKind: "xmbc",
+                sourceApp: "XMBC",
+                sourceAppVersion: preview.xmbcVersion,
+                sourceHash: "0".repeat(64),
+                importedAt: now,
+                downgradeNotes: [`来源 XMBC 配置按钮 ${b.button}（${p.name}）`],
+              },
+              defaults: { clickHoldMs: state.config.settings.clickHoldMs ?? 10 },
+              program: {
+                irVersion: 1,
+                root: {
+                  type: "sequence",
+                  steps: [
+                    { type: "key_tap", key: { kind: "named", name: "A" }, holdMs: null },
+                  ],
+                },
+              },
+              sourceText: b.keysSource,
+              executionMode: "staticIr",
+            };
+            state.config.macros[macroId] = macro;
+            importedMacroIds.push(macroId);
+            const binding: Binding = {
+              id: makeId("binding"),
+              trigger: { type: "mouse_button", button: b.trigger ?? "X1" },
+              mode: b.playbackMode,
+              macroId,
+              blockOriginal: b.blockOriginal,
+              retriggerPolicy: "ignoreIfRunning",
+              repeatIntervalMs: 10,
+              intervalIncludesBodyDelay: true,
+            };
+            bindings.push(binding);
+            importedBindingCount += 1;
+          }
+          state.config.profiles.push({
+            id: profileId,
+            name: profileName,
+            notes: p.processRule.length
+              ? `来源 XMBC 配置：应用 \`${p.sourceApplication ?? ""}\`，进程规则：${p.processRule.join(" / ")}`
+              : "来源 XMBC 配置：<Default> 全局默认配置",
+            order: maxOrder,
+            bindings,
+            createdAt: now,
+            updatedAt: now,
+            autoSwitchRule: { processNames: [...p.processRule], excludePathSubstrings: [] },
+          });
+          importedProfileIds.push(profileId);
+        }
+        pushLog(
+          "info",
+          `已导入 XMBC 配置（${preview.xmbcVersion}）：新增 ${importedProfileIds.length} 个方案、${importedMacroIds.length} 个宏、${importedBindingCount} 个绑定（未自动切换或运行宏）`,
+        );
+        const result: XmbcConfigCommitResultDto = {
+          importedProfileIds,
+          importedMacroIds,
+          skippedBindings,
+          importedBindingCount,
+        };
+        return result;
       }
       case "get_auto_switch_status":
         return autoSwitchStatusDto();

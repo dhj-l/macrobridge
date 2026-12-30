@@ -20,6 +20,7 @@ mod logging;
 mod runtime_manager;
 mod service;
 mod state;
+mod xmbc_config;
 
 pub use auto_switch::{ForegroundProvider, NullForegroundProvider, WinForegroundProvider};
 pub use runtime_manager::RuntimeTestOptions;

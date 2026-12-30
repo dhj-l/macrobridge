@@ -24,6 +24,7 @@ import { useEngineStore } from "../stores/engine";
 import { extractMacroReferences } from "../utils/diagnostics";
 import { sourceKindLabel, validateMacroName } from "../utils/labels";
 import ImportBundleModal from "../components/ImportBundleModal.vue";
+import XmbcConfigImportModal from "../components/XmbcConfigImportModal.vue";
 import MacroSourceTab from "../components/MacroSourceTab.vue";
 import MacroStepsTab from "../components/MacroStepsTab.vue";
 import MacroXmbcTab from "../components/MacroXmbcTab.vue";
@@ -56,6 +57,12 @@ const locateNodePath = ref<string | null>(null);
 const locateNonce = ref(0);
 
 const importBundleOpen = ref(false);
+const xmbcConfigImportOpen = ref(false);
+
+function onXmbcConfigImported() {
+  void engineStore.refreshMacros();
+  void engineStore.refreshProfiles();
+}
 const renameName = ref("");
 const mutating = ref(false);
 
@@ -310,6 +317,9 @@ async function doDeleteMacro(unbindReferences: boolean) {
           <NButton size="small" secondary block @click="importBundleOpen = true">
             配置包导入（预览合并）
           </NButton>
+          <NButton size="small" secondary block @click="xmbcConfigImportOpen = true">
+            导入 XMBC 配置（XMBCSettings.xml）
+          </NButton>
         </div>
 
         <div class="row-between" style="margin-bottom: 6px">
@@ -501,6 +511,12 @@ async function doDeleteMacro(unbindReferences: boolean) {
       :show="importBundleOpen"
       @update:show="(v: boolean) => (importBundleOpen = v)"
       @imported="() => {}"
+    />
+
+    <XmbcConfigImportModal
+      :show="xmbcConfigImportOpen"
+      @update:show="(v: boolean) => (xmbcConfigImportOpen = v)"
+      @imported="onXmbcConfigImported"
     />
   </div>
 </template>

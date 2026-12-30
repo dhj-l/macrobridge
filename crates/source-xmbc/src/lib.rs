@@ -10,9 +10,14 @@
     deny(clippy::unwrap_used, clippy::expect_used, clippy::panic)
 )]
 
+mod config_xml;
 mod export;
 mod parse;
 
+pub use config_xml::{
+    parse_xmbc_config_xml, XmbcConfigImportPlan, XmbcPlanBinding, XmbcPlanProfile,
+    MAX_XMBC_CONFIG_BYTES,
+};
 pub use export::export_xmbc;
 pub use parse::XmbcAdapter;
 

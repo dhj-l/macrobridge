@@ -597,6 +597,17 @@ const unlisten = await listenEvent(EVENT_NAMES.profileChanged, (p) => {
 - **原子切换与锁定**：自动切换复用 `EngineControlCommand::ApplyProfileSwitch`（`source=auto`）完成世代+1、取消旧任务、逆序释放账本、Release Barrier、换路由、`engine://profile-changed`/`engine://status` 推送与运行时脚本会话切换；不抢焦点、不弹窗、不自动开启总开关/解除急停。自动切换不设置手动锁定；手动切换（`switch_profile` / `switch_profile_relative` / 全局热键 / 托盘 / 界面）才设置锁定截止时间 = 现在 + `manualLockMinutes`（0 为一直锁定直到解锁；锁定仅内存状态，重启不保留）。
 - **前端**：设置页新增「按应用自动切换」分组（启用、默认方案、锁定分钟数含 0=直到解锁说明、检测间隔）；方案配置页显示当前前台进程/命中方案/锁定剩余时间与「解除锁定」按钮（窗口不可见时停止 1s 状态轮询），并在方案面板编辑进程名/排除路径规则；`utils/autoSwitch.ts` 提供纯逻辑解析/校验/倒计时格式化并配 `node:test`。
 
+#### 阶段 2 增补：XMBC 完整配置文件导入（V1.1-1）
+
+- **契约增量（49 个命令，旧 47 个签名/语义不变）**：
+  - 新增命令 `preview_xmbc_config_file { path }` → `XmbcConfigPreviewDto { previewToken, sourcePath, fileName, xmbcVersion, profiles: XmbcPreviewProfileDto[], summary: XmbcPreviewSummaryDto, unsupported: XmbcUnsupportedEntryDto[], diagnostics }`；只读预览、不修改配置、不运行宏；
+  - 新增命令 `commit_xmbc_config_import { previewToken, selections?: string[] }` → `XmbcConfigCommitResultDto { importedProfileIds, importedMacroIds, skippedBindings, importedBindingCount }`；一次性 token（10 分钟过期/容量 8，成功失败均消费），只消费缓存快照不重读磁盘；`selections` 缺省导入全部可导入绑定；未知键报 `CONFIG_SCHEMA_INVALID`，选中阻塞项报 `CANDIDATE_BLOCKED`，空选择报 `CONFIG_SCHEMA_INVALID`；
+  - 新错误码：`XMBC_CONFIG_XML_INVALID`（XML 语法/DTD/空文件/读取失败）、`XMBC_CONFIG_VERSION_UNSUPPORTED`（缺少 `<version>` 或 major≠2）、`XMBC_CONFIG_TOO_LARGE`（>10 MiB）、`XMBC_CONFIG_LIMIT_EXCEEDED`（元素数 >200,000 或嵌套深度 >64）。
+- **解析与安全（`source-xmbc::parse_xmbc_config_xml`）**：`quick-xml 0.38` 只读解析，`Event::DocType` 直接拒绝（不处理 DTD/外部实体、不加载任何外部资源）；仅接受 `<root>` 下 `<version major="2" ...>`；`<Layers Number="N">` 决定扫描层数 `0..clamp(N,1,10)`；层后缀按钮 `{Left,Right,Middle,XLeft,XRight,TiltLeft,TiltRight,WheelUp,WheelDown}_Layer{n}`（n=1..9）按层拆分为独立方案；应用 `Enabled="false"` 跳过并记 Info；`Tilt/Wheel`、无 keys 的原生动作码（`action != 40`）、`mts` 增强元素全部写入 `unsupported` 兼容报告（含方案名/层/按钮/action/desc/原 keys/类别/原因）；`MatchType`/`WindowArea`/`Script`/`EnableScript`/`RegExMatching` 及层切换设置写入 `diagnostics`（`XMBC_SETTING_UNMAPPED`/`XMBC_LAYER_SETTINGS_UNMAPPED`）；按钮未映射属性（`keyaction`/`keyrepeat`/`randomisedelay`）记 `XMBC_BUTTON_ATTR_UNMAPPED`，不猜测语义。
+- **映射规则**：`Left/Right/Middle/XLeft/XRight` → 触发器左/右/中/X1/X2，默认 `onPress` 单击执行一次；`blockmouse="true"` → `blockOriginal=true`（后端允许左/右键合法保存并记 Info `XMBC_LEFT_RIGHT_BLOCK`）；`active="false"` 的按钮仍解析编译为可导入绑定并记 Info `XMBC_BUTTON_DISABLED`（真实样本中唯一非空 keys 均为 `active="false"`，保留数据由用户勾选，默认全选可导入、提供「仅选 XMBC 启用项」按钮）；宏名取 `desc`（空则 `按钮（方案名）`），批次内重名自动追加 ` (2)`；方案名 `默认方案（XMBC）` / `{Description 或 Name}（XMBC）` / `{应用} · 第 N 层（XMBC）`；应用方案自动把 `Name`（`||` 分隔拆分）写入阶段 1 `autoSwitchRule.processNames`；方案 `notes` 保留来源进程/描述与层信息。
+- **事务性提交**：校验上限（方案 100 / 单方案绑定 64 / 宏 1000，超出整体报 `PROFILE_LIMIT_EXCEEDED`/`BINDING_LIMIT_EXCEEDED`/`MACRO_LIMIT_EXCEEDED` 并回滚）→ 克隆配置构建新方案/宏/绑定（新 UUID；`<Default>` 空占位在 `selections=None` 时保留为空方案）→ `AppConfig::validate` → `save_to_dir` 成功才替换内存配置 → 通知自动切换与引擎路由刷新；导入的宏 `origin.adapterId="xmbc.config"`、`adapterVersion=xmbcVersion`、`sourceKind="xmbc"`、`sourceHash=sha256(keys)`，可正常 `export_macro_xmbc`/`dry_run_macro`；重复导入为追加新批次（名称自动去重 ` (2)`），不覆盖既有方案/宏；导入绝不自动切换方案、不运行宏、不改变总开关/急停状态，不抢焦点。
+- **前端**：宏库左栏新增「导入 XMBC 配置（XMBCSettings.xml）」入口与预览弹窗（摘要统计、诊断列表、按方案勾选绑定、兼容报告折叠列表、`仅选 XMBC 启用项`）；`tests/xmbcConfig.test.mjs` 覆盖 Mock 预览/一次性 token/名称去重/错误分支。
+
 ---
 
 ## 8. 错误码总表

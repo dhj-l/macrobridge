@@ -397,6 +397,92 @@ pub struct DryRunTraceDto {
     pub notes: Vec<String>,
 }
 
+/// XMBC 完整配置文件预览中的单个按钮绑定（阶段 2 V1.1-1）。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct XmbcPreviewBindingDto {
+    /// 全局唯一键（`{profileKey}:{buttonTag}`），提交时作为 selections 项。
+    pub key: String,
+    pub button: String,
+    pub action_code: i32,
+    pub desc: String,
+    pub keys_source: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trigger: Option<crate::keys::PhysicalMouseButton>,
+    pub playback_mode: PlaybackMode,
+    pub block_original: bool,
+    pub macro_name: String,
+    pub importable: bool,
+    /// XMBC 中该按钮 `active="false"`（已禁用）：仍解析展示，默认/勾选由用户确认。
+    #[serde(default)]
+    pub disabled_in_xmbc: bool,
+    pub diagnostics: Vec<Diagnostic>,
+}
+
+/// XMBC 完整配置文件预览中的方案（按 <Default>/<Application> × 层拆分）。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct XmbcPreviewProfileDto {
+    pub key: String,
+    pub name: String,
+    pub source_layer: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_application: Option<String>,
+    pub process_rule: Vec<String>,
+    pub bindings: Vec<XmbcPreviewBindingDto>,
+    pub macro_count: u32,
+    pub importable: bool,
+    pub diagnostics: Vec<Diagnostic>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct XmbcPreviewSummaryDto {
+    pub profiles: u32,
+    pub bindings: u32,
+    pub macros: u32,
+    pub blocked: u32,
+    pub unsupported: u32,
+}
+
+/// 兼容报告中不支持的条目（Tilt/Wheel 按钮、原生动作码、mts 鼠标增强元素等）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct XmbcUnsupportedEntryDto {
+    pub profile_name: String,
+    pub source_layer: u32,
+    pub button: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub action_code: Option<i32>,
+    pub desc: String,
+    pub keys_source: String,
+    /// `tiltWheel` / `nativeAction` / `mts`
+    pub category: String,
+    pub reason: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct XmbcConfigPreviewDto {
+    pub preview_token: String,
+    pub source_path: String,
+    pub file_name: String,
+    pub xmbc_version: String,
+    pub profiles: Vec<XmbcPreviewProfileDto>,
+    pub summary: XmbcPreviewSummaryDto,
+    pub unsupported: Vec<XmbcUnsupportedEntryDto>,
+    pub diagnostics: Vec<Diagnostic>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct XmbcConfigCommitResultDto {
+    pub imported_profile_ids: Vec<String>,
+    pub imported_macro_ids: Vec<String>,
+    pub skipped_bindings: Vec<String>,
+    pub imported_binding_count: u32,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct LogEntryDto {

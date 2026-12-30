@@ -248,6 +248,8 @@ pub fn run() {
             commands::get_auto_switch_status,
             commands::unlock_auto_switch,
             commands::update_profile_auto_switch_rule,
+            commands::preview_xmbc_config_file,
+            commands::commit_xmbc_config_import,
         ])
         .build(tauri::generate_context!())
         .expect("error while building MacroBridge Tauri application");

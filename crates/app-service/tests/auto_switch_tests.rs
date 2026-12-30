@@ -162,9 +162,13 @@ fn process_change_auto_switches_persists_and_dedups_same_process() {
     let status = h.service.get_engine_status().unwrap();
     assert_eq!(status.active_profile_id, p_game);
     let gen_after_first = status.profile_generation;
-    let disk = std::fs::read_to_string(h.dir_path.join("config.json")).unwrap();
-    let parsed: serde_json::Value = serde_json::from_str(&disk).unwrap();
-    assert_eq!(parsed["activeProfileId"], p_game);
+    wait_until("activeProfileId persisted to disk", 2_000, || {
+        std::fs::read_to_string(h.dir_path.join("config.json"))
+            .ok()
+            .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok())
+            .map(|v| v["activeProfileId"] == p_game)
+            .unwrap_or(false)
+    });
 
     // 同一进程连续前台不重复触发切换（generation 不增加）
     std::thread::sleep(Duration::from_millis(280));

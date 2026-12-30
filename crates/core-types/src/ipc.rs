@@ -14,6 +14,7 @@ use crate::dto::{
     AdapterInfo, AutoSwitchStatusDto, DetectionDto, DryRunTraceDto, EngineStatusDto, ExportXmbcDto,
     ImportPreviewDto, ImportResolutionDto, LogEntryDto, MacroDetailDto, MacroSummaryDto,
     ProfilesStateDto, RunningTaskDto, SaveCandidateRequest, SaveCandidatesRequest, TestSessionDto,
+    XmbcConfigCommitResultDto, XmbcConfigPreviewDto,
 };
 use crate::events::{
     EngineStatusEvent, LogsBatchEvent, ProfileChangedEvent, SelfTestEvent, TasksChangedEvent,
@@ -236,6 +237,16 @@ pub struct CommitImportBundleArgs {
     pub resolution: ImportResolutionDto,
 }
 
+/// 阶段 2 增补：提交 XMBC 配置导入（只消费缓存快照，不重读磁盘）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct CommitXmbcConfigImportArgs {
+    pub preview_token: String,
+    /// 选中的绑定键列表（来自预览 `bindings[].key`）；缺省/None 表示导入全部可导入绑定。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub selections: Option<Vec<String>>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct TestSimulateMouseActionArgs {
@@ -297,6 +308,8 @@ pub const ALL_COMMAND_NAMES: &[&str] = &[
     "get_auto_switch_status",
     "unlock_auto_switch",
     "update_profile_auto_switch_rule",
+    "preview_xmbc_config_file",
+    "commit_xmbc_config_import",
 ];
 
 fn cmd<R: JsonSchema>(gen: &mut SchemaGenerator) -> Value {
@@ -502,6 +515,14 @@ pub fn collect_all_schemas() -> Value {
     cmd_props.insert(
         "update_profile_auto_switch_rule".into(),
         cmd_with::<UpdateProfileAutoSwitchRuleArgs, ProfileDto>(&mut gen),
+    );
+    cmd_props.insert(
+        "preview_xmbc_config_file".into(),
+        cmd_with::<PathArgs, XmbcConfigPreviewDto>(&mut gen),
+    );
+    cmd_props.insert(
+        "commit_xmbc_config_import".into(),
+        cmd_with::<CommitXmbcConfigImportArgs, XmbcConfigCommitResultDto>(&mut gen),
     );
 
     let mut ev_props = Map::new();

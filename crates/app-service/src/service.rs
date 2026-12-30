@@ -27,7 +27,8 @@ use core_types::{
     ParseOptions, PhysicalMouseButton, Profile, ProfileAutoSwitchRule, ProfileSwitchSource,
     ProfilesStateDto, ProgramValidator, RunningTaskDto, RuntimeRoutingTable, SaveCandidateRequest,
     SaveCandidatesRequest, SelfTestEvent, SelfTestEventKind, SourceInput, TestSessionDto,
-    TestSessionStatus, MAX_BINDINGS_PER_PROFILE, MAX_MACROS, MAX_PROFILES,
+    TestSessionStatus, TriggerSpec, XmbcConfigCommitResultDto, XmbcConfigPreviewDto,
+    MAX_BINDINGS_PER_PROFILE, MAX_MACROS, MAX_PROFILES,
 };
 use crossbeam_channel::{Receiver, Sender};
 use engine::EngineCore;
@@ -54,6 +55,7 @@ use crate::live_test::{LiveTestRecord, LiveTestShared};
 use crate::logging::LogHub;
 use crate::runtime_manager::{RuntimeManager, RuntimeTestOptions};
 use crate::state::{AppEvent, ConfigState, EventSink, ShellHooks};
+use crate::xmbc_config::XmbcPreviewCache;
 
 /// 配置包/用户路径大小限制（契约 4.5：导出 5 MiB 内目标；导入同样限制 5 MiB 防超大文件占内存）。
 pub const BUNDLE_MAX_BYTES: u64 = 5 * 1024 * 1024;
@@ -129,6 +131,7 @@ pub struct AppService {
     /// 主窗口前台门控共享标志：同时提供给钩子热路径原子读取，失焦/最小化/后台时立即停止识别屏蔽。
     ident_foreground_gate: IdentForegroundGate,
     preview_cache: ImportPreviewCache,
+    xmbc_preview_cache: XmbcPreviewCache,
     live_test: Arc<LiveTestShared>,
     sim_sessions: Arc<Mutex<Vec<(String, Instant)>>>,
     shutdown: Arc<AtomicBool>,
@@ -725,6 +728,7 @@ impl AppService {
             ident_heartbeat,
             ident_foreground_gate,
             preview_cache: ImportPreviewCache::default(),
+            xmbc_preview_cache: XmbcPreviewCache::default(),
             live_test,
             sim_sessions: Arc::new(Mutex::new(Vec::new())),
             shutdown,
@@ -2406,6 +2410,290 @@ impl AppService {
         Ok(preview)
     }
 
+    /// 阶段 2 V1.1-1：读取并预览 XMBC 完整配置文件（`XMBCSettings.xml`），不修改任何配置。
+    pub fn preview_xmbc_config_file(&self, path: String) -> Result<XmbcConfigPreviewDto, ApiError> {
+        let p = std::path::PathBuf::from(&path);
+        let meta = std::fs::metadata(&p).map_err(|e| {
+            ApiError::new(
+                codes::XMBC_CONFIG_XML_INVALID,
+                format!("无法读取 XMBC 配置文件 `{path}`：{e}"),
+            )
+        })?;
+        if meta.len() as usize > source_xmbc::MAX_XMBC_CONFIG_BYTES {
+            return Err(ApiError::new(
+                codes::XMBC_CONFIG_TOO_LARGE,
+                format!(
+                    "XMBC 配置文件大小 {} 字节超过上限 {}（10 MiB）",
+                    meta.len(),
+                    source_xmbc::MAX_XMBC_CONFIG_BYTES
+                ),
+            ));
+        }
+        let bytes = std::fs::read(&p).map_err(|e| {
+            ApiError::new(
+                codes::XMBC_CONFIG_XML_INVALID,
+                format!("读取 XMBC 配置文件 `{path}` 失败：{e}"),
+            )
+        })?;
+        if bytes.len() > source_xmbc::MAX_XMBC_CONFIG_BYTES {
+            return Err(ApiError::new(
+                codes::XMBC_CONFIG_TOO_LARGE,
+                format!(
+                    "XMBC 配置文件大小 {} 字节超过上限 {}（10 MiB）",
+                    bytes.len(),
+                    source_xmbc::MAX_XMBC_CONFIG_BYTES
+                ),
+            ));
+        }
+        let decoded =
+            decode_source_bytes(&bytes, win_platform::permissions::system_ansi_encoding())
+                .map_err(|d| {
+                    ApiError::from_diagnostics(vec![Diagnostic::error(
+                        codes::XMBC_CONFIG_XML_INVALID,
+                        format!("XMBC 配置文件编码无法识别：{}", d.message),
+                    )])
+                })?;
+        let click_hold_ms = lock_or_poison(&self.shared_config)
+            .config
+            .settings
+            .click_hold_ms;
+        let options = ParseOptions {
+            click_hold_ms,
+            ..ParseOptions::default()
+        };
+        let plan = source_xmbc::parse_xmbc_config_xml(&decoded.text, &options)
+            .map_err(|d| ApiError::from_diagnostics(vec![d]))?;
+        let file_name = p
+            .file_name()
+            .map(|n| n.to_string_lossy().to_string())
+            .unwrap_or_else(|| "XMBCSettings.xml".to_string());
+        let token = self.xmbc_preview_cache.insert(plan, path, file_name);
+        self.xmbc_preview_cache
+            .peek_dto(&token)
+            .ok_or_else(|| ApiError::new(codes::IMPORT_PREVIEW_NOT_FOUND, "XMBC 预览快照创建失败"))
+    }
+
+    /// 阶段 2 V1.1-1：按预览快照事务性提交 XMBC 配置导入（只消费缓存，不重读磁盘）。
+    pub fn commit_xmbc_config_import(
+        &self,
+        preview_token: String,
+        selections: Option<Vec<String>>,
+    ) -> Result<XmbcConfigCommitResultDto, ApiError> {
+        self.ensure_writable()?;
+        let cached = self
+            .xmbc_preview_cache
+            .take(&preview_token)
+            .ok_or_else(|| {
+                ApiError::new(
+                    codes::IMPORT_PREVIEW_NOT_FOUND,
+                    "XMBC 导入预览已过期或不存在，请重新选择文件预览",
+                )
+            })?;
+        let plan = cached.plan;
+        let include_empty_default = selections.is_none();
+        let mut selected: std::collections::HashSet<String> = std::collections::HashSet::new();
+        match selections {
+            None => {
+                for p in &plan.profiles {
+                    for b in &p.bindings {
+                        if b.importable() {
+                            selected.insert(b.key.clone());
+                        }
+                    }
+                }
+            }
+            Some(list) => {
+                for key in list {
+                    let found = plan
+                        .profiles
+                        .iter()
+                        .flat_map(|p| p.bindings.iter())
+                        .find(|b| b.key == key);
+                    match found {
+                        None => {
+                            return Err(ApiError::new(
+                                codes::CONFIG_SCHEMA_INVALID,
+                                format!("未知的 XMBC 绑定键 `{key}`"),
+                            ));
+                        }
+                        Some(b) if !b.importable() => {
+                            return Err(ApiError::new(
+                                codes::CANDIDATE_BLOCKED,
+                                format!("绑定 `{key}` 未通过校验，不能导入"),
+                            ));
+                        }
+                        Some(_) => {
+                            selected.insert(key);
+                        }
+                    }
+                }
+            }
+        }
+        if selected.is_empty() {
+            return Err(ApiError::new(
+                codes::CONFIG_SCHEMA_INVALID,
+                "没有选中任何可导入的 XMBC 绑定",
+            ));
+        }
+        let mut skipped_bindings: Vec<String> = Vec::new();
+        for p in &plan.profiles {
+            for b in &p.bindings {
+                if !selected.contains(&b.key) {
+                    skipped_bindings.push(b.key.clone());
+                }
+            }
+        }
+        let now = now_iso8601();
+        let xmbc_version = plan.xmbc_version.clone();
+        let click_hold_ms = lock_or_poison(&self.shared_config)
+            .config
+            .settings
+            .click_hold_ms;
+        let (result, committed) = self.mutate_config(|draft| {
+            let included: Vec<&source_xmbc::XmbcPlanProfile> = plan
+                .profiles
+                .iter()
+                .filter(|p| {
+                    p.bindings.iter().any(|b| selected.contains(&b.key))
+                        || (include_empty_default
+                            && p.key == "default:layer0"
+                            && p.bindings.is_empty())
+                })
+                .collect();
+            if included.is_empty() {
+                return Err(ApiError::new(
+                    codes::CONFIG_SCHEMA_INVALID,
+                    "没有可导入的 XMBC 方案",
+                ));
+            }
+            if draft.profiles.len() + included.len() > MAX_PROFILES {
+                return Err(ApiError::new(
+                    codes::PROFILE_LIMIT_EXCEEDED,
+                    format!("导入后方案数将超过上限 {MAX_PROFILES}，已整体回滚"),
+                ));
+            }
+            let new_macro_count: usize = included
+                .iter()
+                .map(|p| {
+                    p.bindings
+                        .iter()
+                        .filter(|b| selected.contains(&b.key))
+                        .count()
+                })
+                .sum();
+            if draft.macros.len() + new_macro_count > MAX_MACROS {
+                return Err(ApiError::new(
+                    codes::MACRO_LIMIT_EXCEEDED,
+                    format!("导入后宏数量将超过上限 {MAX_MACROS}，已整体回滚"),
+                ));
+            }
+            if included.iter().any(|p| {
+                p.bindings
+                    .iter()
+                    .filter(|b| selected.contains(&b.key))
+                    .count()
+                    > MAX_BINDINGS_PER_PROFILE
+            }) {
+                return Err(ApiError::new(
+                    codes::BINDING_LIMIT_EXCEEDED,
+                    format!("单个方案绑定数超过上限 {MAX_BINDINGS_PER_PROFILE}，已整体回滚"),
+                ));
+            }
+
+            let mut existing_profile_names: Vec<String> =
+                draft.profiles.iter().map(|p| p.name.clone()).collect();
+            let mut existing_macro_names: Vec<String> =
+                draft.macros.values().map(|m| m.name.clone()).collect();
+            let mut max_order = draft.profiles.iter().map(|p| p.order).max().unwrap_or(-1);
+            let mut imported_profile_ids: Vec<String> = Vec::new();
+            let mut imported_macro_ids: Vec<String> = Vec::new();
+            let mut imported_binding_count = 0u32;
+            for p in included {
+                max_order = max_order.saturating_add(1);
+                let profile_id = profile_store::new_entity_id();
+                let profile_name = unique_name(&existing_profile_names, &p.name, "XMBC 方案");
+                existing_profile_names.push(profile_name.clone());
+                let mut bindings: Vec<Binding> = Vec::new();
+                for b in p.bindings.iter().filter(|b| selected.contains(&b.key)) {
+                    let (Some(program), Some(trigger)) = (b.program.clone(), b.trigger) else {
+                        continue;
+                    };
+                    let macro_id = profile_store::new_entity_id();
+                    let macro_name = unique_name(&existing_macro_names, &b.macro_name, "XMBC 宏");
+                    existing_macro_names.push(macro_name.clone());
+                    let m = MacroDefinition {
+                        id: macro_id.clone(),
+                        name: macro_name,
+                        notes: format!("来自 XMBC 配置：按钮 {}（{}）", b.button, p.name),
+                        revision: 1,
+                        ir_version: core_types::IR_VERSION,
+                        origin: OriginMetadata {
+                            adapter_id: "xmbc.config".to_string(),
+                            adapter_version: xmbc_version.clone(),
+                            source_kind: MacroSourceKind::Xmbc,
+                            source_app: Some("XMBC".to_string()),
+                            source_app_version: Some(xmbc_version.clone()),
+                            source_hash: source_sha256_hex(&b.keys_source),
+                            imported_at: now.clone(),
+                            downgrade_notes: vec![format!(
+                                "来源 XMBC 配置按钮 {}（{}）",
+                                b.button, p.name
+                            )],
+                            ghub_action_map: None,
+                        },
+                        trigger_hint: None,
+                        defaults: MacroDefaults { click_hold_ms },
+                        program,
+                        source_text: Some(b.keys_source.clone()),
+                        execution_mode: ExecutionMode::StaticIr,
+                    };
+                    draft.macros.insert(macro_id.clone(), m);
+                    imported_macro_ids.push(macro_id.clone());
+                    let mut binding = Binding::new(
+                        profile_store::new_entity_id(),
+                        TriggerSpec::mouse(trigger),
+                        b.playback_mode,
+                    );
+                    binding.macro_id = Some(macro_id);
+                    binding.block_original = b.block_original;
+                    bindings.push(binding);
+                    imported_binding_count += 1;
+                }
+                let profile = Profile {
+                    id: profile_id.clone(),
+                    name: profile_name,
+                    notes: p.notes.clone(),
+                    order: max_order,
+                    bindings,
+                    created_at: now.clone(),
+                    updated_at: now.clone(),
+                    auto_switch_rule: ProfileAutoSwitchRule {
+                        process_names: p.process_rule.clone(),
+                        exclude_path_substrings: Vec::new(),
+                    },
+                };
+                draft.profiles.push(profile);
+                imported_profile_ids.push(profile_id);
+            }
+            Ok(XmbcConfigCommitResultDto {
+                imported_profile_ids,
+                imported_macro_ids,
+                skipped_bindings,
+                imported_binding_count,
+            })
+        })?;
+        self.reload_engine_routing(&committed)?;
+        self.clear_hook_suppression();
+        self.auto_switch.notify();
+        self.log_hub.info(format!(
+            "已导入 XMBC 配置（{xmbc_version}）：新增 {} 个方案、{} 个宏、{} 个绑定（未自动切换或运行宏）",
+            result.imported_profile_ids.len(),
+            result.imported_macro_ids.len(),
+            result.imported_binding_count
+        ));
+        Ok(result)
+    }
+
     pub fn commit_import_bundle(
         &self,
         preview_token: String,
@@ -2735,6 +3023,11 @@ impl AppService {
     /// 当前活跃的沙箱运行时会话数（测试/诊断用）。
     pub fn runtime_active_session_count(&self) -> usize {
         self.runtime_manager.active_session_count()
+    }
+
+    /// 当前物理鼠标按键位掩码（测试/诊断用；排除注入事件）。
+    pub fn runtime_physical_mouse_mask(&self) -> u8 {
+        self.runtime_manager.physical_mouse_mask()
     }
 
     /// 供外部文件导入工具在字节解码阶段复用（UTF-8/UTF-16/系统 ANSI 回退）。

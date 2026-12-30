@@ -290,6 +290,11 @@ impl RuntimeManager {
         lock_or_recover(&self.sessions).len()
     }
 
+    /// 当前物理鼠标按键位掩码（测试/诊断用）。
+    pub fn physical_mouse_mask(&self) -> u8 {
+        self.physical_mouse.load(Ordering::SeqCst)
+    }
+
     fn signal_stop(&self, entry: &SessionEntry, reason: &str) {
         entry.abort.store(true, Ordering::SeqCst);
         let _ = entry.stop_tx.try_send(());

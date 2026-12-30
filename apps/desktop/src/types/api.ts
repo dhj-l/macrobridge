@@ -207,6 +207,10 @@ export interface CommandContractMap {
     args: CommitImportBundleArgs;
     result: null;
   };
+  commit_xmbc_config_import: {
+    args: CommitXmbcConfigImportArgs;
+    result: XmbcConfigCommitResultDto;
+  };
   create_profile: {
     args: CreateProfileArgs;
     result: Profile;
@@ -286,6 +290,10 @@ export interface CommandContractMap {
   preview_import_bundle: {
     args: PathArgs;
     result: ImportPreviewDto;
+  };
+  preview_xmbc_config_file: {
+    args: PathArgs;
+    result: XmbcConfigPreviewDto;
   };
   recompile_macro_from_xmbc: {
     args: RecompileMacroFromXmbcArgs;
@@ -448,6 +456,22 @@ export interface ImportResolutionDto {
    * 导入完成后是否切换激活到首个导入方案（PRD 13.3：默认 `false`，不自动切换）。
    */
   switchToImportedProfile?: boolean;
+}
+/**
+ * 阶段 2 增补：提交 XMBC 配置导入（只消费缓存快照，不重读磁盘）。
+ */
+export interface CommitXmbcConfigImportArgs {
+  previewToken: string;
+  /**
+   * 选中的绑定键列表（来自预览 `bindings[].key`）；缺省/None 表示导入全部可导入绑定。
+   */
+  selections?: string[] | null;
+}
+export interface XmbcConfigCommitResultDto {
+  importedBindingCount: number;
+  importedMacroIds: string[];
+  importedProfileIds: string[];
+  skippedBindings: string[];
 }
 export interface CreateProfileArgs {
   copyFromId?: string | null;
@@ -841,6 +865,76 @@ export interface ImportPreviewProfileDto {
   bindingCount: number;
   id: string;
   name: string;
+}
+export interface XmbcConfigPreviewDto {
+  diagnostics: Diagnostic[];
+  fileName: string;
+  previewToken: string;
+  profiles: XmbcPreviewProfileDto[];
+  sourcePath: string;
+  summary: XmbcPreviewSummaryDto;
+  unsupported: XmbcUnsupportedEntryDto[];
+  xmbcVersion: string;
+}
+/**
+ * XMBC 完整配置文件预览中的方案（按 <Default>/<Application> × 层拆分）。
+ */
+export interface XmbcPreviewProfileDto {
+  bindings: XmbcPreviewBindingDto[];
+  diagnostics: Diagnostic[];
+  importable: boolean;
+  key: string;
+  macroCount: number;
+  name: string;
+  processRule: string[];
+  sourceApplication?: string | null;
+  sourceLayer: number;
+}
+/**
+ * XMBC 完整配置文件预览中的单个按钮绑定（阶段 2 V1.1-1）。
+ */
+export interface XmbcPreviewBindingDto {
+  actionCode: number;
+  blockOriginal: boolean;
+  button: string;
+  desc: string;
+  diagnostics: Diagnostic[];
+  /**
+   * XMBC 中该按钮 `active="false"`（已禁用）：仍解析展示，默认/勾选由用户确认。
+   */
+  disabledInXmbc?: boolean;
+  importable: boolean;
+  /**
+   * 全局唯一键（`{profileKey}:{buttonTag}`），提交时作为 selections 项。
+   */
+  key: string;
+  keysSource: string;
+  macroName: string;
+  playbackMode: PlaybackMode;
+  trigger?: PhysicalMouseButton | null;
+}
+export interface XmbcPreviewSummaryDto {
+  bindings: number;
+  blocked: number;
+  macros: number;
+  profiles: number;
+  unsupported: number;
+}
+/**
+ * 兼容报告中不支持的条目（Tilt/Wheel 按钮、原生动作码、mts 鼠标增强元素等）。
+ */
+export interface XmbcUnsupportedEntryDto {
+  actionCode?: number | null;
+  button: string;
+  /**
+   * `tiltWheel` / `nativeAction` / `mts`
+   */
+  category: string;
+  desc: string;
+  keysSource: string;
+  profileName: string;
+  reason: string;
+  sourceLayer: number;
 }
 export interface RecompileMacroFromXmbcArgs {
   id: string;

@@ -444,6 +444,27 @@ pub async fn update_profile_auto_switch_rule(
     blocking(move || svc.update_profile_auto_switch_rule(profile_id, rule)).await
 }
 
+// ===== 阶段 2 增补：XMBC 完整配置文件导入 =====
+
+#[tauri::command]
+pub async fn preview_xmbc_config_file(
+    s: ServiceState<'_>,
+    path: String,
+) -> Result<core_types::XmbcConfigPreviewDto, ApiError> {
+    let svc = s.inner().clone();
+    blocking(move || svc.preview_xmbc_config_file(path)).await
+}
+
+#[tauri::command]
+pub async fn commit_xmbc_config_import(
+    s: ServiceState<'_>,
+    preview_token: String,
+    selections: Option<Vec<String>>,
+) -> Result<core_types::XmbcConfigCommitResultDto, ApiError> {
+    let svc = s.inner().clone();
+    blocking(move || svc.commit_xmbc_config_import(preview_token, selections)).await
+}
+
 /// 供单元测试核对本文件命令函数数量与契约名称完全一致。
 #[cfg(test)]
 pub fn registered_command_names_in_source_order() -> Vec<&'static str> {
@@ -495,6 +516,8 @@ pub fn registered_command_names_in_source_order() -> Vec<&'static str> {
         "get_auto_switch_status",
         "unlock_auto_switch",
         "update_profile_auto_switch_rule",
+        "preview_xmbc_config_file",
+        "commit_xmbc_config_import",
     ]
 }
 
@@ -503,7 +526,7 @@ mod tests {
     #[test]
     fn all_command_names_match_core_ipc_contract_exactly() {
         let ours = super::registered_command_names_in_source_order();
-        assert_eq!(ours.len(), 47);
+        assert_eq!(ours.len(), 49);
         let mut a = ours.clone();
         let mut b: Vec<&'static str> = core_types::ipc::ALL_COMMAND_NAMES.to_vec();
         a.sort_unstable();

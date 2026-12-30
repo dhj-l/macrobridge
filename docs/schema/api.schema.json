@@ -453,6 +453,22 @@
           ],
           "type": "object"
         },
+        "commit_xmbc_config_import": {
+          "additionalProperties": false,
+          "properties": {
+            "args": {
+              "$ref": "#/definitions/CommitXmbcConfigImportArgs"
+            },
+            "result": {
+              "$ref": "#/definitions/XmbcConfigCommitResultDto"
+            }
+          },
+          "required": [
+            "args",
+            "result"
+          ],
+          "type": "object"
+        },
         "create_profile": {
           "additionalProperties": false,
           "properties": {
@@ -780,6 +796,22 @@
             },
             "result": {
               "$ref": "#/definitions/ImportPreviewDto"
+            }
+          },
+          "required": [
+            "args",
+            "result"
+          ],
+          "type": "object"
+        },
+        "preview_xmbc_config_file": {
+          "additionalProperties": false,
+          "properties": {
+            "args": {
+              "$ref": "#/definitions/PathArgs"
+            },
+            "result": {
+              "$ref": "#/definitions/XmbcConfigPreviewDto"
             }
           },
           "required": [
@@ -1191,7 +1223,9 @@
         "set_mouse_identification_mode",
         "get_auto_switch_status",
         "unlock_auto_switch",
-        "update_profile_auto_switch_rule"
+        "update_profile_auto_switch_rule",
+        "preview_xmbc_config_file",
+        "commit_xmbc_config_import"
       ],
       "type": "object"
     },
@@ -1208,6 +1242,29 @@
       "required": [
         "previewToken",
         "resolution"
+      ],
+      "type": "object"
+    },
+    "CommitXmbcConfigImportArgs": {
+      "additionalProperties": false,
+      "description": "阶段 2 增补：提交 XMBC 配置导入（只消费缓存快照，不重读磁盘）。",
+      "properties": {
+        "previewToken": {
+          "type": "string"
+        },
+        "selections": {
+          "description": "选中的绑定键列表（来自预览 `bindings[].key`）；缺省/None 表示导入全部可导入绑定。",
+          "items": {
+            "type": "string"
+          },
+          "type": [
+            "array",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "previewToken"
       ],
       "type": "object"
     },
@@ -4097,6 +4154,298 @@
       "required": [
         "profileId",
         "binding"
+      ],
+      "type": "object"
+    },
+    "XmbcConfigCommitResultDto": {
+      "properties": {
+        "importedBindingCount": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "importedMacroIds": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "importedProfileIds": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "skippedBindings": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "importedProfileIds",
+        "importedMacroIds",
+        "skippedBindings",
+        "importedBindingCount"
+      ],
+      "type": "object"
+    },
+    "XmbcConfigPreviewDto": {
+      "properties": {
+        "diagnostics": {
+          "items": {
+            "$ref": "#/definitions/Diagnostic"
+          },
+          "type": "array"
+        },
+        "fileName": {
+          "type": "string"
+        },
+        "previewToken": {
+          "type": "string"
+        },
+        "profiles": {
+          "items": {
+            "$ref": "#/definitions/XmbcPreviewProfileDto"
+          },
+          "type": "array"
+        },
+        "sourcePath": {
+          "type": "string"
+        },
+        "summary": {
+          "$ref": "#/definitions/XmbcPreviewSummaryDto"
+        },
+        "unsupported": {
+          "items": {
+            "$ref": "#/definitions/XmbcUnsupportedEntryDto"
+          },
+          "type": "array"
+        },
+        "xmbcVersion": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "previewToken",
+        "sourcePath",
+        "fileName",
+        "xmbcVersion",
+        "profiles",
+        "summary",
+        "unsupported",
+        "diagnostics"
+      ],
+      "type": "object"
+    },
+    "XmbcPreviewBindingDto": {
+      "description": "XMBC 完整配置文件预览中的单个按钮绑定（阶段 2 V1.1-1）。",
+      "properties": {
+        "actionCode": {
+          "format": "int32",
+          "type": "integer"
+        },
+        "blockOriginal": {
+          "type": "boolean"
+        },
+        "button": {
+          "type": "string"
+        },
+        "desc": {
+          "type": "string"
+        },
+        "diagnostics": {
+          "items": {
+            "$ref": "#/definitions/Diagnostic"
+          },
+          "type": "array"
+        },
+        "disabledInXmbc": {
+          "default": false,
+          "description": "XMBC 中该按钮 `active=\"false\"`（已禁用）：仍解析展示，默认/勾选由用户确认。",
+          "type": "boolean"
+        },
+        "importable": {
+          "type": "boolean"
+        },
+        "key": {
+          "description": "全局唯一键（`{profileKey}:{buttonTag}`），提交时作为 selections 项。",
+          "type": "string"
+        },
+        "keysSource": {
+          "type": "string"
+        },
+        "macroName": {
+          "type": "string"
+        },
+        "playbackMode": {
+          "$ref": "#/definitions/PlaybackMode"
+        },
+        "trigger": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/PhysicalMouseButton"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "required": [
+        "key",
+        "button",
+        "actionCode",
+        "desc",
+        "keysSource",
+        "playbackMode",
+        "blockOriginal",
+        "macroName",
+        "importable",
+        "diagnostics"
+      ],
+      "type": "object"
+    },
+    "XmbcPreviewProfileDto": {
+      "description": "XMBC 完整配置文件预览中的方案（按 <Default>/<Application> × 层拆分）。",
+      "properties": {
+        "bindings": {
+          "items": {
+            "$ref": "#/definitions/XmbcPreviewBindingDto"
+          },
+          "type": "array"
+        },
+        "diagnostics": {
+          "items": {
+            "$ref": "#/definitions/Diagnostic"
+          },
+          "type": "array"
+        },
+        "importable": {
+          "type": "boolean"
+        },
+        "key": {
+          "type": "string"
+        },
+        "macroCount": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "name": {
+          "type": "string"
+        },
+        "processRule": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "sourceApplication": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "sourceLayer": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "key",
+        "name",
+        "sourceLayer",
+        "processRule",
+        "bindings",
+        "macroCount",
+        "importable",
+        "diagnostics"
+      ],
+      "type": "object"
+    },
+    "XmbcPreviewSummaryDto": {
+      "properties": {
+        "bindings": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "blocked": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "macros": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "profiles": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "unsupported": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "profiles",
+        "bindings",
+        "macros",
+        "blocked",
+        "unsupported"
+      ],
+      "type": "object"
+    },
+    "XmbcUnsupportedEntryDto": {
+      "description": "兼容报告中不支持的条目（Tilt/Wheel 按钮、原生动作码、mts 鼠标增强元素等）。",
+      "properties": {
+        "actionCode": {
+          "format": "int32",
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "button": {
+          "type": "string"
+        },
+        "category": {
+          "description": "`tiltWheel` / `nativeAction` / `mts`",
+          "type": "string"
+        },
+        "desc": {
+          "type": "string"
+        },
+        "keysSource": {
+          "type": "string"
+        },
+        "profileName": {
+          "type": "string"
+        },
+        "reason": {
+          "type": "string"
+        },
+        "sourceLayer": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "profileName",
+        "sourceLayer",
+        "button",
+        "desc",
+        "keysSource",
+        "category",
+        "reason"
       ],
       "type": "object"
     }

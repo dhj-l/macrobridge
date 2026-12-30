@@ -347,6 +347,13 @@ fn g102_hold_release_stops_mid_sequence_and_can_restart() {
             if now >= 100 && armed_for_cb.swap(false, Ordering::SeqCst) {
                 if let Some(svc) = slot_for_cb.lock().unwrap().clone() {
                     inject_mouse(&svc, PhysicalMouseButton::X2, false);
+                    // 等待引擎宿主线程处理物理松开并更新位掩码，确保虚拟时钟下脚本能观察到松开
+                    let start = Instant::now();
+                    while start.elapsed() < Duration::from_millis(500)
+                        && (svc.runtime_physical_mouse_mask() & (1 << 4)) != 0
+                    {
+                        std::thread::sleep(Duration::from_millis(1));
+                    }
                 }
             }
         })),
