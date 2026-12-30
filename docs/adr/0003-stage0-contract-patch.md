@@ -40,7 +40,7 @@
    - `{TILTL}` / `{TILTR}` 已官方核验 → `mouse_wheel_horizontal` 导出为对应标签按格重复。
 2. **`{CLEAR}` 语义修正**：官方原文为 `Clears any modifier tags {CTRL},{ALT} etc.`，因此 XMBC `{CLEAR}` **只清空解析器 `pending_modifiers`，不生成 `release_modifiers` 节点**；断言 `"{CTRL}{CLEAR}A"` 与 `"A"` 编译 IR 完全一致（覆盖 PRD 7.2/8.2 中 `{CLEAR}` → `release_modifiers` 的旧表述；IR `release_modifiers` 类型本身保留供手动编辑）。IR `release_modifiers` 无对应纯 XMBC 标签，导出时报 `XMBC_EXPORT_UNSUPPORTED`。
 3. **诚实记录核验边界**：
-   - `{PRESS}`/`{RELEASE}`：官方 2.20.5 字符串已确认存在，但因作用域动态语义未做官方真机行为测试，MVP **继续保守拒绝**（`XMBC_UNVERIFIED_TAG`），Fixture `xmbc-unverified-press-release-blocked-until-verified` 保持不变。
+   - `{PRESS}`/`{RELEASE}`：官方 2.20.5 字符串已确认存在，但因作用域动态语义未做官方真机行为测试，MVP **继续保守拒绝**（`XMBC_UNVERIFIED_TAG`），Fixture `xmbc-unverified-press-release-blocked-until-verified` 保持不变。**（后续修订：该保守拒绝已由 ADR 0007 升级为正式支持，解析规则、配对强校验与导出往返以 ADR 0007 为准。）**
    - `{ENTER}`、`{ESC}`、`{LCTRL}`：**不标为官方已核验别名，XMBC 标签解析器不支持**（返回 `XMBC_UNKNOWN_TAG`）。注意 `keys.rs` 的内部键名别名（供 `KeyRef::named` / Lua 使用）不开放给 XMBC 花括号标签白名单。
    - 官方示例 `{WAITMS100}` 视为漏冒号笔误，不支持无冒号语法（按 `XMBC_UNKNOWN_TAG` 拒绝）。
    - `{XMB1}`/`{XMB2}` 源自官方原文 `{MB4/XMB1}`、`{MB5/XMB2}` 并列写法：作为兼容别名支持（给 Info 建议用 `{MB4}`/`{MB5}`），不标为官方独立标准标签名。

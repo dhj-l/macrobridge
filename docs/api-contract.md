@@ -408,7 +408,13 @@ const unlisten = await listenEvent(EVENT_NAMES.profileChanged, (p) => {
    - **`{CLEAR}`**：**只清空 `pending_modifiers`，不生成任何 IR 节点（绝不生成 `release_modifiers`），不清除 `pending_hold_ms`**。断言 `"{CTRL}{CLEAR}A"` 的 IR 与普通 `"A"` **完全相等**，`"{CTRL}{CLEAR}"` 不报错且生成空 `steps`。
 5. **特殊错误码标签（优先于普通参数校验匹配）**：
    - 标签头为 `RUN`（`{RUN:...}` 或裸 `{RUN}`）→ **`XMBC_RUN_DISABLED`**（message 写明“MVP 为防止粘贴恶意宏自动执行程序而禁用启动外部程序标签（{RUN}）”）。
-   - 标签头为 `PRESS` 或 `RELEASE`（`{PRESS}`、`{RELEASE}` 或带参数形式）→ **`XMBC_UNVERIFIED_TAG`**（message 如实说明：官方 2.20.5 字符串已确认存在，但因作用域动态语义未做官方真机行为测试，MVP 保守拒绝）。
+   - **`{PRESS}` / `{RELEASE}`（ADR 0007，已正式支持，不再返回 `XMBC_UNVERIFIED_TAG`）**：官方 2.20.5 帮助原文为 `{PRESS} Press down the following key` / `{RELEASE} Release (let go of) the following key` / `NOTE: You must {RELEASE} any key you {PRESS} in the same sequence!`，且用户真实 XMBC 宏 `{PRESS}e{WAITMS:310}{RELEASE}e...` 已验证有效。
+     - 标签头大小写不敏感、**不接受参数**：`{PRESS:abc}`、`{RELEASE:e}` 等带冒号形式返回 `XMBC_BAD_PARAM`（提示这两个标签不接受参数）。
+     - **run 语义**：`{PRESS}` 进入 press run（产出 `key_down`），`{RELEASE}` 进入 release run（产出 `key_up`）。run 中的连续普通 ASCII 按键字符（字母/数字/空格/Tab/标点，沿用裸字符映射）全部按当前 run 产出，直到遇到任意 `{...}` 标签、非 ASCII 文本或文本结束。run 中遇到单个具名/码值键盘标签（`{SPACE}`、`{RETURN}`、`{F1}` 等或 `{VKC:n}`/`{SC:n}`/`{SCE:n}`）时，该标签按当前 run 产出一次后 run 立即结束。run 中遇到其他标签（`{WAITMS...}`、`{HOLDMS...}`、`{LMB...}`、`{CTRL}`、`{CLEAR}`、新的 `{PRESS}`/`{RELEASE}` 等）：若本轮 run 已产出至少一个按键，先结束 run 再按该标签原规则处理；若未产出任何按键，返回 `XMBC_BAD_PARAM`（`{PRESS}`/`{RELEASE}` 后必须紧跟至少一个键盘按键）。`{CLEAR}` 额外结束当前 run（仍只清 `pending_modifiers`，不清空“已按住键集合”）；若 run 未产出按键就遇到 `{CLEAR}` 仍按未产出规则报 `XMBC_BAD_PARAM`。
+     - **不接受的目标**：`{PRESS}{LMB}` 等鼠标标签返回 `XMBC_BAD_PARAM`（提示改用 `{LMBD}`/`{LMBU}` 等）；进入 `{PRESS}`/`{RELEASE}` 时 `pending_modifiers` 非空（如 `{CTRL}{PRESS}`）或 run 未产出按键即遇修饰标签（如 `{PRESS}{CTRL}`）返回 `XMBC_BAD_PARAM`（不猜测修饰键按住语义，组合键请用 `{CTRL}x`）。
+     - **配对强校验**：解析期维护“由 `{PRESS}` 按下且尚未被 `{RELEASE}` 松开的按键集合”（按 `KeyRef` 精确相等匹配，覆盖普通字符、具名标签与 `VKC/SC/SCE`）；`{RELEASE}` 必须匹配当前按住的同一键，否则 `XMBC_BAD_PARAM`（“释放了未由 {PRESS} 按住的键 X”）；同一键已按住时重复 `{PRESS}` 返回 `XMBC_BAD_PARAM`；文本结束时集合非空返回 `XMBC_BAD_PARAM` 并列出未释放键名（span 指向对应 `{PRESS}`）。失败时整个候选不产出（fail-closed，绝不静默补 `key_up`）。
+     - **导出往返**：非修饰且构成合法配对的 `key_down`/`key_up` 导出为 `{PRESS}<键>{CLEAR}` / `{RELEASE}<键>{CLEAR}`（`{CLEAR}` 作为 run 终止分隔符，防止后续普通字符按键被卷入 run）；键标签沿用 `key_label`（普通键单字符、具名键 `named_key_tag`、`VKC/SC/SCE` 现有格式）。不平衡、重复/反序、修饰键裸 `key_down`/`key_up` 未命中现有 peephole 时仍返回 `XMBC_EXPORT_UNSUPPORTED`。
+     - `core_types::error_codes::XMBC_UNVERIFIED_TAG` 常量保留不删（避免破坏公共 API），当前解析器已无触发路径。
    - 标签头为 `CB`（`{CB:...}`）→ `XMBC_UNSUPPORTED_TAG`（剪贴板覆盖风险，MVP 不支持）。
    - 标签头或全名属于官方存在但 MVP 不实现的标签集合：`VOL+`、`VOL-`、`MUTE`、`BRIGHTNESS+`、`BRIGHTNESS-`、`MXADD`、`MYADD`、`MXSET`、`MYSET`、`NUMLOCKON`、`NUMLOCKOFF`、`CAPSLOCKON`、`CAPSLOCKOFF`、`SCROLLLOCKON`、`SCROLLLOCKOFF` → **`XMBC_UNSUPPORTED_TAG`**（message 说明官方有此标签但 MVP 范围不支持，绝不静默忽略）。
 6. **缺失冒号与未知标签**：
@@ -566,7 +572,7 @@ const unlisten = await listenEvent(EVENT_NAMES.profileChanged, (p) => {
 ### 8.1 PRD 19.2 基线错误码（常量全在 `core_types::error_codes`）
 
 - 输入层：`INPUT_TOO_LARGE`、`INPUT_ENCODING_INVALID`
-- XMBC：`XMBC_UNKNOWN_TAG`、`XMBC_UNSUPPORTED_TAG`、`XMBC_RUN_DISABLED`、`XMBC_BAD_PARAM`、`XMBC_DANGLING_MODIFIER`、`XMBC_MALFORMED_BRACE`、`XMBC_UNVERIFIED_TAG`
+- XMBC：`XMBC_UNKNOWN_TAG`、`XMBC_UNSUPPORTED_TAG`、`XMBC_RUN_DISABLED`、`XMBC_BAD_PARAM`、`XMBC_DANGLING_MODIFIER`、`XMBC_MALFORMED_BRACE`、`XMBC_UNVERIFIED_TAG`（常量保留，`{PRESS}`/`{RELEASE}` 正式支持后当前无触发路径）
 - Lua：`LUA_SYNTAX_ERROR`、`LUA_NO_ON_EVENT`、`LUA_DUPLICATE_ON_EVENT`、`LUA_UNSUPPORTED_API`、`LUA_DYNAMIC_CONDITION`、`LUA_DYNAMIC_VARIABLE`、`LUA_UNSUPPORTED_LOOP_KIND`、`LUA_DYNAMIC_LOOP_UNSUPPORTED`、`LUA_FOR_LOOP_TOO_LARGE`、`LUA_STATIC_BUDGET_EXCEEDED`、`LUA_RECURSION_UNSUPPORTED`、`LUA_MUTABLE_LOCAL_UNSUPPORTED`、`LUA_UNKNOWN_KEY_NAME`、`LUA_UNKNOWN_SCANCODE`、`LUA_BAD_API_ARG`、`LUA_TOP_LEVEL_ACTION`、`LUA_UNSUPPORTED_TABLE`
 - IR 与执行：`IR_UNKNOWN_NODE_TYPE`、`IR_VALIDATION_FAILED`、`IR_NODE_LIMIT_EXCEEDED`、`INPUT_SEND_PARTIAL`、`ENGINE_RATE_LIMIT_TRIPPED`、`ENGINE_MAX_TASKS_REACHED`
 - 配置与热键：`CONFIG_SCHEMA_INVALID`、`CONFIG_VERSION_TOO_NEW`、`PROFILE_NAME_CONFLICT`、`BINDING_TRIGGER_CONFLICT`、`MACRO_IN_USE`、`HOTKEY_CONFLICT`、`EMERGENCY_HOTKEY_REQUIRED`

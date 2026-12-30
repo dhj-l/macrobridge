@@ -239,9 +239,17 @@ fn peephole_rejects_mismatched_down_up_modifier() {
 }
 
 #[test]
-fn peephole_rejects_non_modifier_down_key() {
+fn non_modifier_key_down_tap_key_up_exports_press_release_roundtrip() {
     let ir = prog(vec![key_down("A"), tap_named("B", 10), key_up("A")]);
-    assert_export_unsupported(&export_xmbc(&ir), "0");
+    let res = export_xmbc(&ir);
+    assert!(res.ok, "{res:?}");
+    assert_eq!(
+        res.text.as_deref(),
+        Some("{PRESS}A{CLEAR}{HOLDMS:10}B{RELEASE}A{CLEAR}")
+    );
+    let re = super::parse(res.text.as_deref().unwrap());
+    assert!(!re.has_global_errors(), "{:?}", re.diagnostics);
+    assert_eq!(re.candidates[0].program.root, ir.root);
 }
 
 #[test]
@@ -278,8 +286,18 @@ fn peephole_allows_apps_as_k_but_not_as_m() {
         export_xmbc(&good_k).text.as_deref(),
         Some("{CTRL}{HOLDMS:10}{APPS}")
     );
+    // APPS 不是修饰键：不套用修饰键 peephole，但作为普通按键走 {PRESS}/{RELEASE} 配对导出。
     let bad_m = prog(vec![key_down("APPS"), tap_named("A", 10), key_up("APPS")]);
-    assert_export_unsupported(&export_xmbc(&bad_m), "0");
+    let res = export_xmbc(&bad_m);
+    assert!(res.ok, "{res:?}");
+    assert_eq!(
+        res.text.as_deref(),
+        Some("{PRESS}{APPS}{CLEAR}{HOLDMS:10}A{RELEASE}{APPS}{CLEAR}")
+    );
+    assert!(!res.text.as_deref().unwrap().contains("{HOLDMS:10}{APPS}"));
+    let re = super::parse(res.text.as_deref().unwrap());
+    assert!(!re.has_global_errors(), "{:?}", re.diagnostics);
+    assert_eq!(re.candidates[0].program.root, bad_m.root);
 }
 
 #[test]

@@ -1,6 +1,6 @@
 use core_types::{IrNode, KeyRef, ParseOptions};
 
-use super::{err_code, ok_steps, parse_with_options};
+use super::{down_named, err_code, ok_steps, parse_with_options};
 
 #[test]
 fn vkc_min_1_valid() {
@@ -530,13 +530,23 @@ fn run_tag_disabled_with_and_without_param_and_colon() {
 }
 
 #[test]
-fn press_release_unverified_with_and_without_params() {
+fn press_release_mouse_target_and_param_forms_bad_param() {
+    assert_eq!(err_code("{PRESS}{LMB}{RELEASE}{LMB}"), "XMBC_BAD_PARAM");
+    assert_eq!(err_code("{release:x}"), "XMBC_BAD_PARAM");
+    // 配对强校验：{PRESS}abc 未释放任何键，结束时必须报 XMBC_BAD_PARAM；成对释放后才有合法 IR。
+    assert_eq!(err_code("{PRESS}abc"), "XMBC_BAD_PARAM");
     assert_eq!(
-        err_code("{PRESS}{LMB}{RELEASE}{LMB}"),
-        "XMBC_UNVERIFIED_TAG"
+        ok_steps("{PRESS}abc{WAITMS:100}{RELEASE}cba"),
+        vec![
+            down_named("A"),
+            down_named("B"),
+            down_named("C"),
+            IrNode::DelayMs { ms: 100 },
+            super::up_named("C"),
+            super::up_named("B"),
+            super::up_named("A"),
+        ]
     );
-    assert_eq!(err_code("{PRESS}abc"), "XMBC_UNVERIFIED_TAG");
-    assert_eq!(err_code("{release:x}"), "XMBC_UNVERIFIED_TAG");
 }
 
 #[test]

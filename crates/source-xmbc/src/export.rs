@@ -295,10 +295,10 @@ fn export_leaf(node: &IrNode, path: &str) -> Result<(String, u64), Vec<Diagnosti
         )]),
         IrNode::KeyDown { .. } | IrNode::KeyUp { .. } => Err(vec![unsupported_diag(
             format!(
-                "裸 {} 未满足紧邻 `修饰键 key_down + key_tap + 同修饰键 key_up` 精确三元组配对条件，纯 XMBC 文本无法无损表达",
+                "裸 {} 既未构成合法 {{PRESS}}/{{RELEASE}} 配对，也未满足紧邻 `修饰键 key_down + key_tap + 同修饰键 key_up` 精确三元组配对条件，纯 XMBC 文本无法无损表达",
                 node.kind_str()
             ),
-            "若需表达组合键，请将目标键点击紧邻放在对应修饰键 key_down 与 key_up 之间（如 key_down(LCTRL)、key_tap(C)、key_up(LCTRL)）",
+            "若需表达按住/松开键盘按键，请成对提供同键 key_down 与 key_up（可跨其他步骤）；若需表达组合键，请将目标键点击紧邻放在对应修饰键 key_down 与 key_up 之间（如 key_down(LCTRL)、key_tap(C)、key_up(LCTRL)）",
             path,
         )]),
         IrNode::Sequence { .. } | IrNode::RepeatTimes { .. } => Err(vec![unsupported_diag(
@@ -342,6 +342,79 @@ fn export_node(node: &IrNode, path: &str, depth: u32) -> Result<(String, u64), V
     }
 }
 
+fn is_modifier_keyref(key: &KeyRef) -> bool {
+    resolve_key_ref(key)
+        .and_then(|r| r.canonical_name)
+        .is_some_and(is_modifier_canonical)
+}
+
+/// `{PRESS}` / `{RELEASE}` 后携带的键标签；拒绝修饰键与无法解析的 KeyRef。
+fn press_release_key_label(
+    key: &KeyRef,
+    path: &str,
+    node_kind: &str,
+) -> Result<String, Diagnostic> {
+    if is_modifier_keyref(key) {
+        return Err(unsupported_diag(
+            format!(
+                "修饰键 {node_kind}({}) 未满足紧邻 `修饰键 key_down + key_tap + 同修饰键 key_up` 精确三元组配对条件，纯 XMBC 文本无法无损表达",
+                core_types::display_key(key)
+            ),
+            "若需表达组合键，请将目标键点击紧邻放在对应修饰键 key_down 与 key_up 之间（如 key_down(LCTRL)、key_tap(C)、key_up(LCTRL)）；{PRESS}/{RELEASE} 仅用于非修饰键盘按键",
+            path,
+        ));
+    }
+    key_label(key).ok_or_else(|| {
+        unsupported_diag(
+            format!("键盘动作的 KeyRef 无法解析为合法 XMBC 导出目标：{key:?}"),
+            "请检查键名拼写，或将 VK 限制在 1..=254、扫描码限制在 1..=255",
+            path,
+        )
+    })
+}
+
+fn export_press_key(
+    key: &KeyRef,
+    path: &str,
+    held: &mut Vec<(KeyRef, String)>,
+) -> Result<String, Diagnostic> {
+    let label = press_release_key_label(key, path, "key_down")?;
+    if held.iter().any(|(k, _)| k == key) {
+        return Err(unsupported_diag(
+            format!(
+                "key_down({}) 重复按住尚未松开的同一按键，无法导出合法的 {{PRESS}}/{{RELEASE}} 配对",
+                core_types::display_key(key)
+            ),
+            "请先为已按住的键补上 key_up 再重新按下，或删除重复的 key_down",
+            path,
+        ));
+    }
+    held.push((key.clone(), path.to_string()));
+    // 追加 {CLEAR} 结束 press run，防止后续普通字符按键被卷入按住 run。
+    Ok(format!("{{PRESS}}{label}{{CLEAR}}"))
+}
+
+fn export_release_key(
+    key: &KeyRef,
+    path: &str,
+    held: &mut Vec<(KeyRef, String)>,
+) -> Result<String, Diagnostic> {
+    let label = press_release_key_label(key, path, "key_up")?;
+    let Some(pos) = held.iter().position(|(k, _)| k == key) else {
+        return Err(unsupported_diag(
+            format!(
+                "key_up({}) 释放了未由前面 key_down 按住的键，无法导出合法的 {{PRESS}}/{{RELEASE}} 配对",
+                core_types::display_key(key)
+            ),
+            "请确保同一序列内先有同键 key_down 再出现 key_up",
+            path,
+        ));
+    };
+    held.remove(pos);
+    // 追加 {CLEAR} 结束 release run，防止后续普通字符按键被卷入松开 run。
+    Ok(format!("{{RELEASE}}{label}{{CLEAR}}"))
+}
+
 fn export_steps(
     steps: &[IrNode],
     parent_path: &str,
@@ -357,6 +430,7 @@ fn export_steps(
     let mut out = String::new();
     let mut leaves: u64 = 0;
     let mut errors: Vec<Diagnostic> = Vec::new();
+    let mut held: Vec<(KeyRef, String)> = Vec::new();
     let mut i = 0usize;
     while i < steps.len() {
         let path_i = child_path(parent_path, i);
@@ -370,14 +444,40 @@ fn export_steps(
                 continue;
             }
         }
-        match export_node(&steps[i], &path_i, child_depth) {
-            Ok((frag, child_leaves)) => {
-                out.push_str(&frag);
-                leaves = leaves.saturating_add(child_leaves);
-            }
-            Err(mut errs) => errors.append(&mut errs),
+        match &steps[i] {
+            IrNode::KeyDown { key } => match export_press_key(key, &path_i, &mut held) {
+                Ok(frag) => {
+                    out.push_str(&frag);
+                    leaves = leaves.saturating_add(1);
+                }
+                Err(d) => errors.push(d),
+            },
+            IrNode::KeyUp { key } => match export_release_key(key, &path_i, &mut held) {
+                Ok(frag) => {
+                    out.push_str(&frag);
+                    leaves = leaves.saturating_add(1);
+                }
+                Err(d) => errors.push(d),
+            },
+            _ => match export_node(&steps[i], &path_i, child_depth) {
+                Ok((frag, child_leaves)) => {
+                    out.push_str(&frag);
+                    leaves = leaves.saturating_add(child_leaves);
+                }
+                Err(mut errs) => errors.append(&mut errs),
+            },
         }
         i += 1;
+    }
+    for (key, press_path) in held {
+        errors.push(unsupported_diag(
+            format!(
+                "key_down({}) 在序列结束前没有配对的 key_up，纯 XMBC 文本无法导出会导致卡键的 {{PRESS}}",
+                core_types::display_key(&key)
+            ),
+            "请为每个 key_down 补充同一按键的 key_up（如 {PRESS}e{WAITMS:100}{RELEASE}e），或删除该 key_down",
+            &press_path,
+        ));
     }
     if errors.is_empty() {
         Ok((out, leaves))

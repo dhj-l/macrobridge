@@ -58,7 +58,7 @@ Special function tags:	{WAIT:n} inserts a delay of <n> seconds.
   - 必须满足 `"{CTRL}{CLEAR}A"` 编译结果与 `"A"` 完全一致（且 `"{CTRL}{CLEAR}"` 到结尾因 `pending_modifiers` 已空而不报 `XMBC_DANGLING_MODIFIER`）。
   - PRD 7.2 表中对 `{CLEAR}` 的旧映射（`release_modifiers` 节点）经本次契约修订正式废止（IR `release_modifiers` 节点类型本身保留在 IR v1 供手动编辑使用）。
 
-### `{PRESS}` / `{RELEASE}` 标签（确认字符串存在，MVP 继续保守拒绝）
+### `{PRESS}` / `{RELEASE}` 标签（已正式支持：按住/松开后续键盘按键）
 ```text
 Special tags for send methods 1,2,4,5,6,7 & 9:
 			{PRESS} Press down the following key
@@ -66,8 +66,18 @@ Special tags for send methods 1,2,4,5,6,7 & 9:
 			NOTE: You must {RELEASE} any key you {PRESS} in the same sequence!
 To press a b and c, wait 100ms and release them: {PRESS}abc{WAITMS100}{RELEASE}cba
 ```
-- **结论（ADR 0003 冻结）**：官方 2.20.5 字符串已确认存在，**但因 `{PRESS}abc` 与 `{RELEASE}cba` 的作用域动态语义存在歧义、未做官方真机行为测试，MVP 继续保守拒绝**，一律返回 `XMBC_UNVERIFIED_TAG`。
-- 保留 Fixture `xmbc-unverified-press-release-blocked-until-verified`（输入 `{PRESS}{LMB}{RELEASE}{LMB}` 期望 `XMBC_UNVERIFIED_TAG`）**不变**。严禁宣称“官方没有 `{PRESS}`/`{RELEASE}`”。
+- **依据**：XMBC 2.20.5 官方内置帮助字符串（见本文件已记录的官方便携包 SHA-256 `383079c8...d70f4e3` 与静态资源路径），且用户实际运行的 XMBC 宏样本 `{PRESS}e{WAITMS:310}{RELEASE}e...` 验证该用法有效（本软件仍不运行官方 `XMouseButtonControl.exe`，只做静态文本核验与用户文本样本验证）。
+- **语义与作用域（ADR 0007）**：
+  - `{PRESS}` / `{RELEASE}` 大小写不敏感、**不接受参数**；带冒号形式（如 `{PRESS:abc}`、`{RELEASE:e}`）返回 `XMBC_BAD_PARAM`。
+  - 进入 press run / release run 后，紧随其后的连续普通 ASCII 按键字符（字母、数字、空格、Tab、标点，沿用裸字符映射）全部按当前 run 产出 `key_down` / `key_up`，直到遇到任意 `{...}` 标签、非 ASCII 文本或文本结束。
+  - run 中遇到单个具名/码值键盘标签（`{SPACE}`、`{F1}`、`{VKC:n}`、`{SC:n}`、`{SCE:n}` 等）时，该标签按当前 run 产出一次后 **run 立即结束**（恢复普通模式）。
+  - run 中遇到其他标签（`{WAITMS...}`、`{HOLDMS...}`、`{LMB...}`、`{CTRL}`、`{CLEAR}`、新的 `{PRESS}`/`{RELEASE}` 等）：若本轮 run 已产出至少一个按键，先结束 run 再按该标签原有规则处理；若尚未产出任何按键，返回 `XMBC_BAD_PARAM`（`{PRESS}`/`{RELEASE}` 后必须紧跟至少一个键盘按键）。
+  - `{CLEAR}` 额外结束当前 run（仍只清空 `pending_modifiers`，不清空“已按住键集合”）。
+  - `{PRESS}{LMB}` 等鼠标标签返回 `XMBC_BAD_PARAM`（鼠标请用 `{LMBD}`/`{LMBU}` 等）；`{PRESS}{CTRL}`、`{CTRL}{PRESS}` 等修饰键混用同样返回 `XMBC_BAD_PARAM`（不猜测修饰键按住语义，组合键请用 `{CTRL}x`）。
+- **配对强校验（官方 NOTE）**：解析期维护“由 `{PRESS}` 按下、尚未被 `{RELEASE}` 松开的按键集合（按 `KeyRef` 精确匹配）”；`{RELEASE}` 必须匹配已按住的同一键，重复 `{PRESS}` 同一键、释放未按住键、文本结束仍有未释放键均返回 `XMBC_BAD_PARAM`，且整个候选不产出（fail-closed，绝不静默补 `key_up`）。
+- **导出往返**：成对且平衡的非修饰 `key_down`/`key_up` 导出为 `{PRESS}<键>{CLEAR}` / `{RELEASE}<键>{CLEAR}`（`{CLEAR}` 作为 run 终止分隔符，避免后续普通字符被卷入 run）；不平衡、重复/反序、或修饰键裸 `key_down`/`key_up` 不命中 peephole 时仍返回 `XMBC_EXPORT_UNSUPPORTED`。
+- 保留 `core_types::error_codes::XMBC_UNVERIFIED_TAG` 常量（不破坏公共 API），当前解析器已无触发路径。
+- Fixture `xmbc-unverified-press-release-blocked-until-verified`（输入 `{PRESS}{LMB}{RELEASE}{LMB}`）期望已更新为 `XMBC_BAD_PARAM`；新增 Fixture `xmbc-user-real-macro-press-release-supported` 覆盖用户完整原宏。严禁宣称“官方没有 `{PRESS}`/`{RELEASE}`”。
 - 官方示例中的 `{WAITMS100}` 视为官方帮助**漏冒号笔误**，本软件**不支持无冒号语法**，遇到 `{WAITMS100}` 按未知名标签返回 `XMBC_UNKNOWN_TAG`（规范写法是 `{WAITMS:100}`）。
 
 ### 鼠标移动标签（纠正 PRD 8.4 旧假设）
@@ -94,14 +104,15 @@ Movement tags		{MXSET:n} {MYSET:n} {MXADD:n} {MYADD:n}
 
 > 本节由阶段 1 Agent A 实现后追加；上方第 1 节官方核验事实与静态路径记录保持原样未改。
 > 实现入口：`source_xmbc::XmbcAdapter`（`impl core_types::MacroSourceAdapter`，`id = "xmbc.simkeys"`、`version = "1.0.0"`）与 `source_xmbc::export_xmbc(ir: &IrProgram) -> ExportResult`（均位于 `crates/source-xmbc/src/lib.rs` 根导出；解析实现在 `parse.rs`，导出与 peephole 在 `export.rs`）。
-> 测试统计口径：`cargo test -p source-xmbc -- --list` 中以 `: test` 结尾的独立测试项共 **252 项**（≥ 100 门槛），全部通过；`cases.json` 共 **74 条**（原 12 条预期与字节内容完全未改，`git diff --numstat` 为纯新增，新增 62 条覆盖标签、参数边界、错误码、`options` 与 `exportText`/`exportOk`/`errorCodesContain` 字段）。
+> 测试统计口径：阶段 1 交付时 `cargo test -p source-xmbc -- --list` 独立测试项共 252 项；阶段 2 `{PRESS}`/`{RELEASE}` 正式支持后新增 33 项（含原用例改写），当前共 **285 项**（≥ 100 门槛），全部通过；`cases.json` 当前共 **75 条**（原 12 条种子顺序不变；`xmbc-unverified-press-release-blocked-until-verified` 与 `xmbc-press-with-param-unverified` 的期望按新能力更新为 `XMBC_BAD_PARAM`，并新增用户完整原宏夹具 `xmbc-user-real-macro-press-release-supported`）。
 
 ### 2.1 已支持标签解析、导出与往返单测对应
 
 | 标签分类与具体标签 | 解析结果（IR） | 导出映射 | 代表解析单测 | 导出/往返单测 |
 |---|---|---|---|---|
 | 修饰 `{CTRL}`、`{RCTRL}`、`{ALT}`、`{RALT}`、`{SHIFT}`、`{RSHIFT}`、`{LWIN}`、`{RWIN}`（按 8 键固定全序按下、逆序松开，去重） | 暂存 `pending_modifiers`，遇下一键盘可点击目标展开 `key_down... key_tap ... key_up...` | 仅在精确 peephole 三元组中导出 `{CTRL}`/`{RCTRL}`/`{ALT}`/`{RALT}`/`{SHIFT}`/`{RSHIFT}`/`{LWIN}`/`{RWIN}` + `{HOLDMS:h}` + 目标 | `modifier_all_8_distinct_press_order_exact`、`modifier_ctrl_only_wraps_first_key_of_ab`、`modifier_duplicate_tags_are_deduplicated`、`modifier_tag_names_are_case_insensitive`、`modifier_right_variants_map_to_canonical_r_names` | `peephole_all_8_modifier_tag_labels_never_lprefixed_names`、`roundtrip_modifier_combinations_on_various_targets_root_identical` |
-| `{CLEAR}`（只清 `pending_modifiers`，不生成 IR、不清 `pending_hold_ms`） | 不生成任何 IR（绝不生成 `release_modifiers`） | 本身不产生文本 | `clear_ctrl_clear_a_ir_exactly_equals_plain_a`、`clear_at_end_no_dangling_and_produces_empty_steps`、`clear_does_not_clear_pending_hold_ms` | `roundtrip_clear_produced_linear_macro_root_identical` |
+| `{CLEAR}`（只清 `pending_modifiers`，不生成 IR、不清 `pending_hold_ms`；额外结束当前 `{PRESS}`/`{RELEASE}` run） | 不生成任何 IR（绝不生成 `release_modifiers`） | 本身不产生文本 | `clear_ctrl_clear_a_ir_exactly_equals_plain_a`、`clear_at_end_no_dangling_and_produces_empty_steps`、`clear_does_not_clear_pending_hold_ms`、`press_release_clear_ends_run_without_breaking_pair` | `roundtrip_clear_produced_linear_macro_root_identical` |
+| `{PRESS}` / `{RELEASE}`（run 模式：连续普通字符/单键盘标签产出 `key_down`/`key_up`；配对强校验） | `key_down` / `key_up`（配对不平衡一律 `XMBC_BAD_PARAM` 且不产出候选） | 成对非修饰 `key_down`/`key_up` → `{PRESS}<键>{CLEAR}` / `{RELEASE}<键>{CLEAR}`；不平衡/修饰键裸按下松开 → `XMBC_EXPORT_UNSUPPORTED` | `press_release_e_wait_310_release_e_exact_ir`、`press_release_official_example_abc_cba_exact_ir`、`press_release_run_ended_by_delay_then_plain_tap_before_release`、`press_release_named_space_and_f1_pair_exact_ir`、`press_release_user_real_macro_parses_140_steps_head_and_tail` | `export_press_release_roundtrip_user_real_macro_identical`、`export_adjacent_key_down_up_mixed_with_key_tap_roundtrip`、`export_named_vkc_sc_sce_press_release_roundtrip_identical`、`export_unbalanced_lone_key_down_and_key_up_unsupported` |
 | 菜单键 `{APPS}`（普通可点击键，非修饰状态） | `key_tap(Named("APPS"), Some(h))` | `{APPS}`（独立点击带 `{HOLDMS:h}`） | `apps_tag_is_clickable_target_not_modifier_state`、`apps_tag_can_be_wrapped_by_ctrl` | `peephole_allows_apps_as_k_but_not_as_m`、`roundtrip_modifier_combinations_on_various_targets_root_identical` |
 | 编辑/控制 `{DEL}` `{INS}` `{PGUP}` `{PGDN}` `{HOME}` `{END}` `{RETURN}` `{ESCAPE}` `{BACKSPACE}` `{TAB}` `{SPACE}` 与方向 `{UP}` `{DOWN}` `{LEFT}` `{RIGHT}` | `key_tap(Named(同名), Some(h))` | 同名标签 `{DEL}`…`{SPACE}`、`{UP}`…`{RIGHT}` | `editing_and_control_named_tags_all_supported`、`direction_arrow_tags_map_named` | `roundtrip_named_tags_linear_macro_root_identical`、`key_label_named_tags_exact_mapping_table` |
 | 锁定/系统 `{CAPSLOCK}` `{NUMLOCK}` `{SCROLLLOCK}` `{BREAK}` `{CTRLBREAK}` `{PRTSCN}` `{PAUSE}` | `Named` 键（`PRTSCN`/`PAUSE` 在键表 `scan_code=0`，VK 回退由后端处理） | 同名标签 | `lock_and_system_tags_prtscn_pause_use_named_with_vk_fallback` | `key_label_named_tags_exact_mapping_table`、Fixture `xmbc-lock-system-prtscn-pause-tags` |
@@ -124,7 +135,7 @@ Movement tags		{MXSET:n} {MYSET:n} {MXADD:n} {MYADD:n}
 | 输入类别 | 错误码 / 诊断 | 代表单测 |
 |---|---|---|
 | `{RUN:...}`、裸 `{RUN}`（大小写不敏感） | `XMBC_RUN_DISABLED` | `run_tag_disabled_with_and_without_param_and_colon`、`run_tag_in_middle_blocks_entire_input_no_partial_candidates` |
-| `{PRESS}`/`{RELEASE}` 及带参形式（官方字符串已确认存在，未做真机动态核验，MVP 保守拒绝） | `XMBC_UNVERIFIED_TAG` | `press_release_unverified_with_and_without_params`、Fixture `xmbc-unverified-press-release-blocked-until-verified` |
+| `{PRESS}`/`{RELEASE}` 带参形式（`{PRESS:abc}`、`{RELEASE:e}`）、后无键盘按键（`{PRESS}`、`{PRESS}{WAITMS:10}`）、鼠标/修饰键目标（`{PRESS}{LMB}`、`{PRESS}{CTRL}`、`{CTRL}{PRESS}`）、配对错误（未释放、释放未按住、重复按住） | `XMBC_BAD_PARAM` | `press_release_mouse_target_and_param_forms_bad_param`、`press_release_with_param_bad_param_message`、`press_after_eof_bad_param_with_press_span`、`press_run_interrupted_by_non_key_tag_without_any_key_bad_param`、`press_release_unclosed_key_reports_key_name_and_press_span`、`release_without_press_bad_param`、`duplicate_press_same_key_bad_param`、`release_unheld_key_bad_param`、`press_ctrl_and_ctrl_press_both_bad_param`、`partial_release_reports_remaining_unreleased_key`、Fixture `xmbc-unverified-press-release-blocked-until-verified` |
 | `{CB:...}` 剪贴板、`{VOL+}`/`{VOL-}`/`{MUTE}`/`{BRIGHTNESS±}`、`{MXADD}`/`{MYADD}`/`{MXSET}`/`{MYSET}`（含无冒号写法）、锁定开关 ON/OFF | `XMBC_UNSUPPORTED_TAG` | `cb_clipboard_unsupported`、`volume_and_mute_official_unsupported_tags`、`brightness_official_unsupported_tags`、`axis_mouse_move_unsupported_even_with_valid_params`、`axis_mouse_move_without_colon_still_unsupported_not_bad_param`、`lock_state_switch_tags_unsupported` |
 | `{ENTER}`、`{ESC}`、`{LCTRL}`、`{LALT}`、`{LSHIFT}`、`{WIN}`、`{A}`、`{F25}`、`{F01}`、`{MINUS}`、`{LEFTBRACKET}`、`{WAITMS100}`（漏冒号非已知标签头）、其他未知标签 | `XMBC_UNKNOWN_TAG` | `enter_alias_unknown_tag`、`lctrl_alias_unknown_tag`、`win_short_alias_not_in_xmbc_whitelist`、`letter_a_inside_braces_is_unknown_tag`、`f01_leading_zero_unknown_tag`、`waitms100_official_help_typo_rejected_unknown_tag` |
 | 已知参数标签头缺冒号（`{WAITMS}`、`{SC}` 等）、参数 0/负数/超上限/空参/非数字/多冒号/多逗号/`x>y`、修饰标签带参、`clickHoldMs > 600000`、不可见 ASCII 控制字符 | `XMBC_BAD_PARAM` | `vkc_zero_bad_param`、`sc_256_bad_param`、`waitms_random_x_greater_than_y_bad_param`、`madd_missing_comma_bad_param`、`modifier_tag_with_colon_param_bad_param`、`option_click_hold_ms_over_600000_rejected_bad_param`、`ascii_control_char_in_text_rejected_not_silently_dropped` |
@@ -134,7 +145,7 @@ Movement tags		{MXSET:n} {MYSET:n} {MXADD:n} {MYADD:n}
 
 ### 2.3 导出器边界、取消与识别测试索引
 
-- **导出 peephole 与不可导出分支**：`peephole_ctrl_c_exports_exact_holdms_tag_and_letter`、`peephole_rejects_mismatched_down_up_modifier`、`peephole_rejects_non_modifier_down_key`、`peephole_rejects_modifier_as_clicked_k`、`cross_step_key_down_with_delay_rejected`、`unpaired_key_down_rejected_with_precise_index_node_path`、`bare_key_up_at_non_sequence_root_uses_empty_node_path`、`multiple_unsupported_nodes_all_listed_with_exact_paths`；`key_label` 修饰键防裸标签兜底见 `key_label_modifiers_never_return_bare_modifier_tag`。
+- **导出 peephole 与不可导出分支**：`peephole_ctrl_c_exports_exact_holdms_tag_and_letter`、`peephole_rejects_mismatched_down_up_modifier`、`peephole_rejects_modifier_as_clicked_k`、`cross_step_key_down_with_delay_rejected`、`unpaired_key_down_rejected_with_precise_index_node_path`、`bare_key_up_at_non_sequence_root_uses_empty_node_path`、`multiple_unsupported_nodes_all_listed_with_exact_paths`；原 `peephole_rejects_non_modifier_down_key` 因新能力改为 `non_modifier_key_down_tap_key_up_exports_press_release_roundtrip`，原 `peephole_allows_apps_as_k_but_not_as_m` 中 APPS 作为 `m` 改为断言走 `{PRESS}/{RELEASE}` 导出并往返；`key_label` 修饰键防裸标签兜底见 `key_label_modifiers_never_return_bare_modifier_tag`。`{PRESS}`/`{RELEASE}` 往返与拒绝见 `export_press_release_roundtrip_user_real_macro_identical`、`export_adjacent_key_down_up_mixed_with_key_tap_roundtrip`、`export_unbalanced_lone_key_down_and_key_up_unsupported`、`export_duplicate_press_and_release_before_press_unsupported`、`export_named_vkc_sc_sce_press_release_roundtrip_identical`、`export_modifier_press_release_without_peephole_still_unsupported`。
 - **导出 `type_text` / 绝对移动 / 释放修饰拒绝**：`type_text_ascii_letters_rejected`、`type_text_braces_or_mixed_ascii_rejected`、`type_text_empty_rejected`、`release_modifiers_and_mouse_move_absolute_rejected`。
 - **`repeat_times` 展开上限（≤ 20,000 叶子、≤ 1,048,576 字符，绝不截断）**：`repeat_times_exact_20000_leaves_boundary_ok`、`repeat_times_20001_leaves_over_boundary_rejected_with_node_path`、`repeat_times_exact_1mib_chars_boundary_ok`、`repeat_times_over_1mib_chars_rejected_even_when_leaves_under_20000`、`repeat_times_nested_counts_over_budget_rejected_at_outer_path`、`repeat_times_u32_max_count_with_nonempty_body_rejected_no_oom`、`repeat_times_over_limit_never_truncates_and_outputs_no_partial_siblings`、`repeat_times_inner_unsupported_leaf_reports_inner_child_path`。
 - **取消协议（契约 2.2）**：`pre_cancelled_request_returns_cancelled_outcome_and_clears_explicitly`、`mid_parse_cancel_at_tag_boundary_checkpoint_aborts_early`、`mid_parse_cancel_at_1024_char_scan_checkpoint_aborts_early`、`cancel_flag_guard_drop_cleans_marker_and_subsequent_same_id_parse_succeeds`。
