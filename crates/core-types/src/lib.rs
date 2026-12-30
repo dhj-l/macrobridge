@@ -60,9 +60,10 @@ pub use dto::{
     AdapterInfo, ApiError, AutoSwitchStatusDto, ConfigBundle, DetectionDto, DryRunActionDto,
     DryRunTraceDto, EngineStatusDto, ExportXmbcDto, ImportPreviewDto, ImportPreviewProfileDto,
     ImportResolutionDto, LogEntryDto, MacroDetailDto, MacroSummaryDto, ProfilesStateDto,
-    RunningTaskDto, SaveCandidateItem, SaveCandidateRequest, SaveCandidatesRequest, TestSessionDto,
-    TestSessionStatus, XmbcConfigCommitResultDto, XmbcConfigPreviewDto, XmbcPreviewBindingDto,
-    XmbcPreviewProfileDto, XmbcPreviewSummaryDto, XmbcUnsupportedEntryDto, MAX_DRY_RUN_TRACE_ITEMS,
+    RecordingOptionsDto, RecordingStateDto, RecordingSummaryDto, RunningTaskDto, SaveCandidateItem,
+    SaveCandidateRequest, SaveCandidatesRequest, TestSessionDto, TestSessionStatus,
+    XmbcConfigCommitResultDto, XmbcConfigPreviewDto, XmbcPreviewBindingDto, XmbcPreviewProfileDto,
+    XmbcPreviewSummaryDto, XmbcUnsupportedEntryDto, MAX_DRY_RUN_TRACE_ITEMS,
 };
 pub use engine_contract::{
     EngineControlCommand, EngineHeldInputs, EngineNotification, EngineRunState, EngineRuntimeStats,

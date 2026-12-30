@@ -24,6 +24,7 @@ import { useEngineStore } from "../stores/engine";
 import { extractMacroReferences } from "../utils/diagnostics";
 import { sourceKindLabel, validateMacroName } from "../utils/labels";
 import ImportBundleModal from "../components/ImportBundleModal.vue";
+import RecorderModal from "../components/RecorderModal.vue";
 import XmbcConfigImportModal from "../components/XmbcConfigImportModal.vue";
 import MacroSourceTab from "../components/MacroSourceTab.vue";
 import MacroStepsTab from "../components/MacroStepsTab.vue";
@@ -58,8 +59,14 @@ const locateNonce = ref(0);
 
 const importBundleOpen = ref(false);
 const xmbcConfigImportOpen = ref(false);
+const recorderOpen = ref(false);
 
 function onXmbcConfigImported() {
+  void engineStore.refreshMacros();
+  void engineStore.refreshProfiles();
+}
+
+function onRecordedMacroSaved() {
   void engineStore.refreshMacros();
   void engineStore.refreshProfiles();
 }
@@ -74,6 +81,7 @@ const sourceFilterOptions = [
   { label: "全部来源", value: "all" },
   { label: "XMBC", value: "xmbc" },
   { label: "罗技 G HUB Lua", value: "ghubLua" },
+  { label: "按键录制", value: "recorded" },
   { label: "手动编辑", value: "manual" },
 ];
 
@@ -97,7 +105,8 @@ const filteredMacros = computed(() => {
 function macroTypeTagType(kind: MacroSourceKind): "info" | "warning" | "success" | "default" {
   if (kind === "xmbc") return "info";
   if (kind === "ghubLua") return "warning";
-  if (kind === "manual") return "success";
+  if (kind === "recorded") return "success";
+  if (kind === "manual") return "info";
   return "default";
 }
 
@@ -320,6 +329,9 @@ async function doDeleteMacro(unbindReferences: boolean) {
           <NButton size="small" secondary block @click="xmbcConfigImportOpen = true">
             导入 XMBC 配置（XMBCSettings.xml）
           </NButton>
+          <NButton size="small" secondary block @click="recorderOpen = true">
+            按键录制（录制为宏）
+          </NButton>
         </div>
 
         <div class="row-between" style="margin-bottom: 6px">
@@ -517,6 +529,12 @@ async function doDeleteMacro(unbindReferences: boolean) {
       :show="xmbcConfigImportOpen"
       @update:show="(v: boolean) => (xmbcConfigImportOpen = v)"
       @imported="onXmbcConfigImported"
+    />
+
+    <RecorderModal
+      :show="recorderOpen"
+      @update:show="(v: boolean) => (recorderOpen = v)"
+      @recorded="onRecordedMacroSaved"
     />
   </div>
 </template>

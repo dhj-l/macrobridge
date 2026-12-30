@@ -798,6 +798,9 @@ pub struct MacroDefinition {
     /// 执行模式（阶段 0 新增，缺省 `staticIr` 保证旧配置与旧 JSON 兼容）。
     #[serde(default)]
     pub execution_mode: ExecutionMode,
+    /// 按键录制元数据（阶段 3 新增；仅 `sourceKind = recorded` 的宏携带）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recording: Option<crate::dto::RecordingSummaryDto>,
 }
 
 impl MacroDefinition {

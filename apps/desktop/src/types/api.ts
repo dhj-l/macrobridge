@@ -6,7 +6,14 @@
  */
 export type ExecutionMode = "staticIr" | "luaRuntime";
 export type MacroMouseButton = "Left" | "Middle" | "Right" | "X1" | "X2";
-export type MacroSourceKind = "xmbc" | "ghubLua" | "manual";
+export type MacroSourceKind =
+  | "xmbc"
+  | "ghubLua"
+  | "manual"
+  /**
+   * 阶段 3 V1.1-4：按键录制器保存的宏。
+   */
+  | "recorded";
 export type IrNode =
   | {
       steps: IrNode[];
@@ -263,6 +270,10 @@ export interface CommandContractMap {
     args: GetRecentLogsArgs;
     result: LogEntryDto[];
   };
+  get_recording_state: {
+    args: NoArgs;
+    result: RecordingStateDto;
+  };
   get_settings: {
     args: NoArgs;
     result: AppSettings;
@@ -327,6 +338,10 @@ export interface CommandContractMap {
     args: SaveMacroCandidatesArgs;
     result: MacroDetailDto[];
   };
+  save_recorded_macro: {
+    args: SaveRecordedMacroArgs;
+    result: MacroDetailDto;
+  };
   set_key_flash_enabled: {
     args: SetKeyFlashEnabledArgs;
     result: null;
@@ -343,9 +358,17 @@ export interface CommandContractMap {
     args: NoArgs;
     result: null;
   };
+  start_recording: {
+    args: StartRecordingArgs;
+    result: RecordingStateDto;
+  };
   stop_input_self_test: {
     args: NoArgs;
     result: null;
+  };
+  stop_recording: {
+    args: NoArgs;
+    result: RecordingSummaryDto;
   };
   stop_task: {
     args: StopTaskArgs;
@@ -398,6 +421,10 @@ export interface MacroDetailDto {
   notes: string;
   origin: OriginMetadata;
   program: IrProgram;
+  /**
+   * 按键录制元数据（阶段 3 新增，仅录制宏携带）。
+   */
+  recording?: RecordingSummaryDto | null;
   referenceCount: number;
   referencingProfileNames: string[];
   revision: number;
@@ -421,6 +448,24 @@ export interface OriginMetadata {
 export interface IrProgram {
   irVersion: number;
   root: IrNode;
+}
+/**
+ * 录制摘要（`stop_recording` 返回；同时持久化到录制宏的 `recording` 元数据）。
+ */
+export interface RecordingSummaryDto {
+  actionCount: number;
+  durationMs: number;
+  ignoredBreakdown: {
+    [k: string]: number;
+  };
+  ignoredCount: number;
+  ignoredKeys: KeyRef[];
+  ignoredMouseButtons: MacroMouseButton[];
+  maxActions: number;
+  maxDurationMs: number;
+  mergeGapMs: number;
+  truncated: boolean;
+  warnings: string[];
 }
 export interface TriggerHint {
   event?: TriggerEventKind | null;
@@ -676,6 +721,26 @@ export interface LogEntryDto {
   message: string;
   seq: number;
   timestamp: string;
+}
+/**
+ * 录制器实时状态（`get_recording_state`）。
+ */
+export interface RecordingStateDto {
+  actionCount: number;
+  elapsedMs: number;
+  hasRecording: boolean;
+  ignoredBreakdown: {
+    [k: string]: number;
+  };
+  ignoredCount: number;
+  ignoredKeys: KeyRef[];
+  ignoredMouseButtons: MacroMouseButton[];
+  maxActions: number;
+  maxDurationMs: number;
+  mergeGapMs: number;
+  recording: boolean;
+  truncated: boolean;
+  warnings: string[];
 }
 export interface AppSettings {
   /**
@@ -985,6 +1050,12 @@ export interface SaveCandidatesRequest {
   options: ParseOptions;
 }
 /**
+ * 阶段 3 增补：保存录制结果为宏。
+ */
+export interface SaveRecordedMacroArgs {
+  name: string;
+}
+/**
  * 阶段 2 增补：开启/关闭鼠标按键位置实时高亮推送（幂等）。
  */
 export interface SetKeyFlashEnabledArgs {
@@ -998,6 +1069,33 @@ export interface SetMasterEnabledArgs {
  */
 export interface SetMouseIdentificationModeArgs {
   enabled: boolean;
+}
+/**
+ * 阶段 3 增补：开始按键录制。
+ */
+export interface StartRecordingArgs {
+  options?: RecordingOptionsDto | null;
+}
+/**
+ * 按键录制器选项（阶段 3 V1.1-4，全部可选，缺省使用默认值）。
+ */
+export interface RecordingOptionsDto {
+  /**
+   * 额外始终忽略的按键名（如 `Tab`、`Esc`；系统组合热键 Alt+Tab/Alt+F4/Win 等内置忽略）。
+   */
+  ignoredKeys?: string[] | null;
+  /**
+   * 最大动作数（默认 5000，范围 1..=20000）。
+   */
+  maxActions?: number | null;
+  /**
+   * 最大录制时长（毫秒，默认 600000，范围 1000..=3600000）。
+   */
+  maxDurationMs?: number | null;
+  /**
+   * 相邻相同点击合并阈值（毫秒，默认 30，范围 0..=200）。
+   */
+  mergeGapMs?: number | null;
 }
 export interface StopTaskArgs {
   taskId: string;
@@ -1099,6 +1197,10 @@ export interface MacroDefinition {
   notes: string;
   origin: OriginMetadata;
   program: IrProgram;
+  /**
+   * 按键录制元数据（阶段 3 新增；仅 `sourceKind = recorded` 的宏携带）。
+   */
+  recording?: RecordingSummaryDto | null;
   revision: number;
   sourceText?: string | null;
   triggerHint?: TriggerHint | null;

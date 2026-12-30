@@ -608,6 +608,17 @@ const unlisten = await listenEvent(EVENT_NAMES.profileChanged, (p) => {
 - **事务性提交**：校验上限（方案 100 / 单方案绑定 64 / 宏 1000，超出整体报 `PROFILE_LIMIT_EXCEEDED`/`BINDING_LIMIT_EXCEEDED`/`MACRO_LIMIT_EXCEEDED` 并回滚）→ 克隆配置构建新方案/宏/绑定（新 UUID；`<Default>` 空占位在 `selections=None` 时保留为空方案）→ `AppConfig::validate` → `save_to_dir` 成功才替换内存配置 → 通知自动切换与引擎路由刷新；导入的宏 `origin.adapterId="xmbc.config"`、`adapterVersion=xmbcVersion`、`sourceKind="xmbc"`、`sourceHash=sha256(keys)`，可正常 `export_macro_xmbc`/`dry_run_macro`；重复导入为追加新批次（名称自动去重 ` (2)`），不覆盖既有方案/宏；导入绝不自动切换方案、不运行宏、不改变总开关/急停状态，不抢焦点。
 - **前端**：宏库左栏新增「导入 XMBC 配置（XMBCSettings.xml）」入口与预览弹窗（摘要统计、诊断列表、按方案勾选绑定、兼容报告折叠列表、`仅选 XMBC 启用项`）；`tests/xmbcConfig.test.mjs` 覆盖 Mock 预览/一次性 token/名称去重/错误分支。
 
+#### 阶段 3 增补：按键录制器（V1.1-4）
+
+- **契约增量（53 个命令，旧 49 个签名/语义不变）**：
+  - `start_recording { options?: RecordingOptionsDto }` → `RecordingStateDto`（默认选项：`mergeGapMs=30` 范围 0..=200、`maxDurationMs=600000` 范围 1000..=3600000、`maxActions=5000` 范围 1..=20000、`ignoredKeys?` 额外忽略键名；越界/未知键名/已在录制中报 `CONFIG_SCHEMA_INVALID`）；
+  - `stop_recording {}` → `RecordingSummaryDto`（未录制且无停止缓冲报 `CONFIG_SCHEMA_INVALID`；自动停止后可返回同一摘要）；
+  - `get_recording_state {}` → `RecordingStateDto { recording, hasRecording, elapsedMs, actionCount, ignoredCount, ignoredBreakdown, ignoredKeys, ignoredMouseButtons, warnings, truncated, mergeGapMs, maxDurationMs, maxActions }`；
+  - `save_recorded_macro { name }` → `MacroDetailDto`（录制中/空录制/空名称报 `CONFIG_SCHEMA_INVALID`；保存成功清空录制缓冲；同名自动追加 ` (2)`）。
+- **数据模型**：`MacroSourceKind` 新增 `"recorded"`；`MacroDefinition`/`MacroDetailDto` 新增可选 `recording: RecordingSummaryDto`（`durationMs`、`actionCount`、`ignoredCount`、`ignoredBreakdown`、`ignoredKeys`、`ignoredMouseButtons`、`warnings`、`truncated`、`mergeGapMs`、`maxDurationMs`、`maxActions`），旧配置缺省 `None` 向后兼容；录制宏 `origin.adapterId="recorded"`、`adapterVersion="1.0.0"`、`sourceKind="recorded"`、`sourceHash=sha256(IR JSON)`、`downgradeNotes` 记录合并阈值/警告/丢弃统计。
+- **采集与核心语义（`app-service::recorder` 纯状态机 + 钩子源头旁路通道）**：`HookSenderSet` 新增可选 `record_tx`（`with_recorder` 构建，旧 `new` 保持 3 参签名）；`deliver_hook_event_ex` 在分流前把事件副本投递到专用无界通道，由独立 `macrobridge-recorder` 线程按真实顺序消费，不受 Release 优先分流/桥接并发影响；`stop/get/save` 通过屏障先排空此前入队事件。忽略注入/自身注入（`injected`）、滚轮（`wheel`）、未配对抬起（`unmatched_up`）与内置系统组合热键（Alt+Tab/Alt+F4/Alt+Esc `alt_combo`、Ctrl+Shift+Esc `ctrl_shift_esc`、Ctrl+Alt+Del `ctrl_alt_del`、Win 组合 `win_combo`，同时丢弃组合中的修饰键）；可配置 `ignored_keys`（`ignored_key`）。按键/鼠标按下-抬起合并为 `KeyTap`/`MouseClick` 并保留实测保持时长（>10s 截断并警告）；未抬起的按下在停止时丢弃并警告（`unmatched_down`，绝不生成卡键）；动作按按下时间排序，空闲间隔生成 `DelayMs`（上限 600,000ms）；相邻相同点击间隔 ≤ `mergeGapMs` 合并为 `RepeatTimes { count, steps: [tap] }`（`actionCount` 仍为原始有效点击次数）；达到最大时长或最大动作数自动停止并标记 `truncated` 与警告。
+- **前端**：宏库新增「按键录制（录制为宏）」入口与弹窗（选项、实时状态轮询 500ms 且弹窗关闭/窗口隐藏停止、忽略统计/警告/截断提示、保存为宏）；宏列表/来源筛选/绑定选择器支持「按键录制」；宏详情 Tab A 展示录制元数据与警告；`utils/recorder.ts` 纯工具与 `tests/recorder.test.mjs` 覆盖 Mock 流程。
+
 ---
 
 ## 8. 错误码总表

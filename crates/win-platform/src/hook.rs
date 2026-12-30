@@ -69,6 +69,9 @@ pub struct HookSenderSet {
     pub normal_tx: Sender<HookEvent>,
     pub release_tx: Sender<HookEvent>,
     pub self_test_tx: Sender<HookEvent>,
+    /// 阶段 3 新增：按键录制器专用事件副本通道（在钩子回调源头按真实顺序投递，不受
+    /// Release 优先分流/桥接线程并发影响；`None` 表示未启用录制）。
+    pub record_tx: Option<Sender<HookEvent>>,
 }
 
 impl HookSenderSet {
@@ -81,7 +84,13 @@ impl HookSenderSet {
             normal_tx,
             release_tx,
             self_test_tx,
+            record_tx: None,
         }
+    }
+
+    pub fn with_recorder(mut self, record_tx: Sender<HookEvent>) -> Self {
+        self.record_tx = Some(record_tx);
+        self
     }
 }
 
@@ -345,6 +354,9 @@ pub fn deliver_hook_event_ex(
     self_test_enabled: bool,
     ident_consumed: bool,
 ) {
+    if let Some(tx) = &senders.record_tx {
+        let _ = tx.try_send(event);
+    }
     if event.is_self_injected() {
         let _ = senders.normal_tx.try_send(event);
         return;

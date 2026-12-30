@@ -565,6 +565,24 @@ function toggleIgnorePeripheral(v: boolean) {
       </div>
 
       <NAlert
+        v-if="macro.recording"
+        type="info"
+        :title="`按键录制：${macro.recording.actionCount} 个动作 / ${macro.recording.durationMs} ms（忽略 ${macro.recording.ignoredCount} 次${macro.recording.truncated ? '，已截断' : ''}）`"
+        :bordered="false"
+      >
+        <div class="small-text">
+          合并阈值 {{ macro.recording.mergeGapMs }} ms；丢弃统计：
+          <span v-for="(count, key) in macro.recording.ignoredBreakdown" :key="key" style="margin-right: 8px">
+            {{ key }} ×{{ count }}
+          </span>
+          <template v-if="Object.keys(macro.recording.ignoredBreakdown).length === 0">无</template>
+        </div>
+        <ul v-if="macro.recording.warnings.length > 0" class="small-text" style="margin: 4px 0 0; padding-left: 18px">
+          <li v-for="(w, idx) in macro.recording.warnings" :key="idx">{{ w }}</li>
+        </ul>
+      </NAlert>
+
+      <NAlert
         v-if="macro.executionMode === 'luaRuntime'"
         type="warning"
         title="G HUB Lua 运行时脚本（沙箱）"

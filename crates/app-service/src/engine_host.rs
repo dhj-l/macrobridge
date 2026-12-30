@@ -472,26 +472,31 @@ pub fn run_engine_host(
         }
 
         // 2. Release 保留队列优先排空（有界批次防极端洪峰单轮过长，剩余下轮立即继续）。
+        let mut release_events: Vec<HookEvent> = Vec::new();
         for _ in 0..RELEASE_BATCH_LIMIT {
             match release_rx.try_recv() {
-                Ok(ev) => {
-                    update_physical_mouse_mask(&ctx.physical_mouse, &ev);
-                    engine.handle_hook_event(&ev, &mut notes);
-                }
+                Ok(ev) => release_events.push(ev),
                 Err(TryRecvError::Empty) => break,
                 Err(TryRecvError::Disconnected) => break,
             }
         }
         // 3. 普通事件限量批次（单轮最多 256 条）。
+        let mut normal_events: Vec<HookEvent> = Vec::new();
         for _ in 0..NORMAL_BATCH_LIMIT {
             match normal_rx.try_recv() {
-                Ok(ev) => {
-                    update_physical_mouse_mask(&ctx.physical_mouse, &ev);
-                    engine.handle_hook_event(&ev, &mut notes);
-                }
+                Ok(ev) => normal_events.push(ev),
                 Err(TryRecvError::Empty) => break,
                 Err(TryRecvError::Disconnected) => break,
             }
+        }
+        // 引擎按 Release 优先、普通事件次之的既有顺序处理。
+        for ev in &release_events {
+            update_physical_mouse_mask(&ctx.physical_mouse, ev);
+            engine.handle_hook_event(ev, &mut notes);
+        }
+        for ev in &normal_events {
+            update_physical_mouse_mask(&ctx.physical_mouse, ev);
+            engine.handle_hook_event(ev, &mut notes);
         }
 
         // 4. 驱动引擎状态机。

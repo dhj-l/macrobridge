@@ -17,6 +17,7 @@ mod auto_switch;
 mod engine_host;
 mod live_test;
 mod logging;
+mod recorder;
 mod runtime_manager;
 mod service;
 mod state;

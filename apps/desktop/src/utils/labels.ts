@@ -88,6 +88,8 @@ export function sourceKindLabel(kind: MacroSourceKind | string | null | undefine
       return "罗技 Lua";
     case "manual":
       return "手动编辑";
+    case "recorded":
+      return "按键录制";
     default:
       return "未知来源";
   }

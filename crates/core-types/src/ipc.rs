@@ -13,8 +13,9 @@ use crate::config::{AppSettings, Binding, Profile, ProfileAutoSwitchRule};
 use crate::dto::{
     AdapterInfo, AutoSwitchStatusDto, DetectionDto, DryRunTraceDto, EngineStatusDto, ExportXmbcDto,
     ImportPreviewDto, ImportResolutionDto, LogEntryDto, MacroDetailDto, MacroSummaryDto,
-    ProfilesStateDto, RunningTaskDto, SaveCandidateRequest, SaveCandidatesRequest, TestSessionDto,
-    XmbcConfigCommitResultDto, XmbcConfigPreviewDto,
+    ProfilesStateDto, RecordingOptionsDto, RecordingStateDto, RecordingSummaryDto, RunningTaskDto,
+    SaveCandidateRequest, SaveCandidatesRequest, TestSessionDto, XmbcConfigCommitResultDto,
+    XmbcConfigPreviewDto,
 };
 use crate::events::{
     EngineStatusEvent, LogsBatchEvent, ProfileChangedEvent, SelfTestEvent, TasksChangedEvent,
@@ -237,6 +238,21 @@ pub struct CommitImportBundleArgs {
     pub resolution: ImportResolutionDto,
 }
 
+/// 阶段 3 增补：开始按键录制。
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct StartRecordingArgs {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub options: Option<RecordingOptionsDto>,
+}
+
+/// 阶段 3 增补：保存录制结果为宏。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct SaveRecordedMacroArgs {
+    pub name: String,
+}
+
 /// 阶段 2 增补：提交 XMBC 配置导入（只消费缓存快照，不重读磁盘）。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -310,6 +326,10 @@ pub const ALL_COMMAND_NAMES: &[&str] = &[
     "update_profile_auto_switch_rule",
     "preview_xmbc_config_file",
     "commit_xmbc_config_import",
+    "start_recording",
+    "stop_recording",
+    "get_recording_state",
+    "save_recorded_macro",
 ];
 
 fn cmd<R: JsonSchema>(gen: &mut SchemaGenerator) -> Value {
@@ -523,6 +543,22 @@ pub fn collect_all_schemas() -> Value {
     cmd_props.insert(
         "commit_xmbc_config_import".into(),
         cmd_with::<CommitXmbcConfigImportArgs, XmbcConfigCommitResultDto>(&mut gen),
+    );
+    cmd_props.insert(
+        "start_recording".into(),
+        cmd_with::<StartRecordingArgs, RecordingStateDto>(&mut gen),
+    );
+    cmd_props.insert(
+        "stop_recording".into(),
+        cmd::<RecordingSummaryDto>(&mut gen),
+    );
+    cmd_props.insert(
+        "get_recording_state".into(),
+        cmd::<RecordingStateDto>(&mut gen),
+    );
+    cmd_props.insert(
+        "save_recorded_macro".into(),
+        cmd_with::<SaveRecordedMacroArgs, MacroDetailDto>(&mut gen),
     );
 
     let mut ev_props = Map::new();

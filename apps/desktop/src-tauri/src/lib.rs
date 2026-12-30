@@ -250,6 +250,10 @@ pub fn run() {
             commands::update_profile_auto_switch_rule,
             commands::preview_xmbc_config_file,
             commands::commit_xmbc_config_import,
+            commands::start_recording,
+            commands::stop_recording,
+            commands::get_recording_state,
+            commands::save_recorded_macro,
         ])
         .build(tauri::generate_context!())
         .expect("error while building MacroBridge Tauri application");

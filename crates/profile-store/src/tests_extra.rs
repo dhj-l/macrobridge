@@ -55,6 +55,7 @@ fn test_macro(id: &str, name: &str) -> MacroDefinition {
         }]),
         source_text: None,
         execution_mode: core_types::ExecutionMode::StaticIr,
+        recording: None,
     }
 }
 

@@ -465,6 +465,41 @@ pub async fn commit_xmbc_config_import(
     blocking(move || svc.commit_xmbc_config_import(preview_token, selections)).await
 }
 
+// ===== 阶段 3 增补：按键录制器 =====
+
+#[tauri::command]
+pub async fn start_recording(
+    s: ServiceState<'_>,
+    options: Option<core_types::RecordingOptionsDto>,
+) -> Result<core_types::RecordingStateDto, ApiError> {
+    let svc = s.inner().clone();
+    blocking(move || svc.start_recording(options)).await
+}
+
+#[tauri::command]
+pub async fn stop_recording(
+    s: ServiceState<'_>,
+) -> Result<core_types::RecordingSummaryDto, ApiError> {
+    let svc = s.inner().clone();
+    blocking(move || svc.stop_recording()).await
+}
+
+#[tauri::command]
+pub async fn get_recording_state(
+    s: ServiceState<'_>,
+) -> Result<core_types::RecordingStateDto, ApiError> {
+    s.get_recording_state()
+}
+
+#[tauri::command]
+pub async fn save_recorded_macro(
+    s: ServiceState<'_>,
+    name: String,
+) -> Result<core_types::MacroDetailDto, ApiError> {
+    let svc = s.inner().clone();
+    blocking(move || svc.save_recorded_macro(name)).await
+}
+
 /// 供单元测试核对本文件命令函数数量与契约名称完全一致。
 #[cfg(test)]
 pub fn registered_command_names_in_source_order() -> Vec<&'static str> {
@@ -518,6 +553,10 @@ pub fn registered_command_names_in_source_order() -> Vec<&'static str> {
         "update_profile_auto_switch_rule",
         "preview_xmbc_config_file",
         "commit_xmbc_config_import",
+        "start_recording",
+        "stop_recording",
+        "get_recording_state",
+        "save_recorded_macro",
     ]
 }
 
@@ -526,7 +565,7 @@ mod tests {
     #[test]
     fn all_command_names_match_core_ipc_contract_exactly() {
         let ours = super::registered_command_names_in_source_order();
-        assert_eq!(ours.len(), 49);
+        assert_eq!(ours.len(), 53);
         let mut a = ours.clone();
         let mut b: Vec<&'static str> = core_types::ipc::ALL_COMMAND_NAMES.to_vec();
         a.sort_unstable();

@@ -25,7 +25,8 @@ use core_types::{
     IrNode, IrProgram, KeyRef, LogEntryDto, MacroDefaults, MacroDefinition, MacroDetailDto,
     MacroMouseButton, MacroSourceAdapter, MacroSourceKind, MacroSummaryDto, OriginMetadata,
     ParseOptions, PhysicalMouseButton, Profile, ProfileAutoSwitchRule, ProfileSwitchSource,
-    ProfilesStateDto, ProgramValidator, RunningTaskDto, RuntimeRoutingTable, SaveCandidateRequest,
+    ProfilesStateDto, ProgramValidator, RecordingOptionsDto, RecordingStateDto,
+    RecordingSummaryDto, RunningTaskDto, RuntimeRoutingTable, SaveCandidateRequest,
     SaveCandidatesRequest, SelfTestEvent, SelfTestEventKind, SourceInput, TestSessionDto,
     TestSessionStatus, TriggerSpec, XmbcConfigCommitResultDto, XmbcConfigPreviewDto,
     MAX_BINDINGS_PER_PROFILE, MAX_MACROS, MAX_PROFILES,
@@ -53,6 +54,7 @@ use crate::engine_host::{
 };
 use crate::live_test::{LiveTestRecord, LiveTestShared};
 use crate::logging::LogHub;
+use crate::recorder::{Recorder, RecorderOptions};
 use crate::runtime_manager::{RuntimeManager, RuntimeTestOptions};
 use crate::state::{AppEvent, ConfigState, EventSink, ShellHooks};
 use crate::xmbc_config::XmbcPreviewCache;
@@ -146,6 +148,8 @@ pub struct AppService {
     runtime_manager: Arc<RuntimeManager>,
     auto_switch: Arc<AutoSwitchShared>,
     auto_switch_lock_override: Option<Duration>,
+    recorder: Arc<Mutex<Recorder>>,
+    recorder_barrier_tx: Sender<Sender<()>>,
 }
 
 fn lock_or_poison<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
@@ -483,6 +487,7 @@ impl AppService {
             foreground_provider,
             current_process_name(),
         ));
+        let recorder = Arc::new(Mutex::new(Recorder::new()));
         let (runtime_tx, runtime_rx) = crossbeam_channel::bounded::<EngineControlCommand>(2_048);
         let physical_mouse = Arc::new(AtomicU8::new(0));
         let runtime_manager = Arc::new(RuntimeManager::new(
@@ -496,6 +501,9 @@ impl AppService {
         ));
         let queues = create_hook_event_queues();
         let (self_test_tx, self_test_rx) = crossbeam_channel::bounded::<HookEvent>(1_024);
+        let (record_tx, record_rx) = crossbeam_channel::unbounded::<HookEvent>();
+        let (recorder_barrier_tx, recorder_barrier_rx) =
+            crossbeam_channel::unbounded::<Sender<()>>();
         let input_switches = Arc::new(InputEventSwitches::new());
         let ident_heartbeat = Arc::new(Mutex::new(Instant::now()));
         let ident_foreground_gate = IdentForegroundGate::new();
@@ -504,7 +512,8 @@ impl AppService {
             queues.normal_tx.clone(),
             queues.release_tx.clone(),
             self_test_tx.clone(),
-        );
+        )
+        .with_recorder(record_tx);
         let ((eng_normal_tx, eng_normal_rx), (eng_release_tx, eng_release_rx)) =
             make_engine_hook_channels();
 
@@ -642,6 +651,12 @@ impl AppService {
         // 轻量桥接转发线程：阻塞读取原始钩子通道 → 转发进引擎通道 → timer.wake()（钩子回调不感知 wake）。
         // 另含自检离散事件节流泵与热键配置合并落盘工作线程（引擎线程不直接做磁盘 IO）。
         let mut threads: Vec<std::thread::JoinHandle<()>> = vec![
+            spawn_recorder_thread(
+                record_rx,
+                recorder_barrier_rx,
+                recorder.clone(),
+                shutdown.clone(),
+            )?,
             spawn_bridge_thread(
                 "macrobridge-bridge-normal",
                 queues.normal_rx,
@@ -743,6 +758,8 @@ impl AppService {
             runtime_manager,
             auto_switch,
             auto_switch_lock_override: options.auto_switch_lock_override,
+            recorder,
+            recorder_barrier_tx,
         });
 
         let _ = ready_rx.recv_timeout(Duration::from_secs(5));
@@ -1205,6 +1222,7 @@ impl AppService {
                     program: cand.program.clone(),
                     source_text: Some(req.input.text.clone()),
                     execution_mode: cand.execution_mode,
+                    recording: None,
                 };
                 defs.push(m);
             }
@@ -2147,6 +2165,147 @@ impl AppService {
         Ok(updated)
     }
 
+    /// 等待录制线程处理完此前已投递的全部事件（屏障）。
+    fn sync_recorder(&self) {
+        let (reply_tx, reply_rx) = crossbeam_channel::bounded::<()>(1);
+        if self.recorder_barrier_tx.send(reply_tx).is_err() {
+            return;
+        }
+        let _ = reply_rx.recv_timeout(Duration::from_millis(500));
+    }
+
+    /// 阶段 3 V1.1-4：开始按键录制（忽略注入事件；不会改变总开关/急停状态）。
+    pub fn start_recording(
+        &self,
+        options: Option<RecordingOptionsDto>,
+    ) -> Result<RecordingStateDto, ApiError> {
+        let opts = RecorderOptions::from_dto(options.as_ref())
+            .map_err(|d| ApiError::from_diagnostics(vec![d]))?;
+        self.sync_recorder();
+        let mut rec = lock_or_poison(&self.recorder);
+        if rec.is_recording() {
+            return Err(err_invalid("已在录制中，请先停止当前录制"));
+        }
+        self.force_disable_mouse_identification("开始按键录制");
+        let now_ms = self.clock.now_micros() / 1_000;
+        rec.start(now_ms, opts);
+        let state = rec.state(now_ms);
+        drop(rec);
+        self.log_hub.info(format!(
+            "已开始按键录制（合并阈值 {}ms，最大时长 {}ms，最大动作数 {}）",
+            state.merge_gap_ms, state.max_duration_ms, state.max_actions
+        ));
+        Ok(state)
+    }
+
+    /// 阶段 3 V1.1-4：停止按键录制并返回摘要（达到上限自动停止后也返回摘要）。
+    pub fn stop_recording(&self) -> Result<RecordingSummaryDto, ApiError> {
+        self.sync_recorder();
+        let now_ms = self.clock.now_micros() / 1_000;
+        let summary = {
+            let mut rec = lock_or_poison(&self.recorder);
+            rec.stop(now_ms)
+                .map_err(|d| ApiError::from_diagnostics(vec![d]))?
+        };
+        self.log_hub.info(format!(
+            "已停止按键录制：{} 个动作 / {} ms（忽略 {} 次，截断={}）",
+            summary.action_count, summary.duration_ms, summary.ignored_count, summary.truncated
+        ));
+        Ok(summary)
+    }
+
+    /// 阶段 3 V1.1-4：录制器实时状态。
+    pub fn get_recording_state(&self) -> Result<RecordingStateDto, ApiError> {
+        self.sync_recorder();
+        let now_ms = self.clock.now_micros() / 1_000;
+        let rec = lock_or_poison(&self.recorder);
+        Ok(rec.state(now_ms))
+    }
+
+    /// 阶段 3 V1.1-4：保存录制结果为宏（保存成功后清空录制缓冲，防止重复保存）。
+    pub fn save_recorded_macro(&self, name: String) -> Result<MacroDetailDto, ApiError> {
+        self.sync_recorder();
+        let name_trim = name.trim().to_string();
+        if name_trim.is_empty() {
+            return Err(err_invalid("录制宏名称不能为空"));
+        }
+        let (program, summary) = {
+            let rec = lock_or_poison(&self.recorder);
+            if rec.is_recording() {
+                return Err(err_invalid("请先停止录制后再保存为宏"));
+            }
+            rec.take_savable().ok_or_else(|| {
+                err_invalid("没有可保存的录制内容（请先完成一次录制，空录制不可保存）")
+            })?
+        };
+        let now = now_iso8601();
+        let click_hold_ms = lock_or_poison(&self.shared_config)
+            .config
+            .settings
+            .click_hold_ms;
+        let program_json = serde_json::to_string(&program).map_err(|e| {
+            ApiError::new(codes::CONFIG_IO_FAILED, format!("录制 IR 序列化失败：{e}"))
+        })?;
+        let source_hash = source_sha256_hex(&program_json);
+        let (macro_id, _cfg) = self.mutate_config(|draft| {
+            let existing: Vec<String> = draft.macros.values().map(|m| m.name.clone()).collect();
+            let macro_name = unique_name(&existing, &name_trim, "录制宏");
+            let id = profile_store::new_entity_id();
+            let mut notes = format!(
+                "按键录制：{} 个动作 / {} ms（忽略 {} 次）",
+                summary.action_count, summary.duration_ms, summary.ignored_count
+            );
+            if summary.truncated {
+                notes.push_str("；录制达到上限被截断");
+            }
+            let mut downgrade_notes = vec![format!(
+                "来源：按键录制器（合并阈值 {} ms）",
+                summary.merge_gap_ms
+            )];
+            for w in &summary.warnings {
+                downgrade_notes.push(format!("警告：{w}"));
+            }
+            if summary.ignored_count > 0 {
+                downgrade_notes.push(format!("忽略统计：{:?}", summary.ignored_breakdown));
+            }
+            let m = MacroDefinition {
+                id: id.clone(),
+                name: macro_name,
+                notes,
+                revision: 1,
+                ir_version: core_types::IR_VERSION,
+                origin: OriginMetadata {
+                    adapter_id: "recorded".to_string(),
+                    adapter_version: "1.0.0".to_string(),
+                    source_kind: MacroSourceKind::Recorded,
+                    source_app: None,
+                    source_app_version: None,
+                    source_hash,
+                    imported_at: now.clone(),
+                    downgrade_notes,
+                    ghub_action_map: None,
+                },
+                trigger_hint: None,
+                defaults: MacroDefaults { click_hold_ms },
+                program: program.clone(),
+                source_text: None,
+                execution_mode: ExecutionMode::StaticIr,
+                recording: Some(summary.clone()),
+            };
+            draft.macros.insert(id.clone(), m);
+            Ok(id)
+        })?;
+        {
+            let mut rec = lock_or_poison(&self.recorder);
+            rec.clear_after_save();
+        }
+        self.log_hub.info(format!(
+            "已保存录制宏 `{name_trim}`：{} 个动作 / {} ms",
+            summary.action_count, summary.duration_ms
+        ));
+        self.get_macro(macro_id)
+    }
+
     /// 阶段 1：按应用自动切换状态快照。
     pub fn get_auto_switch_status(&self) -> Result<AutoSwitchStatusDto, ApiError> {
         let enabled = lock_or_poison(&self.shared_config)
@@ -2646,6 +2805,7 @@ impl AppService {
                         program,
                         source_text: Some(b.keys_source.clone()),
                         execution_mode: ExecutionMode::StaticIr,
+                        recording: None,
                     };
                     draft.macros.insert(macro_id.clone(), m);
                     imported_macro_ids.push(macro_id.clone());
@@ -3061,6 +3221,57 @@ fn forward_one_event(dst: &Sender<HookEvent>, ev: HookEvent, shutdown: &AtomicBo
             Err(crossbeam_channel::TrySendError::Disconnected(_)) => return false,
         }
     }
+}
+
+fn spawn_recorder_thread(
+    rx: Receiver<HookEvent>,
+    barrier_rx: Receiver<Sender<()>>,
+    recorder: Arc<Mutex<Recorder>>,
+    shutdown: Arc<AtomicBool>,
+) -> Result<std::thread::JoinHandle<()>, ApiError> {
+    std::thread::Builder::new()
+        .name("macrobridge-recorder".to_string())
+        .spawn(move || {
+            while !shutdown.load(Ordering::Acquire) {
+                let mut stop = false;
+                crossbeam_channel::select! {
+                    recv(rx) -> msg => match msg {
+                        Ok(ev) => {
+                            lock_or_poison(&recorder).on_hook_event(&ev);
+                            for _ in 0..511 {
+                                match rx.try_recv() {
+                                    Ok(next) => {
+                                        lock_or_poison(&recorder).on_hook_event(&next);
+                                    }
+                                    Err(_) => break,
+                                }
+                            }
+                        }
+                        Err(_) => stop = true,
+                    },
+                    recv(barrier_rx) -> barrier => match barrier {
+                        Ok(reply) => {
+                            // 屏障到达时先排空此前已入队的录制事件，确保 stop/state/save 看到完整前缀。
+                            while let Ok(ev) = rx.try_recv() {
+                                lock_or_poison(&recorder).on_hook_event(&ev);
+                            }
+                            let _ = reply.send(());
+                        }
+                        Err(_) => stop = true,
+                    },
+                    default(Duration::from_millis(100)) => {}
+                }
+                if stop {
+                    break;
+                }
+            }
+        })
+        .map_err(|e| {
+            ApiError::new(
+                codes::CONFIG_IO_FAILED,
+                format!("创建按键录制线程失败：{e}"),
+            )
+        })
 }
 
 fn spawn_bridge_thread(

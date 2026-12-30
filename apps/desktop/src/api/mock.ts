@@ -35,6 +35,8 @@ import type {
   ParseOutcome,
   ParsedMacroCandidate,
   Profile,
+  RecordingStateDto,
+  RecordingSummaryDto,
   RunningTaskDto,
   SelfTestEvent,
   StepSummary,
@@ -94,6 +96,13 @@ interface MockStore {
   autoSwitchMatchedProfileId?: string;
   autoSwitchLastAt?: string;
   xmbcPreviews: Map<string, XmbcConfigPreviewDto>;
+  recorder: {
+    recording: boolean;
+    startedAt: number;
+    hasRecording: boolean;
+    options: { mergeGapMs: number; maxDurationMs: number; maxActions: number; ignoredKeys: string[] };
+    summary?: RecordingSummaryDto;
+  };
 }
 
 type AnyListener = (payload: unknown) => void;
@@ -396,6 +405,12 @@ function seedStore(): MockStore {
     runningTasks: new Map(),
     autoSwitchLocked: false,
     xmbcPreviews: new Map(),
+    recorder: {
+      recording: false,
+      startedAt: 0,
+      hasRecording: false,
+      options: { mergeGapMs: 30, maxDurationMs: 600_000, maxActions: 5_000, ignoredKeys: [] },
+    },
   };
 }
 
@@ -702,6 +717,27 @@ export function createMockTransport(): IpcTransport {
     return out;
   }
 
+  function recordingStateDto(): RecordingStateDto {
+    const rec = state.recorder;
+    const recording = rec.recording;
+    const summary = rec.summary;
+    return {
+      recording,
+      hasRecording: rec.hasRecording,
+      elapsedMs: recording ? Math.max(0, Date.now() - rec.startedAt) : summary?.durationMs ?? 0,
+      actionCount: recording ? 0 : summary?.actionCount ?? 0,
+      ignoredCount: recording ? 0 : summary?.ignoredCount ?? 0,
+      ignoredBreakdown: recording ? {} : summary?.ignoredBreakdown ?? {},
+      ignoredKeys: recording ? [] : summary?.ignoredKeys ?? [],
+      ignoredMouseButtons: recording ? [] : summary?.ignoredMouseButtons ?? [],
+      warnings: recording ? [] : summary?.warnings ?? [],
+      truncated: recording ? false : summary?.truncated ?? false,
+      mergeGapMs: rec.options.mergeGapMs,
+      maxDurationMs: rec.options.maxDurationMs,
+      maxActions: rec.options.maxActions,
+    };
+  }
+
   function isAutoSwitchLocked(): boolean {
     if (!state.autoSwitchLocked) return false;
     if (state.autoSwitchLockUntil !== undefined) {
@@ -784,6 +820,7 @@ export function createMockTransport(): IpcTransport {
       referencingProfileNames: [...refNames],
       nodeCount: countNodes(m.program.root),
       executionMode: m.executionMode ?? "staticIr",
+      ...(m.recording ? { recording: structuredClone(m.recording) } : {}),
     };
   }
 
@@ -2677,6 +2714,127 @@ export function createMockTransport(): IpcTransport {
           importedBindingCount,
         };
         return result;
+      }
+      case "start_recording": {
+        const a = args as CommandArgs<"start_recording">;
+        const opts = a.options ?? {};
+        const mergeGapMs = opts.mergeGapMs ?? 30;
+        const maxDurationMs = opts.maxDurationMs ?? 600_000;
+        const maxActions = opts.maxActions ?? 5_000;
+        const ignoredKeys = (opts.ignoredKeys ?? []).map((k) => k.trim()).filter((k) => k.length > 0);
+        if (mergeGapMs < 0 || mergeGapMs > 200) {
+          throw new ApiRequestError("CONFIG_SCHEMA_INVALID", "录制合并间隔 mergeGapMs 必须在 0..=200 范围内");
+        }
+        if (maxDurationMs < 1_000 || maxDurationMs > 3_600_000) {
+          throw new ApiRequestError(
+            "CONFIG_SCHEMA_INVALID",
+            "最大录制时长 maxDurationMs 必须在 1000..=3600000 范围内",
+          );
+        }
+        if (maxActions < 1 || maxActions > 20_000) {
+          throw new ApiRequestError("CONFIG_SCHEMA_INVALID", "最大动作数 maxActions 必须在 1..=20000 范围内");
+        }
+        if (state.recorder.recording) {
+          throw new ApiRequestError("CONFIG_SCHEMA_INVALID", "已在录制中，请先停止当前录制");
+        }
+        state.recorder = {
+          recording: true,
+          startedAt: Date.now(),
+          hasRecording: false,
+          options: { mergeGapMs, maxDurationMs, maxActions, ignoredKeys },
+        };
+        pushLog("info", "已开始按键录制（Mock：停止时返回演示动作，不采集真实键鼠）");
+        return recordingStateDto();
+      }
+      case "stop_recording": {
+        const rec = state.recorder;
+        if (!rec.recording) {
+          if (rec.hasRecording && rec.summary) return structuredClone(rec.summary);
+          throw new ApiRequestError("CONFIG_SCHEMA_INVALID", "当前没有进行中的按键录制");
+        }
+        const durationMs = Math.max(1, Date.now() - rec.startedAt);
+        const summary: RecordingSummaryDto = {
+          durationMs,
+          actionCount: 3,
+          ignoredCount: 2,
+          ignoredBreakdown: { injected: 1, wheel: 1 },
+          ignoredKeys: [],
+          ignoredMouseButtons: [],
+          warnings: [],
+          truncated: false,
+          mergeGapMs: rec.options.mergeGapMs,
+          maxDurationMs: rec.options.maxDurationMs,
+          maxActions: rec.options.maxActions,
+        };
+        rec.recording = false;
+        rec.hasRecording = true;
+        rec.summary = summary;
+        pushLog("info", `已停止按键录制：${summary.actionCount} 个动作 / ${summary.durationMs} ms（Mock 演示数据）`);
+        return structuredClone(summary);
+      }
+      case "get_recording_state":
+        return recordingStateDto();
+      case "save_recorded_macro": {
+        const a = args as CommandArgs<"save_recorded_macro">;
+        const name = a.name.trim();
+        if (!name) {
+          throw new ApiRequestError("CONFIG_SCHEMA_INVALID", "录制宏名称不能为空");
+        }
+        const rec = state.recorder;
+        if (rec.recording) {
+          throw new ApiRequestError("CONFIG_SCHEMA_INVALID", "请先停止录制后再保存为宏");
+        }
+        if (!rec.hasRecording || !rec.summary) {
+          throw new ApiRequestError("CONFIG_SCHEMA_INVALID", "没有可保存的录制内容（请先完成一次录制，空录制不可保存）");
+        }
+        const summary = structuredClone(rec.summary);
+        const now = nowIso();
+        const existingNames = Object.values(state.config.macros).map((m) => m.name);
+        let macroName = name;
+        let n = 2;
+        while (existingNames.includes(macroName)) {
+          macroName = `${name} (${n})`;
+          n += 1;
+        }
+        const macroId = makeId("macro");
+        const macro: MacroDefinition = {
+          id: macroId,
+          name: macroName,
+          notes: `按键录制：${summary.actionCount} 个动作 / ${summary.durationMs} ms（忽略 ${summary.ignoredCount} 次）`,
+          revision: 1,
+          irVersion: 1,
+          origin: {
+            adapterId: "recorded",
+            adapterVersion: "1.0.0",
+            sourceKind: "recorded",
+            sourceHash: "0".repeat(64),
+            importedAt: now,
+            downgradeNotes: [`来源：按键录制器（合并阈值 ${summary.mergeGapMs} ms）`],
+          },
+          defaults: { clickHoldMs: state.config.settings.clickHoldMs ?? 10 },
+          program: {
+            irVersion: 1,
+            root: {
+              type: "sequence",
+              steps: [
+                {
+                  type: "repeat_times",
+                  count: 2,
+                  steps: [{ type: "mouse_click", button: "Left", holdMs: 40 }],
+                },
+                { type: "delay_ms", ms: 210 },
+                { type: "key_tap", key: { kind: "named", name: "A" }, holdMs: 50 },
+              ],
+            },
+          },
+          executionMode: "staticIr",
+          recording: summary,
+        };
+        state.config.macros[macroId] = macro;
+        rec.hasRecording = false;
+        rec.summary = undefined;
+        pushLog("info", `已保存录制宏 \`${macroName}\`：${summary.actionCount} 个动作 / ${summary.durationMs} ms`);
+        return detailOf(macro);
       }
       case "get_auto_switch_status":
         return autoSwitchStatusDto();

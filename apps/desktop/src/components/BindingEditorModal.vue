@@ -95,7 +95,9 @@ const macroOptions = computed(() =>
           ? "XMBC"
           : m.sourceKind === "ghubLua"
             ? "Lua"
-            : "手动"
+            : m.sourceKind === "recorded"
+              ? "按键录制"
+              : "手动"
     }）`,
     value: m.id,
   })),

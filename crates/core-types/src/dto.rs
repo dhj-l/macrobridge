@@ -1,4 +1,4 @@
-//! Tauri IPC 对外 DTO（PRD 16.1–16.3）。
+﻿//! Tauri IPC 对外 DTO（PRD 16.1–16.3）。
 //!
 //! 所有结构统一 `#[serde(rename_all = "camelCase")]`，前端 `src/types/api.ts` 由
 //! `core-types/examples/export_schema.rs` 导出的 JSON Schema 机器生成，禁止手工漂移。
@@ -173,6 +173,9 @@ pub struct MacroDetailDto {
     pub node_count: u32,
     #[serde(default)]
     pub execution_mode: crate::config::ExecutionMode,
+    /// 按键录制元数据（阶段 3 新增，仅录制宏携带）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recording: Option<RecordingSummaryDto>,
 }
 
 impl MacroDetailDto {
@@ -207,6 +210,7 @@ impl MacroDetailDto {
             referencing_profile_names: names.into_iter().collect(),
             node_count: count_ir_nodes(&m.program),
             execution_mode: m.execution_mode,
+            recording: m.recording.clone(),
         }
     }
 }
@@ -483,6 +487,60 @@ pub struct XmbcConfigCommitResultDto {
     pub imported_binding_count: u32,
 }
 
+/// 按键录制器选项（阶段 3 V1.1-4，全部可选，缺省使用默认值）。
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct RecordingOptionsDto {
+    /// 相邻相同点击合并阈值（毫秒，默认 30，范围 0..=200）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub merge_gap_ms: Option<u32>,
+    /// 最大录制时长（毫秒，默认 600000，范围 1000..=3600000）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_duration_ms: Option<u32>,
+    /// 最大动作数（默认 5000，范围 1..=20000）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_actions: Option<u32>,
+    /// 额外始终忽略的按键名（如 `Tab`、`Esc`；系统组合热键 Alt+Tab/Alt+F4/Win 等内置忽略）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ignored_keys: Option<Vec<String>>,
+}
+
+/// 录制器实时状态（`get_recording_state`）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct RecordingStateDto {
+    pub recording: bool,
+    pub has_recording: bool,
+    pub elapsed_ms: u64,
+    pub action_count: u32,
+    pub ignored_count: u32,
+    pub ignored_breakdown: std::collections::BTreeMap<String, u32>,
+    pub ignored_keys: Vec<crate::KeyRef>,
+    pub ignored_mouse_buttons: Vec<crate::MacroMouseButton>,
+    pub warnings: Vec<String>,
+    pub truncated: bool,
+    pub merge_gap_ms: u32,
+    pub max_duration_ms: u32,
+    pub max_actions: u32,
+}
+
+/// 录制摘要（`stop_recording` 返回；同时持久化到录制宏的 `recording` 元数据）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct RecordingSummaryDto {
+    pub duration_ms: u64,
+    pub action_count: u32,
+    pub ignored_count: u32,
+    pub ignored_breakdown: std::collections::BTreeMap<String, u32>,
+    pub ignored_keys: Vec<crate::KeyRef>,
+    pub ignored_mouse_buttons: Vec<crate::MacroMouseButton>,
+    pub warnings: Vec<String>,
+    pub truncated: bool,
+    pub merge_gap_ms: u32,
+    pub max_duration_ms: u32,
+    pub max_actions: u32,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct LogEntryDto {
@@ -679,6 +737,7 @@ mod tests {
             }]),
             source_text: Some("{CTRL}C".into()),
             execution_mode: crate::config::ExecutionMode::StaticIr,
+            recording: None,
         };
 
         let mut b = Binding::new(

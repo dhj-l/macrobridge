@@ -19,6 +19,9 @@ pub enum MacroSourceKind {
     GhubLua,
     #[serde(rename = "manual")]
     Manual,
+    /// 阶段 3 V1.1-4：按键录制器保存的宏。
+    #[serde(rename = "recorded")]
+    Recorded,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]

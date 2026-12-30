@@ -683,6 +683,22 @@
           ],
           "type": "object"
         },
+        "get_recording_state": {
+          "additionalProperties": false,
+          "properties": {
+            "args": {
+              "$ref": "#/definitions/NoArgs"
+            },
+            "result": {
+              "$ref": "#/definitions/RecordingStateDto"
+            }
+          },
+          "required": [
+            "args",
+            "result"
+          ],
+          "type": "object"
+        },
         "get_settings": {
           "additionalProperties": false,
           "properties": {
@@ -951,6 +967,22 @@
           ],
           "type": "object"
         },
+        "save_recorded_macro": {
+          "additionalProperties": false,
+          "properties": {
+            "args": {
+              "$ref": "#/definitions/SaveRecordedMacroArgs"
+            },
+            "result": {
+              "$ref": "#/definitions/MacroDetailDto"
+            }
+          },
+          "required": [
+            "args",
+            "result"
+          ],
+          "type": "object"
+        },
         "set_key_flash_enabled": {
           "additionalProperties": false,
           "properties": {
@@ -1015,6 +1047,22 @@
           ],
           "type": "object"
         },
+        "start_recording": {
+          "additionalProperties": false,
+          "properties": {
+            "args": {
+              "$ref": "#/definitions/StartRecordingArgs"
+            },
+            "result": {
+              "$ref": "#/definitions/RecordingStateDto"
+            }
+          },
+          "required": [
+            "args",
+            "result"
+          ],
+          "type": "object"
+        },
         "stop_input_self_test": {
           "additionalProperties": false,
           "properties": {
@@ -1023,6 +1071,22 @@
             },
             "result": {
               "type": "null"
+            }
+          },
+          "required": [
+            "args",
+            "result"
+          ],
+          "type": "object"
+        },
+        "stop_recording": {
+          "additionalProperties": false,
+          "properties": {
+            "args": {
+              "$ref": "#/definitions/NoArgs"
+            },
+            "result": {
+              "$ref": "#/definitions/RecordingSummaryDto"
             }
           },
           "required": [
@@ -1225,7 +1289,11 @@
         "unlock_auto_switch",
         "update_profile_auto_switch_rule",
         "preview_xmbc_config_file",
-        "commit_xmbc_config_import"
+        "commit_xmbc_config_import",
+        "start_recording",
+        "stop_recording",
+        "get_recording_state",
+        "save_recorded_macro"
       ],
       "type": "object"
     },
@@ -2728,6 +2796,17 @@
         "program": {
           "$ref": "#/definitions/IrProgram"
         },
+        "recording": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/RecordingSummaryDto"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "按键录制元数据（阶段 3 新增；仅 `sourceKind = recorded` 的宏携带）。"
+        },
         "revision": {
           "format": "uint64",
           "minimum": 0,
@@ -2801,6 +2880,17 @@
         "program": {
           "$ref": "#/definitions/IrProgram"
         },
+        "recording": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/RecordingSummaryDto"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "按键录制元数据（阶段 3 新增，仅录制宏携带）。"
+        },
         "referenceCount": {
           "format": "uint32",
           "minimum": 0,
@@ -2860,12 +2950,21 @@
       "type": "string"
     },
     "MacroSourceKind": {
-      "enum": [
-        "xmbc",
-        "ghubLua",
-        "manual"
-      ],
-      "type": "string"
+      "oneOf": [
+        {
+          "enum": [
+            "xmbc",
+            "ghubLua",
+            "manual"
+          ],
+          "type": "string"
+        },
+        {
+          "const": "recorded",
+          "description": "阶段 3 V1.1-4：按键录制器保存的宏。",
+          "type": "string"
+        }
+      ]
     },
     "MacroSummaryDto": {
       "properties": {
@@ -3382,6 +3481,214 @@
       ],
       "type": "object"
     },
+    "RecordingOptionsDto": {
+      "additionalProperties": false,
+      "description": "按键录制器选项（阶段 3 V1.1-4，全部可选，缺省使用默认值）。",
+      "properties": {
+        "ignoredKeys": {
+          "description": "额外始终忽略的按键名（如 `Tab`、`Esc`；系统组合热键 Alt+Tab/Alt+F4/Win 等内置忽略）。",
+          "items": {
+            "type": "string"
+          },
+          "type": [
+            "array",
+            "null"
+          ]
+        },
+        "maxActions": {
+          "description": "最大动作数（默认 5000，范围 1..=20000）。",
+          "format": "uint32",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "maxDurationMs": {
+          "description": "最大录制时长（毫秒，默认 600000，范围 1000..=3600000）。",
+          "format": "uint32",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "mergeGapMs": {
+          "description": "相邻相同点击合并阈值（毫秒，默认 30，范围 0..=200）。",
+          "format": "uint32",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        }
+      },
+      "type": "object"
+    },
+    "RecordingStateDto": {
+      "description": "录制器实时状态（`get_recording_state`）。",
+      "properties": {
+        "actionCount": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "elapsedMs": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "hasRecording": {
+          "type": "boolean"
+        },
+        "ignoredBreakdown": {
+          "additionalProperties": {
+            "format": "uint32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "type": "object"
+        },
+        "ignoredCount": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "ignoredKeys": {
+          "items": {
+            "$ref": "#/definitions/KeyRef"
+          },
+          "type": "array"
+        },
+        "ignoredMouseButtons": {
+          "items": {
+            "$ref": "#/definitions/MacroMouseButton"
+          },
+          "type": "array"
+        },
+        "maxActions": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "maxDurationMs": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "mergeGapMs": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "recording": {
+          "type": "boolean"
+        },
+        "truncated": {
+          "type": "boolean"
+        },
+        "warnings": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "recording",
+        "hasRecording",
+        "elapsedMs",
+        "actionCount",
+        "ignoredCount",
+        "ignoredBreakdown",
+        "ignoredKeys",
+        "ignoredMouseButtons",
+        "warnings",
+        "truncated",
+        "mergeGapMs",
+        "maxDurationMs",
+        "maxActions"
+      ],
+      "type": "object"
+    },
+    "RecordingSummaryDto": {
+      "description": "录制摘要（`stop_recording` 返回；同时持久化到录制宏的 `recording` 元数据）。",
+      "properties": {
+        "actionCount": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "durationMs": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "ignoredBreakdown": {
+          "additionalProperties": {
+            "format": "uint32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "type": "object"
+        },
+        "ignoredCount": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "ignoredKeys": {
+          "items": {
+            "$ref": "#/definitions/KeyRef"
+          },
+          "type": "array"
+        },
+        "ignoredMouseButtons": {
+          "items": {
+            "$ref": "#/definitions/MacroMouseButton"
+          },
+          "type": "array"
+        },
+        "maxActions": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "maxDurationMs": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "mergeGapMs": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "truncated": {
+          "type": "boolean"
+        },
+        "warnings": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "durationMs",
+        "actionCount",
+        "ignoredCount",
+        "ignoredBreakdown",
+        "ignoredKeys",
+        "ignoredMouseButtons",
+        "warnings",
+        "truncated",
+        "mergeGapMs",
+        "maxDurationMs",
+        "maxActions"
+      ],
+      "type": "object"
+    },
     "RemoveBindingArgs": {
       "additionalProperties": false,
       "properties": {
@@ -3617,6 +3924,19 @@
       ],
       "type": "object"
     },
+    "SaveRecordedMacroArgs": {
+      "additionalProperties": false,
+      "description": "阶段 3 增补：保存录制结果为宏。",
+      "properties": {
+        "name": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "name"
+      ],
+      "type": "object"
+    },
     "SelfTestEvent": {
       "description": "`engine://self-test` 负载：仅自检会话开启期间推送离散事件（绝不含鼠标移动）。\n同时复用为 `engine://key-flash` 负载（阶段 2 按键位置高亮，仅含非注入物理鼠标按下/松开）。",
       "properties": {
@@ -3821,6 +4141,23 @@
         "endLine",
         "endColumn"
       ],
+      "type": "object"
+    },
+    "StartRecordingArgs": {
+      "additionalProperties": false,
+      "description": "阶段 3 增补：开始按键录制。",
+      "properties": {
+        "options": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/RecordingOptionsDto"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
       "type": "object"
     },
     "StepSummary": {
