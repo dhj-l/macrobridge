@@ -1,8 +1,8 @@
 mod common;
 
 use core_types::{
-    AppSettings, BackendError, EngineControlCommand, EngineRunState, InputAction, IrNode,
-    KeyboardMode, MacroMouseButton, PhysicalMouseButton, PlaybackMode, ProfileSwitchSource,
+    AppSettings, BackendError, EngineControlCommand, EngineRunState, HookEvent, InputAction,
+    IrNode, KeyboardMode, MacroMouseButton, PhysicalMouseButton, PlaybackMode, ProfileSwitchSource,
     RunOutcome,
 };
 use engine::test_support::MockInputSink;
@@ -837,4 +837,113 @@ fn profile_switch_generation_wraps_safely() {
         source: ProfileSwitchSource::Tray,
     });
     assert_eq!(h.engine.runtime_stats().profile_generation, 0);
+}
+
+#[test]
+fn ident_consumed_release_up_stops_hold_repeat_clears_pressed_state_without_spawning() {
+    let b = mouse_binding(
+        "b1",
+        PhysicalMouseButton::X2,
+        PlaybackMode::HoldRepeat,
+        "m1",
+    );
+    let mut h = Harness::new(
+        vec![("m1", seq(vec![kd("A"), delay(500)]))],
+        vec![profile("p1", vec![b])],
+        "p1",
+        AppSettings::default(),
+        true,
+        7,
+    );
+    h.mouse(PhysicalMouseButton::X2, true);
+    assert_eq!(h.engine.running_tasks().len(), 1);
+
+    // 识别模式消费的物理 Up 走 release 通道送达引擎：只清理并取消 holdRepeat，绝不启动新任务。
+    let up = HookEvent::mouse_button(
+        PhysicalMouseButton::X2,
+        false,
+        false,
+        false,
+        h.clock.now_micros(),
+    );
+    h.hook(up);
+    assert_eq!(h.engine.running_tasks().len(), 0);
+    assert_eq!(h.outcomes(), vec![RunOutcome::CancelledByRelease]);
+    assert!(h.engine.release_barrier().is_empty());
+    assert!(h.held_key_names().is_empty());
+    // 连续多次重复 Up 也不会触发新宏/新任务。
+    h.hook(up);
+    assert_eq!(h.engine.running_tasks().len(), 0);
+    // physically_pressed_mouse 已被清理：再次按下 X2 必须重新触发而非被 already_down 拦截。
+    h.mouse(PhysicalMouseButton::X2, true);
+    assert_eq!(h.engine.running_tasks().len(), 1);
+    h.mouse(PhysicalMouseButton::X2, false);
+    assert!(h.engine.running_tasks().is_empty());
+    h.sink.assert_no_stuck_inputs();
+}
+
+#[test]
+fn profile_switch_while_mouse_held_clears_barrier_on_release_and_first_new_press_triggers() {
+    let b1 = mouse_binding(
+        "b1",
+        PhysicalMouseButton::X2,
+        PlaybackMode::HoldRepeat,
+        "m1",
+    );
+    let b2 = mouse_binding("b2", PhysicalMouseButton::X2, PlaybackMode::OnPress, "m2");
+    let p1 = profile("p1", vec![b1]);
+    let mut p2 = profile("p2", vec![b2]);
+    p2.name = "新方案".to_string();
+    let mut h = Harness::new(
+        vec![
+            ("m1", seq(vec![kd("A"), delay(500)])),
+            ("m2", seq(vec![kd("B"), delay(20), ku("B")])),
+        ],
+        vec![p1, p2.clone()],
+        "p1",
+        AppSettings::default(),
+        true,
+        9,
+    );
+
+    h.mouse(PhysicalMouseButton::X2, true);
+    assert_eq!(h.engine.running_tasks().len(), 1);
+
+    let routing2 = h.build_routing(&p2, 2);
+    h.control(EngineControlCommand::ApplyProfileSwitch {
+        routing: routing2,
+        source: ProfileSwitchSource::Hotkey,
+    });
+    assert!(h.outcomes().contains(&RunOutcome::CancelledByProfileSwitch));
+    assert!(
+        h.engine
+            .release_barrier()
+            .contains(&core_types::PhysicalTriggerKey::Mouse {
+                button: PhysicalMouseButton::X2
+            }),
+        "切方案瞬间物理仍按住的 X2 应进入 release_barrier"
+    );
+
+    // 旧 Up 曾因识别模式被吞导致 already_down/屏障长期残留；现在 Up 送达后两者均清理。
+    h.mouse(PhysicalMouseButton::X2, true);
+    assert_eq!(h.engine.running_tasks().len(), 0, "未松开前屏障拦截");
+    let up = HookEvent::mouse_button(
+        PhysicalMouseButton::X2,
+        false,
+        false,
+        false,
+        h.clock.now_micros(),
+    );
+    h.hook(up);
+    assert!(h.engine.release_barrier().is_empty(), "物理 Up 必须清屏障");
+    h.mouse(PhysicalMouseButton::X2, true);
+    assert_eq!(
+        h.engine.running_tasks().len(),
+        1,
+        "新方案第一次按下 X2 必须触发（不得被 already_down / release_barrier 拦截）"
+    );
+    assert_eq!(h.held_key_names(), vec!["B"]);
+    h.advance_ms(20);
+    assert!(h.engine.running_tasks().is_empty());
+    h.sink.assert_no_stuck_inputs();
 }

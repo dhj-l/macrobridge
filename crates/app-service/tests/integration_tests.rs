@@ -1454,6 +1454,260 @@ fn emergency_stop_switch_profile_and_master_toggle_force_disable_identification(
 }
 
 #[test]
+fn identification_requires_foreground_hard_gate_and_auto_disables_on_foreground_loss() {
+    let h = new_harness();
+    let s = &h.service;
+    let hb_initial = s.mouse_identification_heartbeat();
+    h.foreground.store(false, Ordering::SeqCst);
+
+    // 非前台调用 enable：不置位、不刷新心跳，也不返回错误（避免失焦竞态弹 toast）。
+    s.set_mouse_identification_mode(true).unwrap();
+    assert!(!s.mouse_identification_active());
+    assert_eq!(
+        s.mouse_identification_heartbeat(),
+        hb_initial,
+        "后台调用不得把心跳刷新到未来"
+    );
+    s.set_mouse_identification_mode(true).unwrap();
+    assert!(!s.mouse_identification_active());
+
+    // 前台：启用生效且每次 enabled=true 刷新心跳。
+    h.foreground.store(true, Ordering::SeqCst);
+    s.set_mouse_identification_mode(true).unwrap();
+    assert!(s.mouse_identification_active());
+    let hb1 = s.mouse_identification_heartbeat();
+    std::thread::sleep(Duration::from_millis(2));
+    s.set_mouse_identification_mode(true).unwrap();
+    assert!(
+        s.mouse_identification_heartbeat() > hb1,
+        "前台心跳续期应刷新心跳时间"
+    );
+
+    // 失去前台：轻量观察线程在 ≤200ms 量级内快速自动关闭并写“主窗口失去前台”日志。
+    h.foreground.store(false, Ordering::SeqCst);
+    wait_until(
+        "主窗口失去前台后快速自动关闭识别模式",
+        600,
+        || !s.mouse_identification_active(),
+    );
+    let logs = s.get_recent_logs(500).unwrap();
+    assert!(
+        logs.iter().any(|l| l.message.contains("主窗口失去前台")
+            && l.message.contains("已自动关闭鼠标按键识别模式")),
+        "应写主窗口失去前台的自动关闭日志"
+    );
+    let hb_after_loss = s.mouse_identification_heartbeat();
+    s.set_mouse_identification_mode(true).unwrap();
+    assert!(!s.mouse_identification_active());
+    assert_eq!(
+        s.mouse_identification_heartbeat(),
+        hb_after_loss,
+        "后台误发心跳不得置位或延长时间"
+    );
+
+    // 壳层窗口事件即时入口：前台恢复可重开，通知失焦立即幂等关闭。
+    h.foreground.store(true, Ordering::SeqCst);
+    s.set_mouse_identification_mode(true).unwrap();
+    assert!(s.mouse_identification_active());
+    s.notify_main_window_foreground_lost();
+    assert!(!s.mouse_identification_active());
+    s.notify_main_window_foreground_lost();
+    assert!(!s.mouse_identification_active());
+}
+
+#[test]
+fn ident_mode_release_up_stops_hold_repeat_and_disabling_allows_retrigger() {
+    let h = new_harness();
+    let s = &h.service;
+    let mid = import_xmbc_macro(s, "A{WAITMS:30}", Some("连点A"));
+    let pid = s.list_profiles().unwrap().active_profile_id;
+    let mut b = Binding::new(
+        "hr-x2",
+        TriggerSpec::mouse(PhysicalMouseButton::X2),
+        PlaybackMode::HoldRepeat,
+    );
+    b.macro_id = Some(mid);
+    b.block_original = true;
+    s.upsert_binding(pid, b).unwrap();
+    s.set_master_enabled(true).unwrap();
+
+    s.inject_physical_event(HookEvent::mouse_button(
+        PhysicalMouseButton::X2,
+        true,
+        false,
+        false,
+        1_000,
+    ));
+    wait_until("X2 holdRepeat 启动", 1_000, || {
+        !s.list_running_tasks().unwrap().is_empty()
+    });
+    s.set_mouse_identification_mode(true).unwrap();
+    assert!(s.mouse_identification_active());
+
+    // 识别模式期间物理 Up 被 hook 投递至引擎 release 通道（此处注入等价物理 release 事件）。
+    s.inject_physical_event(HookEvent::mouse_button(
+        PhysicalMouseButton::X2,
+        false,
+        false,
+        false,
+        2_000,
+    ));
+    wait_until(
+        "识别期间 Up 取消 holdRepeat 且无新任务",
+        1_500,
+        || {
+            s.list_running_tasks().unwrap().is_empty()
+                && s.recent_runs_snapshot()
+                    .iter()
+                    .any(|r| r.outcome == core_types::RunOutcome::CancelledByRelease)
+        },
+    );
+    let settled = h.sink.all_actions().len();
+    std::thread::sleep(Duration::from_millis(120));
+    assert_eq!(
+        h.sink.all_actions().len(),
+        settled,
+        "Up 后不得继续循环输出（绝不无限循环）"
+    );
+    h.sink.assert_no_stuck_inputs();
+
+    // 关闭识别后再次按 X2 仍能触发（physically_pressed_mouse 已清理）。
+    s.set_mouse_identification_mode(false).unwrap();
+    assert!(!s.mouse_identification_active());
+    let before = h.sink.all_actions().len();
+    s.inject_physical_event(HookEvent::mouse_button(
+        PhysicalMouseButton::X2,
+        true,
+        false,
+        false,
+        3_000,
+    ));
+    wait_until("关闭识别后再次按 X2 触发新任务", 1_500, || {
+        h.sink.all_actions().len() > before
+    });
+    s.inject_physical_event(HookEvent::mouse_button(
+        PhysicalMouseButton::X2,
+        false,
+        false,
+        false,
+        4_000,
+    ));
+    wait_until("松开后停止", 1_500, || {
+        s.list_running_tasks().unwrap().is_empty()
+    });
+    h.sink.assert_no_stuck_inputs();
+}
+
+#[test]
+fn hotkey_profile_switch_with_identification_active_clears_barrier_and_first_press_triggers() {
+    let h = new_harness();
+    let s = &h.service;
+    let mid_a = import_xmbc_macro(s, "A{WAITMS:200}", Some("长按A"));
+    let mid_b = import_xmbc_macro(s, "B", Some("按B"));
+    let p1 = s.list_profiles().unwrap().active_profile_id;
+    let p2 = s.create_profile("第二套".to_string(), None).unwrap().id;
+
+    let mut b1 = Binding::new(
+        "x2-p1",
+        TriggerSpec::mouse(PhysicalMouseButton::X2),
+        PlaybackMode::HoldRepeat,
+    );
+    b1.macro_id = Some(mid_a);
+    b1.block_original = true;
+    s.upsert_binding(p1.clone(), b1).unwrap();
+    let mut b2 = Binding::new(
+        "x2-p2",
+        TriggerSpec::mouse(PhysicalMouseButton::X2),
+        PlaybackMode::OnPress,
+    );
+    b2.macro_id = Some(mid_b);
+    b2.block_original = true;
+    s.upsert_binding(p2.clone(), b2).unwrap();
+    s.set_master_enabled(true).unwrap();
+
+    s.inject_physical_event(HookEvent::mouse_button(
+        PhysicalMouseButton::X2,
+        true,
+        false,
+        false,
+        1_000,
+    ));
+    wait_until("旧方案 X2 holdRepeat 启动", 1_000, || {
+        !s.list_running_tasks().unwrap().is_empty()
+    });
+    s.set_mouse_identification_mode(true).unwrap();
+    assert!(s.mouse_identification_active());
+
+    // 热键切到下一套：旧任务被取消、识别模式自动关闭、物理按住进入 release_barrier。
+    s.dispatch_hotkey_action(win_platform::hotkey::HotkeyAction::NextProfile)
+        .unwrap();
+    wait_until("热键切方案完成并取消旧任务", 2_000, || {
+        let st = s.get_engine_status().unwrap();
+        st.active_profile_id == p2 && s.list_running_tasks().unwrap().is_empty()
+    });
+    assert!(
+        !s.mouse_identification_active(),
+        "热键切方案必须自动关闭识别模式"
+    );
+    assert!(s
+        .recent_runs_snapshot()
+        .iter()
+        .any(|r| r.outcome == core_types::RunOutcome::CancelledByProfileSwitch));
+
+    // 尚未松开 X2：重复 Down 被屏障/已按下状态拦截。
+    std::thread::sleep(Duration::from_millis(60));
+    s.inject_physical_event(HookEvent::mouse_button(
+        PhysicalMouseButton::X2,
+        true,
+        false,
+        false,
+        2_000,
+    ));
+    std::thread::sleep(Duration::from_millis(60));
+    assert!(
+        s.list_running_tasks().unwrap().is_empty(),
+        "松开前重复 Down 不应触发新方案宏"
+    );
+
+    // 物理 Up 清理 already_down 与 release_barrier。
+    s.inject_physical_event(HookEvent::mouse_button(
+        PhysicalMouseButton::X2,
+        false,
+        false,
+        false,
+        3_000,
+    ));
+    std::thread::sleep(Duration::from_millis(60));
+    assert!(s.list_running_tasks().unwrap().is_empty());
+
+    // 新方案第一次按下 X2 即可触发宏 B（覆盖“第一次被 already_down/屏障拦截”回归）。
+    s.inject_physical_event(HookEvent::mouse_button(
+        PhysicalMouseButton::X2,
+        true,
+        false,
+        false,
+        4_000,
+    ));
+    wait_until("新方案第一次按下 X2 即触发宏 B", 1_500, || {
+        h.sink.all_actions().contains(&InputAction::KeyDown {
+            key: core_types::KeyRef::named("B"),
+        })
+    });
+    s.inject_physical_event(HookEvent::mouse_button(
+        PhysicalMouseButton::X2,
+        false,
+        false,
+        false,
+        5_000,
+    ));
+    wait_until("宏 B 执行完毕并释放全部输入", 1_500, || {
+        s.list_running_tasks().unwrap().is_empty()
+            && h.sink.currently_held_inputs().is_empty()
+    });
+    h.sink.assert_no_stuck_inputs();
+}
+
+#[test]
 fn engine_status_snapshot_passes_through_ui_access_flag() {
     // 注入 true 时快照与推送事件均透传。
     let dir = tempfile::tempdir().unwrap();
