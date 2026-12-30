@@ -172,6 +172,8 @@ fn mouse_tag_action(tag_head: &str) -> Option<(MouseTagAction, Option<&'static s
 fn is_known_xmbc_tag_head(tag_head: &str) -> bool {
     tag_head == "CLEAR"
         || tag_head == "RUN"
+        || tag_head == "PRESS"
+        || tag_head == "RELEASE"
         || modifier_tag_to_canonical(tag_head).is_some()
         || named_target_tag(tag_head).is_some()
         || mouse_tag_action(tag_head).is_some()
@@ -181,6 +183,12 @@ fn is_known_xmbc_tag_head(tag_head: &str) -> bool {
 enum AbortReason {
     Cancelled,
     Failed(Box<core_types::Diagnostic>),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum KeyRunKind {
+    Press,
+    Release,
 }
 
 struct TagParser<'a> {
@@ -198,6 +206,14 @@ struct TagParser<'a> {
     alias_mb5_used: bool,
     chars_since_cancel_check: u32,
     cancel_hook: Option<&'a mut (dyn FnMut() + 'a)>,
+    /// 当前处于 `{PRESS}` / `{RELEASE}` run 模式时的种类；普通模式为 `None`。
+    key_run: Option<KeyRunKind>,
+    /// 本轮 run 是否已经产出至少一个键盘按键。
+    key_run_produced: bool,
+    /// 开启本轮 run 的标签名与 span（用于“后必须紧跟至少一个键盘按键”诊断）。
+    key_run_tag: (&'static str, (usize, usize)),
+    /// 由 `{PRESS}` 按下且尚未被 `{RELEASE}` 松开的按键（按按下顺序保存）及其 `{PRESS}` 标签 span。
+    pressed_keys: Vec<(KeyRef, (usize, usize))>,
 }
 
 impl<'a> TagParser<'a> {
@@ -271,6 +287,80 @@ impl<'a> TagParser<'a> {
         self.last_modifier_span = None;
     }
 
+    fn end_key_run(&mut self) {
+        self.key_run = None;
+        self.key_run_produced = false;
+    }
+
+    /// `{PRESS}` / `{RELEASE}` 后还没有产出任何键盘按键就遇到非按键标签或文本结束。
+    fn run_needs_key_error(&self, span: (usize, usize)) -> AbortReason {
+        let (tag_name, _) = self.key_run_tag;
+        self.fail(
+            codes::XMBC_BAD_PARAM,
+            format!("{tag_name} 后必须紧跟至少一个键盘按键"),
+            span.0,
+            span.1,
+            "请紧跟在 {PRESS}/{RELEASE} 后写普通字母（如 {PRESS}e...{RELEASE}e）、{SPACE} 等按键标签或 {VKC:n}/{SC:n}/{SCE:n}；鼠标按住/松开请改用 {LMBD}/{LMBU}、{RMBD}/{RMBU} 等标签",
+        )
+    }
+
+    /// 在 run 模式下产出 KeyDown 或 KeyUp，并维护“已按住键”配对集合。
+    fn record_run_key(
+        &mut self,
+        key: KeyRef,
+        key_span: (usize, usize),
+        kind: KeyRunKind,
+    ) -> Result<(), AbortReason> {
+        match kind {
+            KeyRunKind::Press => {
+                if self.pressed_keys.iter().any(|(k, _)| *k == key) {
+                    return Err(self.fail(
+                        codes::XMBC_BAD_PARAM,
+                        format!(
+                            "键 {} 已由之前的 {{PRESS}} 按住，不能重复按下同一键",
+                            core_types::display_key(&key)
+                        ),
+                        key_span.0,
+                        key_span.1,
+                        "请先使用 {RELEASE} 松开该键后再重新按下（如 {PRESS}e...{RELEASE}e），避免按键卡住",
+                    ));
+                }
+                let origin = self.key_run_tag.1;
+                self.steps.push(IrNode::KeyDown { key: key.clone() });
+                self.pressed_keys.push((key, origin));
+            }
+            KeyRunKind::Release => {
+                let Some(pos) = self.pressed_keys.iter().position(|(k, _)| *k == key) else {
+                    return Err(self.fail(
+                        codes::XMBC_BAD_PARAM,
+                        format!(
+                            "{{RELEASE}} 释放了未由 {{PRESS}} 按住的键 {}",
+                            core_types::display_key(&key)
+                        ),
+                        key_span.0,
+                        key_span.1,
+                        "请检查 {PRESS} 与 {RELEASE} 是否成对：同一序列内必须先 {PRESS} 同一个按键，再 {RELEASE}",
+                    ));
+                };
+                self.pressed_keys.remove(pos);
+                self.steps.push(IrNode::KeyUp { key });
+            }
+        }
+        self.key_run_produced = true;
+        Ok(())
+    }
+
+    /// 单个键盘按键标签（具名或码值）的统一出口：run 中产出 KeyDown/KeyUp 并结束 run，否则普通 KeyTap。
+    fn emit_key_target(&mut self, key: KeyRef, span: (usize, usize)) -> Result<(), AbortReason> {
+        if let Some(kind) = self.key_run {
+            self.record_run_key(key, span, kind)?;
+            self.end_key_run();
+        } else {
+            self.emit_key_tap(key, false);
+        }
+        Ok(())
+    }
+
     fn run(&mut self) -> Result<(), AbortReason> {
         if self.check_cancel_point(true) {
             return Err(AbortReason::Cancelled);
@@ -307,6 +397,35 @@ impl<'a> TagParser<'a> {
         if self.check_cancel_point(true) {
             return Err(AbortReason::Cancelled);
         }
+        if self.key_run.is_some() {
+            if !self.key_run_produced {
+                let (_, span) = self.key_run_tag;
+                return Err(self.run_needs_key_error(span));
+            }
+            self.end_key_run();
+        }
+        if !self.pressed_keys.is_empty() {
+            let names: Vec<String> = self
+                .pressed_keys
+                .iter()
+                .map(|(k, _)| core_types::display_key(k))
+                .collect();
+            let (s, e) = self
+                .pressed_keys
+                .last()
+                .map(|(_, span)| *span)
+                .unwrap_or((0, 0));
+            return Err(self.fail(
+                codes::XMBC_BAD_PARAM,
+                format!(
+                    "文本结束时仍有未 {{RELEASE}} 的按键：{}；官方要求同一序列内必须 {{RELEASE}} 你 {{PRESS}} 的每个键",
+                    names.join("、")
+                ),
+                s,
+                e,
+                "请在文本结束前为每个 {PRESS} 的按键补上对应的 {RELEASE}（如 {PRESS}e{WAITMS:100}{RELEASE}e），避免按键卡住",
+            ));
+        }
         if !self.pending_modifiers.is_empty() {
             let pending_names: Vec<&str> = MODIFIER_PRESS_ORDER
                 .iter()
@@ -337,25 +456,47 @@ impl<'a> TagParser<'a> {
                 self.pos += ch.len_utf8();
             }
             'a'..='z' | 'A'..='Z' => {
+                let end = p + ch.len_utf8();
                 let upper = ch.to_ascii_uppercase().to_string();
-                self.emit_key_tap(KeyRef::named(&upper), false);
-                self.pos += ch.len_utf8();
+                if let Some(kind) = self.key_run {
+                    self.record_run_key(KeyRef::named(&upper), (p, end), kind)?;
+                } else {
+                    self.emit_key_tap(KeyRef::named(&upper), false);
+                }
+                self.pos = end;
             }
             '0'..='9' => {
-                self.emit_key_tap(KeyRef::named(&ch.to_string()), false);
-                self.pos += ch.len_utf8();
+                let end = p + ch.len_utf8();
+                if let Some(kind) = self.key_run {
+                    self.record_run_key(KeyRef::named(&ch.to_string()), (p, end), kind)?;
+                } else {
+                    self.emit_key_tap(KeyRef::named(&ch.to_string()), false);
+                }
+                self.pos = end;
             }
             ' ' => {
-                self.emit_key_tap(KeyRef::named("SPACE"), false);
+                if let Some(kind) = self.key_run {
+                    self.record_run_key(KeyRef::named("SPACE"), (p, p + 1), kind)?;
+                } else {
+                    self.emit_key_tap(KeyRef::named("SPACE"), false);
+                }
                 self.pos += 1;
             }
             '\t' => {
-                self.emit_key_tap(KeyRef::named("TAB"), false);
+                if let Some(kind) = self.key_run {
+                    self.record_run_key(KeyRef::named("TAB"), (p, p + 1), kind)?;
+                } else {
+                    self.emit_key_tap(KeyRef::named("TAB"), false);
+                }
                 self.pos += 1;
             }
             c if c.is_ascii() => match ascii_char_to_stroke(c) {
                 Some(stroke) => {
-                    self.emit_key_tap(stroke.key, stroke.shift);
+                    if let Some(kind) = self.key_run {
+                        self.record_run_key(stroke.key, (p, p + 1), kind)?;
+                    } else {
+                        self.emit_key_tap(stroke.key, stroke.shift);
+                    }
                     self.pos += 1;
                 }
                 None => {
@@ -375,6 +516,12 @@ impl<'a> TagParser<'a> {
                 let end = self.text[p..]
                     .find(|c: char| c.is_ascii())
                     .map_or(self.text.len(), |rel| p + rel);
+                if self.key_run.is_some() {
+                    if !self.key_run_produced {
+                        return Err(self.run_needs_key_error((p, end)));
+                    }
+                    self.end_key_run();
+                }
                 self.steps.push(IrNode::TypeText {
                     text: self.text[p..end].to_string(),
                 });
@@ -443,6 +590,88 @@ impl<'a> TagParser<'a> {
         start: usize,
         end: usize,
     ) -> Result<(), AbortReason> {
+        let is_press_release = matches!(tag_head, "PRESS" | "RELEASE");
+        let is_keyboard_key_tag = named_target_tag(tag_head).is_some()
+            || matches!(tag_head, "VKC" | "EXT" | "SC" | "SCE");
+        let is_modifier_tag = modifier_tag_to_canonical(tag_head).is_some();
+
+        // `{PRESS}` / `{RELEASE}`：不带参数，切换 run 模式；与待生效修饰键互斥。
+        if is_press_release {
+            if has_colon {
+                return Err(self.fail(
+                    codes::XMBC_BAD_PARAM,
+                    format!("{{{tag_head}}} 标签不接受参数"),
+                    start,
+                    end,
+                    "请写成不带冒号的 {PRESS} 或 {RELEASE}，后紧接要按住/松开的键盘按键（如 {PRESS}e{WAITMS:100}{RELEASE}e）",
+                ));
+            }
+            if self.key_run.is_some() {
+                if !self.key_run_produced {
+                    let (_, span) = self.key_run_tag;
+                    return Err(self.run_needs_key_error(span));
+                }
+                self.end_key_run();
+            }
+            if !self.pending_modifiers.is_empty() {
+                let pending_names: Vec<&str> = MODIFIER_PRESS_ORDER
+                    .iter()
+                    .copied()
+                    .filter(|m| self.pending_modifiers.contains(m))
+                    .collect();
+                return Err(self.fail(
+                    codes::XMBC_BAD_PARAM,
+                    format!(
+                        "出现 {{{tag_head}}} 时仍有未消费的待生效修饰键（{}），不支持把修饰键与 {{PRESS}}/{{RELEASE}} 混用",
+                        pending_names.join("、")
+                    ),
+                    start,
+                    end,
+                    "请先让修饰键作用于下一个按键（如 {CTRL}C），或添加 {CLEAR} 清除修饰状态后再使用 {PRESS}/{RELEASE}；不支持 {CTRL}{PRESS} 这类按住修饰键的写法",
+                ));
+            }
+            let kind = if tag_head == "PRESS" {
+                self.key_run_tag = ("{PRESS}", (start, end));
+                KeyRunKind::Press
+            } else {
+                self.key_run_tag = ("{RELEASE}", (start, end));
+                KeyRunKind::Release
+            };
+            self.key_run = Some(kind);
+            self.key_run_produced = false;
+            return Ok(());
+        }
+
+        // run 模式中遇到非键盘按键标签：已产出按键则先结束 run 再按原规则处理；否则报错。
+        if self.key_run.is_some() && !is_keyboard_key_tag {
+            if !self.key_run_produced {
+                if is_modifier_tag {
+                    return Err(self.fail(
+                        codes::XMBC_BAD_PARAM,
+                        format!(
+                            "不支持在 {{PRESS}}/{{RELEASE}} 后直接按修饰键标签 {{{tag_head}}}（不猜测修饰键按住语义）"
+                        ),
+                        start,
+                        end,
+                        "请改用 {CTRL}x 组合、{CLEAR} 清除修饰状态，或直接对普通字母/按键标签使用 {PRESS}/{RELEASE}（如 {PRESS}e...{RELEASE}e）",
+                    ));
+                }
+                if mouse_tag_action(tag_head).is_some() {
+                    return Err(self.fail(
+                        codes::XMBC_BAD_PARAM,
+                        format!(
+                            "{{PRESS}}/{{RELEASE}} 后必须紧跟至少一个键盘按键，鼠标标签 {{{inner}}} 不能用于 PRESS/RELEASE"
+                        ),
+                        start,
+                        end,
+                        "鼠标按住/松开请改用 {LMBD}/{LMBU}、{RMBD}/{RMBU}、{MMBD}/{MMBU}、{MB4D}/{MB4U}、{MB5D}/{MB5U} 等标签；{PRESS}/{RELEASE} 仅作用于键盘按键",
+                    ));
+                }
+                return Err(self.run_needs_key_error((start, end)));
+            }
+            self.end_key_run();
+        }
+
         // 规则 5：特殊错误码标签优先于普通参数校验匹配。
         match tag_head {
             "RUN" => {
@@ -452,15 +681,6 @@ impl<'a> TagParser<'a> {
                     start,
                     end,
                     "请删除 {RUN:...} 标签；如需操作其他软件，请手动启动目标程序后再执行宏",
-                ));
-            }
-            "PRESS" | "RELEASE" => {
-                return Err(self.fail(
-                    codes::XMBC_UNVERIFIED_TAG,
-                    "官方 2.20.5 字符串已确认存在 {PRESS}/{RELEASE}，但因作用域动态语义未做官方真机行为测试，MVP 保守拒绝",
-                    start,
-                    end,
-                    "请改用鼠标按下/松开标签（如 {LMBD}、{LMBU}）或单击标签（如 {LMB}）表达",
                 ));
             }
             "CB" => {
@@ -540,7 +760,7 @@ impl<'a> TagParser<'a> {
                     "请直接写不带冒号的按键标签；如需指定保持时间请前置 {HOLDMS:毫秒}",
                 ));
             }
-            self.emit_key_tap(KeyRef::named(name), false);
+            self.emit_key_target(KeyRef::named(name), (start, end))?;
             return Ok(());
         }
 
@@ -570,7 +790,7 @@ impl<'a> TagParser<'a> {
                     "请填写范围内十进制整数（不要带单位、字母或小数点），如 {VKC:65}、{SC:30}、{SCE:29}",
                 ));
             };
-            self.emit_key_tap(key, false);
+            self.emit_key_target(key, (start, end))?;
             return Ok(());
         }
 
@@ -839,6 +1059,10 @@ impl XmbcAdapter {
             alias_mb5_used: false,
             chars_since_cancel_check: 0,
             cancel_hook,
+            key_run: None,
+            key_run_produced: false,
+            key_run_tag: ("{PRESS}", (0, 0)),
+            pressed_keys: Vec::new(),
         };
 
         match parser.run() {

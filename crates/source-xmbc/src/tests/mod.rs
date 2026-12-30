@@ -11,6 +11,7 @@ mod export_tests;
 mod fixture_tests;
 mod fuzz_tests;
 mod param_tests;
+mod press_release_tests;
 mod roundtrip_tests;
 mod tag_tests;
 mod text_tests;
