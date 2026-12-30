@@ -16,6 +16,7 @@ use crate::config::HotkeyLookupKey;
 use crate::config::{AppSettings, Binding, PlaybackMode, TriggerSpec};
 use crate::diagnostic::Diagnostic;
 use crate::error_codes as codes;
+use crate::input::InputAction;
 use crate::ir::{CompiledProgram, KeyRef};
 use crate::keys::PhysicalMouseButton;
 
@@ -167,6 +168,9 @@ pub struct RuntimeRoute {
     pub program: Option<Arc<CompiledProgram>>,
     pub on_press_program: Option<Arc<CompiledProgram>>,
     pub on_release_program: Option<Arc<CompiledProgram>>,
+    /// 非 `None` 表示该绑定引用的是 `executionMode = "luaRuntime"` 的沙箱运行时宏；
+    /// 引擎不生成静态 IR 任务，只向宿主派发 `EngineNotification::RuntimeEvent`。
+    pub runtime_macro_id: Option<String>,
 }
 
 impl RuntimeRoute {
@@ -202,6 +206,29 @@ impl RuntimeRoutingTable {
         triggers_enabled: bool,
         ignore_third_party: bool,
     ) -> (Self, Vec<Diagnostic>) {
+        Self::from_profile_with_runtime(
+            profile,
+            compiled,
+            macro_names,
+            &HashSet::new(),
+            generation,
+            triggers_enabled,
+            ignore_third_party,
+        )
+    }
+
+    /// 与 `from_profile` 相同，但额外识别 `runtime_macro_ids` 中的沙箱运行时宏：
+    /// 这些绑定不进入静态 IR 编译表，路由项标记 `runtime_macro_id` 供引擎转发运行时事件。
+    #[allow(clippy::too_many_arguments)]
+    pub fn from_profile_with_runtime(
+        profile: &crate::config::Profile,
+        compiled: &HashMap<String, Arc<CompiledProgram>>,
+        macro_names: &HashMap<String, String>,
+        runtime_macro_ids: &HashSet<String>,
+        generation: u64,
+        triggers_enabled: bool,
+        ignore_third_party: bool,
+    ) -> (Self, Vec<Diagnostic>) {
         let mut table = Self {
             profile_id: profile.id.clone(),
             profile_name: profile.name.clone(),
@@ -217,7 +244,7 @@ impl RuntimeRoutingTable {
             let req_ids = binding.required_macro_ids();
             let missing: Vec<&&str> = req_ids
                 .iter()
-                .filter(|id| !compiled.contains_key(**id))
+                .filter(|id| !compiled.contains_key(**id) && !runtime_macro_ids.contains(**id))
                 .collect();
             if !missing.is_empty() {
                 warnings.push(
@@ -232,6 +259,26 @@ impl RuntimeRoutingTable {
                 );
                 continue;
             }
+
+            let runtime_macro_id = binding
+                .macro_id
+                .as_ref()
+                .filter(|id| runtime_macro_ids.contains(*id))
+                .cloned()
+                .or_else(|| {
+                    binding
+                        .on_press_macro_id
+                        .as_ref()
+                        .filter(|id| runtime_macro_ids.contains(*id))
+                        .cloned()
+                })
+                .or_else(|| {
+                    binding
+                        .on_release_macro_id
+                        .as_ref()
+                        .filter(|id| runtime_macro_ids.contains(*id))
+                        .cloned()
+                });
 
             let main_program = binding
                 .macro_id
@@ -257,9 +304,22 @@ impl RuntimeRoutingTable {
             let route = RuntimeRoute {
                 binding: binding.clone(),
                 macro_name: main_name,
-                program: main_program,
-                on_press_program,
-                on_release_program,
+                program: if runtime_macro_id.is_some() {
+                    None
+                } else {
+                    main_program
+                },
+                on_press_program: if runtime_macro_id.is_some() {
+                    None
+                } else {
+                    on_press_program
+                },
+                on_release_program: if runtime_macro_id.is_some() {
+                    None
+                } else {
+                    on_release_program
+                },
+                runtime_macro_id,
             };
 
             match &binding.trigger {
@@ -393,6 +453,22 @@ pub enum EngineControlCommand {
         program: Arc<CompiledProgram>,
         session_id: String,
     },
+    /// 沙箱运行时会话开始（阶段 0，ADR 0009）：引擎登记一个托管输入账本的运行时任务。
+    StartRuntimeSession {
+        session_id: String,
+        macro_id: String,
+        macro_name: String,
+    },
+    /// 沙箱运行时向引擎提交一批输入动作：按会话账本记账、走令牌桶限流并发送到 `InputSink`。
+    RuntimeSessionActions {
+        session_id: String,
+        actions: Vec<InputAction>,
+    },
+    /// 沙箱运行时会话结束：引擎移除任务、逆序释放账本剩余输入并发出运行汇总。
+    EndRuntimeSession {
+        session_id: String,
+        outcome: RunOutcome,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -458,6 +534,12 @@ pub enum EngineNotification {
         name: String,
         generation: u64,
         source: ProfileSwitchSource,
+    },
+    /// 沙箱运行时宏的触发事件（阶段 0）：由宿主派发到对应运行时脚本实例的 `OnEvent`。
+    RuntimeEvent {
+        macro_id: String,
+        event: String,
+        arg: i64,
     },
 }
 

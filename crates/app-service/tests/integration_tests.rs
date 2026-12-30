@@ -1,4 +1,4 @@
-//! 阶段 2 `app-service` 集成测试：注入 `MockInputSink` 与临时数据目录，
+﻿//! 阶段 2 `app-service` 集成测试：注入 `MockInputSink` 与临时数据目录，
 //! 不安装真实全局钩子、不执行真实 `SendInput`、不弹 UAC，验证命令主路径、桥接唤醒、路由同步与安全事务。
 
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -104,6 +104,7 @@ fn start_harness(dir: tempfile::TempDir) -> Harness {
         shell_hooks: Arc::new(app_service::NoopShellHooks),
         main_window_foreground_check: Arc::new(move || fg_clone.load(Ordering::SeqCst)),
         ui_access_override: None,
+        runtime_test_options: None,
     })
     .expect("start app-service with mock sink");
     Harness {
@@ -1764,6 +1765,7 @@ fn engine_status_snapshot_passes_through_ui_access_flag() {
         shell_hooks: Arc::new(app_service::NoopShellHooks),
         main_window_foreground_check: Arc::new(|| true),
         ui_access_override: Some(true),
+        runtime_test_options: None,
     })
     .unwrap();
     assert!(service.get_engine_status().unwrap().ui_access);
@@ -2103,6 +2105,7 @@ fn logs_never_contain_type_text_plaintext_and_batch_events_flow() {
         shell_hooks: Arc::new(app_service::NoopShellHooks),
         main_window_foreground_check: Arc::new(|| true),
         ui_access_override: None,
+        runtime_test_options: None,
     })
     .unwrap();
     let secret = "机密密码敏感字符测试";

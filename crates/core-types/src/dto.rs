@@ -131,6 +131,8 @@ pub struct MacroSummaryDto {
     pub trigger_hint: Option<TriggerHint>,
     pub node_count: u32,
     pub reference_count: u32,
+    #[serde(default)]
+    pub execution_mode: crate::config::ExecutionMode,
 }
 
 impl MacroSummaryDto {
@@ -146,6 +148,7 @@ impl MacroSummaryDto {
             trigger_hint: m.trigger_hint.clone(),
             node_count: count_ir_nodes(&m.program),
             reference_count,
+            execution_mode: m.execution_mode,
         }
     }
 }
@@ -168,6 +171,8 @@ pub struct MacroDetailDto {
     pub reference_count: u32,
     pub referencing_profile_names: Vec<String>,
     pub node_count: u32,
+    #[serde(default)]
+    pub execution_mode: crate::config::ExecutionMode,
 }
 
 impl MacroDetailDto {
@@ -201,6 +206,7 @@ impl MacroDetailDto {
             reference_count: refs.len() as u32,
             referencing_profile_names: names.into_iter().collect(),
             node_count: count_ir_nodes(&m.program),
+            execution_mode: m.execution_mode,
         }
     }
 }
@@ -566,6 +572,7 @@ mod tests {
                 hold_ms: None,
             }]),
             source_text: Some("{CTRL}C".into()),
+            execution_mode: crate::config::ExecutionMode::StaticIr,
         };
 
         let mut b = Binding::new(

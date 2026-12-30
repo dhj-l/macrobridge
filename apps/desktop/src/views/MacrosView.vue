@@ -59,6 +59,10 @@ const importBundleOpen = ref(false);
 const renameName = ref("");
 const mutating = ref(false);
 
+const isRuntimeMacro = computed(
+  () => (macroDetail.value?.executionMode ?? "staticIr") === "luaRuntime",
+);
+
 const sourceFilterOptions = [
   { label: "全部来源", value: "all" },
   { label: "XMBC", value: "xmbc" },
@@ -324,12 +328,24 @@ async function doDeleteMacro(unbindReferences: boolean) {
           >
             <div class="row-between">
               <strong style="font-size: 13px; word-break: break-all">{{ m.name }}</strong>
-              <NTag size="tiny" :type="macroTypeTagType(m.sourceKind)" :bordered="false">
-                {{ sourceKindLabel(m.sourceKind) }}
-              </NTag>
+              <div class="tag-row" style="gap: 4px; flex-shrink: 0">
+                <NTag
+                  v-if="m.executionMode === 'luaRuntime'"
+                  size="tiny"
+                  type="warning"
+                  :bordered="false"
+                >
+                  沙箱运行时
+                </NTag>
+                <NTag size="tiny" :type="macroTypeTagType(m.sourceKind)" :bordered="false">
+                  {{ sourceKindLabel(m.sourceKind) }}
+                </NTag>
+              </div>
             </div>
             <div class="muted small-text" style="margin-top: 4px">
-              {{ m.nodeCount }} 节点 · 被引用 {{ m.referenceCount }} 次 · r{{ m.revision }}
+              <template v-if="m.executionMode === 'luaRuntime'">Lua 5.1 运行时脚本（按事件执行）</template>
+              <template v-else>{{ m.nodeCount }} 节点</template>
+              · 被引用 {{ m.referenceCount }} 次 · r{{ m.revision }}
             </div>
           </div>
         </div>
@@ -357,6 +373,9 @@ async function doDeleteMacro(unbindReferences: boolean) {
           <div class="panel-header" style="margin-bottom: 8px">
             <div class="tag-row">
               <h2 class="panel-title" style="font-size: 18px">{{ macroDetail.name }}</h2>
+              <NTag v-if="isRuntimeMacro" size="small" type="warning">
+                G HUB Lua 运行时脚本（沙箱）
+              </NTag>
               <NTag size="small" type="info">revision {{ macroDetail.revision }}</NTag>
               <NTooltip>
                 <template #trigger>
@@ -386,7 +405,10 @@ async function doDeleteMacro(unbindReferences: boolean) {
           <div class="form-row" style="margin-bottom: 10px">
             <NInput v-model:value="renameName" size="small" style="width: 280px" placeholder="宏名称（≤128 字符）" />
             <NButton size="small" secondary :loading="mutating" @click="renameCurrentMacro">重命名</NButton>
-            <span class="muted small-text">IR 版本 v{{ macroDetail.irVersion }} · 节点数 {{ macroDetail.nodeCount }}</span>
+            <span class="muted small-text">
+              <template v-if="isRuntimeMacro">Lua 5.1 沙箱运行时（按事件动态执行，不转换为静态 IR）</template>
+              <template v-else>IR 版本 v{{ macroDetail.irVersion }} · 节点数 {{ macroDetail.nodeCount }}</template>
+            </span>
           </div>
         </template>
 
@@ -408,8 +430,17 @@ async function doDeleteMacro(unbindReferences: boolean) {
           </NTabPane>
 
           <NTabPane name="steps" tab="Tab B · 步骤编辑" display-directive="show:lazy">
+            <NAlert
+              v-if="isRuntimeMacro"
+              type="info"
+              title="沙箱运行时脚本不支持静态步骤编辑"
+              :bordered="false"
+            >
+              该宏为 G HUB Lua 运行时脚本（Lua 5.1 隔离沙箱），按 OnEvent 事件动态执行，不转换为静态 IR。
+              请在「方案配置」中绑定触发键（如 X1/X2）后真机触发验证；脚本 OutputLogMessage 输出会显示在「运行监控」。
+            </NAlert>
             <MacroStepsTab
-              v-if="mode === 'detail' && macroDetail"
+              v-else-if="mode === 'detail' && macroDetail"
               :key="'steps-' + macroDetail.id"
               :macro="macroDetail"
               :locate-path="locateNodePath"
@@ -425,8 +456,17 @@ async function doDeleteMacro(unbindReferences: boolean) {
           </NTabPane>
 
           <NTabPane name="xmbc" tab="Tab C · XMBC 预览与导出" display-directive="show:lazy">
+            <NAlert
+              v-if="isRuntimeMacro"
+              type="info"
+              title="沙箱运行时脚本不支持 XMBC 导出"
+              :bordered="false"
+            >
+              该宏按事件动态执行（含状态机/动态循环等），不是固定线性指令，无法无损导出为 XMBC 文本；
+              尝试导出会返回明确的不可用说明。
+            </NAlert>
             <MacroXmbcTab
-              v-if="mode === 'detail' && macroDetail"
+              v-else-if="mode === 'detail' && macroDetail"
               :key="'xmbc-' + macroDetail.id"
               :macro="macroDetail"
               :has-draft-changes="draftDirty"
@@ -437,8 +477,17 @@ async function doDeleteMacro(unbindReferences: boolean) {
           </NTabPane>
 
           <NTabPane name="test" tab="Tab D · 测试与运行记录" display-directive="show:lazy">
+            <NAlert
+              v-if="isRuntimeMacro"
+              type="info"
+              title="运行时脚本请通过绑定触发键在目标窗口真机验证"
+              :bordered="false"
+            >
+              沙箱运行时脚本依赖真实物理按键状态与 OnEvent 事件流，无法静态 DryRun 推演，也不支持真实测试倒计时；
+              请在「方案配置」绑定 X1/X2 等触发键后，开启总开关在目标窗口直接触发验证。
+            </NAlert>
             <MacroTestTab
-              v-if="mode === 'detail' && macroDetail"
+              v-else-if="mode === 'detail' && macroDetail"
               :key="'test-' + macroDetail.id"
               :macro="macroDetail"
             />

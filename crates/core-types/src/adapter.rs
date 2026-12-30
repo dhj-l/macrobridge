@@ -378,6 +378,9 @@ pub struct ParsedMacroCandidate {
     pub diagnostics: Vec<Diagnostic>,
     #[serde(default)]
     pub downgrade_notes: Vec<String>,
+    /// 候选执行模式（阶段 0 新增，缺省 `staticIr` 保证旧 JSON 兼容）。
+    #[serde(default)]
+    pub execution_mode: crate::config::ExecutionMode,
 }
 
 impl ParsedMacroCandidate {
@@ -402,6 +405,7 @@ impl ParsedMacroCandidate {
             xmbc_preview,
             diagnostics: Vec::new(),
             downgrade_notes: Vec::new(),
+            execution_mode: crate::config::ExecutionMode::StaticIr,
         }
     }
 

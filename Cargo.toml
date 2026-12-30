@@ -4,6 +4,7 @@ members = [
     "crates/core-types",
     "crates/source-xmbc",
     "crates/source-ghub-lua",
+    "crates/ghub-lua-runtime",
     "crates/engine",
     "crates/win-platform",
     "crates/profile-store",
@@ -27,6 +28,8 @@ schemars = { version = "1.2.3", default-features = false, features = ["derive", 
 sha2 = "0.11.3"
 encoding_rs = "0.8.44"
 full_moon = { version = "3.2.0", default-features = false }
+# 阶段 0 新增：G HUB Lua 沙箱运行时（Lua 5.1 语义，vendored 编译内置 Lua C 源码，不启用 send/async 等额外特性）。
+mlua = { version = "0.11", default-features = false, features = ["lua51", "vendored"] }
 arc-swap = "1.9.5"
 crossbeam-channel = "0.5.17"
 windows = { version = "0.101.0", features = [

@@ -27,8 +27,12 @@ const MAX_TICK_HEAP_POPS: usize = 100_000;
 enum Phase {
     Once,
     Repeating,
-    PairPressed { press_running: bool },
+    PairPressed {
+        press_running: bool,
+    },
     PairReleasing,
+    /// 沙箱运行时会话（阶段 0，ADR 0009）：不调度 IR 帧，仅托管输入账本并接收动作批次。
+    Runtime,
 }
 
 struct Task {
@@ -600,6 +604,7 @@ impl EngineCore {
                             false,
                         )
                     }
+                    Phase::Runtime => (SliceCompletion::PairPressIdle, false),
                 },
                 StepPause::YieldNow | StepPause::SliceBudget | StepPause::None => {
                     (SliceCompletion::Scheduled { deadline: now }, false)
@@ -814,12 +819,174 @@ impl EngineCore {
         count
     }
 
+    /// 鼠标物理键 -> G HUB 事件 arg 编号（1 左 / 2 右 / 3 中 / 4 X1 / 5 X2，与动作函数编号不同）。
+    fn ghub_event_arg_for_button(button: PhysicalMouseButton) -> i64 {
+        match button {
+            PhysicalMouseButton::Left => 1,
+            PhysicalMouseButton::Right => 2,
+            PhysicalMouseButton::Middle => 3,
+            PhysicalMouseButton::X1 => 4,
+            PhysicalMouseButton::X2 => 5,
+        }
+    }
+
+    /// 若命中的路由是沙箱运行时宏，则转发触发事件给宿主并返回 true（不生成静态 IR 任务）。
+    fn forward_runtime_event_if_any(
+        &mut self,
+        event: &HookEvent,
+        out: &mut Vec<EngineNotification>,
+    ) -> bool {
+        let Some(route) = self.lookup_route(event) else {
+            return false;
+        };
+        let Some(macro_id) = route.runtime_macro_id.clone() else {
+            return false;
+        };
+        let (name, arg) = match event.kind {
+            HookEventKind::MouseDown => match event.mouse_button_from_code() {
+                Some(b) => ("MOUSE_BUTTON_PRESSED", Self::ghub_event_arg_for_button(b)),
+                None => return false,
+            },
+            HookEventKind::MouseUp => match event.mouse_button_from_code() {
+                Some(b) => ("MOUSE_BUTTON_RELEASED", Self::ghub_event_arg_for_button(b)),
+                None => return false,
+            },
+            HookEventKind::KeyDown => ("KEY_PRESSED", i64::from(event.code)),
+            HookEventKind::KeyUp => ("KEY_RELEASED", i64::from(event.code)),
+            HookEventKind::Wheel => return false,
+        };
+        if event.is_press() {
+            self.today_trigger_count = self.today_trigger_count.saturating_add(1);
+        }
+        out.push(EngineNotification::RuntimeEvent {
+            macro_id,
+            event: name.to_string(),
+            arg,
+        });
+        if event.is_press() {
+            self.push_dirty(out);
+        }
+        true
+    }
+
+    fn spawn_runtime_session(
+        &mut self,
+        session_id: String,
+        macro_id: String,
+        macro_name: String,
+        out: &mut Vec<EngineNotification>,
+    ) {
+        if self
+            .tasks
+            .values()
+            .any(|t| t.phase == Phase::Runtime && t.task_id == session_id)
+        {
+            return;
+        }
+        if !self.concurrency_available(out) {
+            return;
+        }
+        let now = self.clock.now_micros();
+        let handle = self.allocate_handle();
+        let task = Task {
+            handle,
+            task_id: session_id,
+            macro_id: Some(macro_id),
+            macro_name,
+            profile_id: self.routing.profile_id.clone(),
+            profile_name: self.routing.profile_name.clone(),
+            trigger: None,
+            mode: PlaybackMode::OnPress,
+            is_live_test: false,
+            generation: self.profile_generation,
+            started_at_micros: now,
+            round_start_micros: now,
+            round_count: 0,
+            step_count: 0,
+            program: None,
+            release_program: None,
+            frames: Vec::new(),
+            ledger: Ledger::default(),
+            phase: Phase::Runtime,
+            repeat_interval_ms: 10,
+            interval_includes_body_delay: true,
+            next_wake: None,
+            epoch: 0,
+        };
+        self.tasks.insert(handle, task);
+        self.push_dirty(out);
+    }
+
+    fn apply_runtime_actions(
+        &mut self,
+        session_id: &str,
+        actions: Vec<InputAction>,
+        out: &mut Vec<EngineNotification>,
+    ) {
+        let Some(handle) = self
+            .tasks
+            .iter()
+            .find(|(_, t)| t.phase == Phase::Runtime && t.task_id == session_id)
+            .map(|(h, _)| *h)
+        else {
+            // 会话已被取消/切换方案/急停：静默丢弃迟到动作。
+            return;
+        };
+        if actions.is_empty() {
+            return;
+        }
+        let now = self.clock.now_micros();
+        self.refill_tokens(now);
+        let cost: f64 = actions
+            .iter()
+            .map(|a| f64::from(a.rate_limit_tokens()))
+            .sum();
+        if self.tokens < cost {
+            self.trip_rate_limit(out);
+            return;
+        }
+        let mut work_ledger = match self.tasks.get(&handle) {
+            Some(t) => t.ledger.clone(),
+            None => return,
+        };
+        for action in &actions {
+            match action {
+                InputAction::KeyDown { key } => {
+                    work_ledger.press_key(key);
+                }
+                InputAction::KeyUp { key } => {
+                    work_ledger.release_key(key);
+                }
+                InputAction::MouseDown { button } => {
+                    work_ledger.press_mouse(*button);
+                }
+                InputAction::MouseUp { button } => {
+                    work_ledger.release_mouse(*button);
+                }
+                _ => {}
+            }
+        }
+        if let Err(err) = self.sink.send_batch(&actions, self.send_meta()) {
+            self.on_task_batch_failed(handle, &actions, err, out);
+            return;
+        }
+        self.tokens = (self.tokens - cost).max(0.0);
+        if let Some(task) = self.tasks.get_mut(&handle) {
+            task.ledger = work_ledger;
+            task.step_count = task.step_count.saturating_add(actions.len() as u64);
+        }
+    }
+
     fn handle_trigger_press(
         &mut self,
         event: &HookEvent,
         trigger_key: PhysicalTriggerKey,
         out: &mut Vec<EngineNotification>,
     ) {
+        // 沙箱运行时宏：仅转发事件给宿主，绝不生成静态 IR 任务（也不当作空宏重复执行）。
+        if self.forward_runtime_event_if_any(event, out) {
+            return;
+        }
         let Some(route) = self.lookup_route(event) else {
             return;
         };
@@ -1241,6 +1408,7 @@ impl EngineCore {
 fn task_should_schedule_initial(phase: &Phase, frames: &[Frame]) -> bool {
     match phase {
         Phase::PairPressed { press_running } => *press_running && !frames.is_empty(),
+        Phase::Runtime => false,
         _ => true,
     }
 }
@@ -1310,6 +1478,7 @@ impl MacroEngine for EngineCore {
                     // 第三方注入过滤对称性：忽略第三方注入触发时，其假松开不得打断物理按住的 holdRepeat/成对宏。
                     return;
                 }
+                self.forward_runtime_event_if_any(event, out);
                 self.handle_hold_release_for_trigger(&ptk, out);
                 self.start_pair_release_for_trigger(&ptk, out);
             }
@@ -1355,6 +1524,7 @@ impl MacroEngine for EngineCore {
                     // 第三方注入过滤对称性：忽略第三方注入触发时，其假松开不得打断物理按住的 holdRepeat/成对宏。
                     return;
                 }
+                self.forward_runtime_event_if_any(event, out);
                 self.handle_hold_release_for_trigger(&ptk, out);
                 self.start_pair_release_for_trigger(&ptk, out);
             }
@@ -1398,6 +1568,33 @@ impl MacroEngine for EngineCore {
                 session_id,
             } => {
                 self.run_macro_once(macro_id, macro_name, program, session_id, out);
+            }
+            EngineControlCommand::StartRuntimeSession {
+                session_id,
+                macro_id,
+                macro_name,
+            } => {
+                self.spawn_runtime_session(session_id, macro_id, macro_name, out);
+            }
+            EngineControlCommand::RuntimeSessionActions {
+                session_id,
+                actions,
+            } => {
+                self.apply_runtime_actions(&session_id, actions, out);
+            }
+            EngineControlCommand::EndRuntimeSession {
+                session_id,
+                outcome,
+            } => {
+                let n = self.cancel_matching_tasks(
+                    |t| t.phase == Phase::Runtime && t.task_id == session_id,
+                    outcome,
+                    Vec::new(),
+                    out,
+                );
+                if n > 0 {
+                    self.push_dirty(out);
+                }
             }
         }
     }

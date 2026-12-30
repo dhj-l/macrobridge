@@ -42,9 +42,9 @@ pub use cancel::{
     CancellationRegistry,
 };
 pub use config::{
-    unique_name, AppConfig, AppSettings, Binding, DanglingReference, HotkeyCombo, HotkeyLookupKey,
-    HotkeySettings, MacroDefaults, MacroDefinition, MacroReference, OriginMetadata, PlaybackMode,
-    PrecisionMode, Profile, RetriggerPolicy, TriggerSpec,
+    unique_name, AppConfig, AppSettings, Binding, DanglingReference, ExecutionMode, HotkeyCombo,
+    HotkeyLookupKey, HotkeySettings, MacroDefaults, MacroDefinition, MacroReference,
+    OriginMetadata, PlaybackMode, PrecisionMode, Profile, RetriggerPolicy, TriggerSpec,
 };
 pub use diagnostic::{
     build_source_excerpt, compute_span, Diagnostic, Severity, SourceSpan, SuggestedFix,

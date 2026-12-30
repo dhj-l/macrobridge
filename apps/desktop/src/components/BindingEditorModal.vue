@@ -88,7 +88,15 @@ let confirmedPrimaryButton = false;
 
 const macroOptions = computed(() =>
   engineStore.macros.map((m) => ({
-    label: `${m.name}（${m.sourceKind === "xmbc" ? "XMBC" : m.sourceKind === "ghubLua" ? "Lua" : "手动"}）`,
+    label: `${m.name}（${
+      m.executionMode === "luaRuntime"
+        ? "Lua 沙箱运行时"
+        : m.sourceKind === "xmbc"
+          ? "XMBC"
+          : m.sourceKind === "ghubLua"
+            ? "Lua"
+            : "手动"
+    }）`,
     value: m.id,
   })),
 );

@@ -525,6 +525,9 @@ function toggleIgnorePeripheral(v: boolean) {
           <h3 class="panel-title">来源元数据（OriginMetadata）</h3>
           <div class="tag-row">
             <NTag size="small" type="info">{{ sourceKindLabel(macro.origin.sourceKind) }}</NTag>
+            <NTag v-if="macro.executionMode === 'luaRuntime'" size="small" type="warning">
+              G HUB Lua 运行时脚本（沙箱）
+            </NTag>
             <NTag size="small">revision {{ macro.revision }}</NTag>
           </div>
         </div>
@@ -561,7 +564,18 @@ function toggleIgnorePeripheral(v: boolean) {
         <pre class="excerpt-pre" style="max-height: 240px; background: #f8fafc">{{ macro.sourceText || "（该宏无保存的原始源码文本，可通过下方重新编译生成）" }}</pre>
       </div>
 
-      <div class="field-block" style="margin-bottom: 0">
+      <NAlert
+        v-if="macro.executionMode === 'luaRuntime'"
+        type="warning"
+        title="G HUB Lua 运行时脚本（沙箱）"
+        :bordered="false"
+      >
+        该宏在隔离的 Lua 5.1 沙箱中按 OnEvent 事件动态执行（支持表/状态机/动态循环等复杂脚本），
+        不转换为静态 IR，因此不支持步骤编辑、XMBC 导出与静态 DryRun/真实测试倒计时。
+        请在「方案配置」中绑定触发键（如 X1/X2）后真机触发验证；脚本 OutputLogMessage 输出会显示在「运行监控」日志。
+      </NAlert>
+
+      <div v-if="macro.executionMode !== 'luaRuntime'" class="field-block" style="margin-bottom: 0">
         <div class="field-label">从 XMBC 文本重新编译</div>
         <RecompileXmbcBox
           :macro-id="macro.id"
@@ -803,8 +817,20 @@ function toggleIgnorePeripheral(v: boolean) {
             </span>
           </div>
 
+          <!-- 运行时脚本候选说明（不显示假步骤预览/XMBC 预览） -->
+          <NAlert
+            v-if="c.executionMode === 'luaRuntime'"
+            type="warning"
+            title="G HUB Lua 运行时脚本（沙箱）"
+            :bordered="false"
+            style="margin-top: 10px"
+          >
+            该脚本含表/状态机/动态循环等复杂结构，导入后在隔离 Lua 5.1 沙箱中按事件真实运行（不转换为静态 IR）；
+            不支持步骤编辑与 XMBC 导出。源码原文会完整保存到宏的 sourceText，可在宏详情查看。
+          </NAlert>
+
           <!-- 预览步骤 -->
-          <div style="margin-top: 10px">
+          <div v-else style="margin-top: 10px">
             <div class="small-text muted" style="margin-bottom: 4px">
               步骤预览（XMBC 可导出：
               <span :class="c.xmbcPreview.exportable ? 'text-success' : 'text-warning'">

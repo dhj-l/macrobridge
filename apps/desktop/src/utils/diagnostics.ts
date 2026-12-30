@@ -18,6 +18,9 @@ export function candidateCompatibility(candidate: ParsedMacroCandidate): {
   tagType: "error" | "warning" | "success";
 } {
   if (candidateHasError(candidate)) return { label: "编译未通过", tagType: "error" };
+  if (candidate.executionMode === "luaRuntime") {
+    return { label: "G HUB Lua 运行时脚本（沙箱）", tagType: "warning" };
+  }
   if (candidate.diagnostics.some((d) => d.severity === "warning")) {
     return { label: "含警告", tagType: "warning" };
   }

@@ -584,6 +584,16 @@ impl AppSettings {
     }
 }
 
+/// 宏执行模式（ADR 0009）：默认 `staticIr`（旧配置/旧 JSON 缺省值），`luaRuntime` 为沙箱运行时脚本。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize, JsonSchema)]
+pub enum ExecutionMode {
+    #[default]
+    #[serde(rename = "staticIr")]
+    StaticIr,
+    #[serde(rename = "luaRuntime")]
+    LuaRuntime,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct MacroDefaults {
@@ -632,9 +642,16 @@ pub struct MacroDefinition {
     pub program: IrProgram,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source_text: Option<String>,
+    /// 执行模式（阶段 0 新增，缺省 `staticIr` 保证旧配置与旧 JSON 兼容）。
+    #[serde(default)]
+    pub execution_mode: ExecutionMode,
 }
 
 impl MacroDefinition {
+    pub fn is_lua_runtime(&self) -> bool {
+        self.execution_mode == ExecutionMode::LuaRuntime
+    }
+
     pub fn validate(&self, check_program: bool) -> Vec<Diagnostic> {
         let mut out = Vec::new();
         if self.id.trim().is_empty() {
@@ -654,6 +671,42 @@ impl MacroDefinition {
                 codes::CONFIG_SCHEMA_INVALID,
                 format!("宏 {} 的 irVersion={} 不受支持", self.id, self.ir_version),
             ));
+        }
+        if self.is_lua_runtime() {
+            // 沙箱运行时宏：原文必须存在且不超限；program 仅作空 sequence 占位，禁止静态步骤。
+            match self.source_text.as_deref() {
+                Some(src) if !src.trim().is_empty() => {
+                    if src.len() > crate::MAX_SOURCE_BYTES {
+                        out.push(Diagnostic::error(
+                            codes::CONFIG_SCHEMA_INVALID,
+                            format!(
+                                "运行时宏 {} 的脚本原文字节数 {} 超过上限 {}",
+                                self.id,
+                                src.len(),
+                                crate::MAX_SOURCE_BYTES
+                            ),
+                        ));
+                    }
+                }
+                _ => out.push(Diagnostic::error(
+                    codes::CONFIG_SCHEMA_INVALID,
+                    format!("运行时宏 {} 必须保留非空脚本原文 sourceText", self.id),
+                )),
+            }
+            let program_empty = matches!(
+                &self.program.root,
+                crate::ir::IrNode::Sequence { steps } if steps.is_empty()
+            );
+            if !program_empty {
+                out.push(Diagnostic::error(
+                    codes::CONFIG_SCHEMA_INVALID,
+                    format!(
+                        "运行时宏 {} 的 program 必须为空 sequence 占位（不得混入静态 IR）",
+                        self.id
+                    ),
+                ));
+            }
+            return out;
         }
         if check_program {
             if let Err(errs) = ProgramValidator::validate(&self.program) {
@@ -1200,6 +1253,54 @@ mod tests {
         let existing = vec!["方案".to_string(), "方案 (2)".to_string()];
         assert_eq!(unique_name(&existing, "方案", "未命名"), "方案 (3)");
         assert_eq!(unique_name(&existing, "", "未命名"), "未命名");
+    }
+
+    #[test]
+    fn execution_mode_defaults_to_static_ir_and_runtime_validation_rules() {
+        // 旧 JSON 缺少 executionMode 字段时按 staticIr 加载（向后兼容）
+        let legacy = json!({
+            "id": "m-old",
+            "name": "旧宏",
+            "notes": "",
+            "revision": 1,
+            "irVersion": 1,
+            "origin": {
+                "adapterId": "xmbc.simkeys",
+                "adapterVersion": "1.0.0",
+                "sourceKind": "xmbc",
+                "sourceHash": "a".repeat(64),
+                "importedAt": "2026-12-29T00:00:00Z"
+            },
+            "defaults": { "clickHoldMs": 10 },
+            "program": { "irVersion": 1, "root": { "type": "sequence", "steps": [] } }
+        });
+        let parsed: MacroDefinition = serde_json::from_value(legacy).unwrap();
+        assert_eq!(parsed.execution_mode, ExecutionMode::StaticIr);
+        let value = serde_json::to_value(&parsed).unwrap();
+        assert_eq!(value["executionMode"], "staticIr");
+
+        // 运行时宏：必须保留非空 sourceText 且 program 必须为空 sequence 占位
+        let mut runtime = parsed.clone();
+        runtime.execution_mode = ExecutionMode::LuaRuntime;
+        assert!(runtime
+            .validate(true)
+            .iter()
+            .any(|d| d.code == codes::CONFIG_SCHEMA_INVALID));
+        runtime.source_text = Some("function OnEvent(e, a) end".to_string());
+        assert!(
+            runtime.validate(true).is_empty(),
+            "{:?}",
+            runtime.validate(true)
+        );
+        runtime.program = IrProgram::sequence(vec![crate::ir::IrNode::DelayMs { ms: 1 }]);
+        assert!(runtime
+            .validate(true)
+            .iter()
+            .any(|d| d.code == codes::CONFIG_SCHEMA_INVALID));
+        let v = serde_json::to_value(&runtime).unwrap();
+        assert_eq!(v["executionMode"], "luaRuntime");
+        let round: MacroDefinition = serde_json::from_value(v).unwrap();
+        assert_eq!(round.execution_mode, ExecutionMode::LuaRuntime);
     }
 
     #[test]

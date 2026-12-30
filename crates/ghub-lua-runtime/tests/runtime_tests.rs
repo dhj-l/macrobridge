@@ -1,0 +1,884 @@
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use core_types::{display_key, KeyRef, MacroMouseButton};
+use ghub_lua_runtime::{
+    scan_unsupported_api_mentions, RuntimeAbort, RuntimeConfig, RuntimeEngine, RuntimeErrorKind,
+    RuntimeHost,
+};
+
+const G102_SOURCE: &str = include_str!("../../../fixtures/ghub-lua/runtime/G102_Standard_113.lua");
+
+const BIT_LEFT: u8 = 1 << 0;
+const BIT_MIDDLE: u8 = 1 << 1;
+const BIT_RIGHT: u8 = 1 << 2;
+const BIT_X1: u8 = 1 << 3;
+const BIT_X2: u8 = 1 << 4;
+
+fn bit_for(button: MacroMouseButton) -> u8 {
+    1 << button.index()
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Action {
+    PressKey(KeyRef),
+    ReleaseKey(KeyRef),
+    TapKey(KeyRef),
+    PressMouse(MacroMouseButton),
+    ReleaseMouse(MacroMouseButton),
+    TapMouse(MacroMouseButton),
+}
+
+impl Action {
+    fn label(&self) -> String {
+        match self {
+            Self::PressKey(k) => format!("PressKey({})", display_key(k)),
+            Self::ReleaseKey(k) => format!("ReleaseKey({})", display_key(k)),
+            Self::TapKey(k) => format!("TapKey({})", display_key(k)),
+            Self::PressMouse(b) => format!("PressMouse({})", b.as_str()),
+            Self::ReleaseMouse(b) => format!("ReleaseMouse({})", b.as_str()),
+            Self::TapMouse(b) => format!("TapMouse({})", b.as_str()),
+        }
+    }
+}
+
+fn held_after(actions: &[Action]) -> Vec<String> {
+    let mut keys: Vec<String> = Vec::new();
+    let mut buttons: Vec<MacroMouseButton> = Vec::new();
+    for action in actions {
+        match action {
+            Action::PressKey(k) => {
+                let l = display_key(k);
+                if !keys.contains(&l) {
+                    keys.push(l);
+                }
+            }
+            Action::ReleaseKey(k) => {
+                let l = display_key(k);
+                keys.retain(|x| x != &l);
+            }
+            Action::PressMouse(b) => {
+                if !buttons.contains(b) {
+                    buttons.push(*b);
+                }
+            }
+            Action::ReleaseMouse(b) => buttons.retain(|x| x != b),
+            Action::TapKey(_) | Action::TapMouse(_) => {}
+        }
+    }
+    let mut out: Vec<String> = keys.into_iter().map(|k| format!("key:{k}")).collect();
+    out.extend(buttons.into_iter().map(|b| format!("mouse:{}", b.as_str())));
+    out
+}
+
+#[derive(Default)]
+struct SharedLog {
+    actions: Vec<Action>,
+    explicit_sleep_ms: u64,
+    logs: Vec<String>,
+    queries: Vec<MacroMouseButton>,
+    fatal: Option<String>,
+    cancel_default: bool,
+}
+
+struct SharedHost {
+    state: Arc<Mutex<SharedLog>>,
+    now_ms: u64,
+    pressed_mask: Arc<AtomicU8>,
+    cancel: Arc<AtomicBool>,
+    cancel_after: Option<Instant>,
+    on_sleep: Option<Box<dyn FnMut(u64)>>,
+}
+
+impl SharedHost {
+    fn new(pressed_mask: Arc<AtomicU8>, cancel: Arc<AtomicBool>) -> (Self, Arc<Mutex<SharedLog>>) {
+        let state = Arc::new(Mutex::new(SharedLog::default()));
+        (
+            Self {
+                state: state.clone(),
+                now_ms: 0,
+                pressed_mask,
+                cancel,
+                cancel_after: None,
+                on_sleep: None,
+            },
+            state,
+        )
+    }
+}
+
+impl RuntimeHost for SharedHost {
+    fn press_key(&mut self, key: KeyRef) -> Result<(), RuntimeAbort> {
+        self.state
+            .lock()
+            .unwrap()
+            .actions
+            .push(Action::PressKey(key));
+        Ok(())
+    }
+    fn release_key(&mut self, key: KeyRef) -> Result<(), RuntimeAbort> {
+        self.state
+            .lock()
+            .unwrap()
+            .actions
+            .push(Action::ReleaseKey(key));
+        Ok(())
+    }
+    fn tap_key(&mut self, key: KeyRef) -> Result<(), RuntimeAbort> {
+        self.state.lock().unwrap().actions.push(Action::TapKey(key));
+        Ok(())
+    }
+    fn press_mouse(&mut self, button: MacroMouseButton) -> Result<(), RuntimeAbort> {
+        self.state
+            .lock()
+            .unwrap()
+            .actions
+            .push(Action::PressMouse(button));
+        Ok(())
+    }
+    fn release_mouse(&mut self, button: MacroMouseButton) -> Result<(), RuntimeAbort> {
+        self.state
+            .lock()
+            .unwrap()
+            .actions
+            .push(Action::ReleaseMouse(button));
+        Ok(())
+    }
+    fn tap_mouse(&mut self, button: MacroMouseButton) -> Result<(), RuntimeAbort> {
+        self.state
+            .lock()
+            .unwrap()
+            .actions
+            .push(Action::TapMouse(button));
+        Ok(())
+    }
+    fn sleep_ms(&mut self, ms: u32) -> Result<(), RuntimeAbort> {
+        if self.is_cancelled() {
+            return Err(RuntimeAbort::Cancelled);
+        }
+        self.now_ms = self.now_ms.saturating_add(u64::from(ms));
+        self.state.lock().unwrap().explicit_sleep_ms += u64::from(ms);
+        if let Some(cb) = self.on_sleep.as_mut() {
+            cb(self.now_ms);
+        }
+        if self.is_cancelled() {
+            return Err(RuntimeAbort::Cancelled);
+        }
+        Ok(())
+    }
+    fn is_mouse_button_pressed(&mut self, button: MacroMouseButton) -> bool {
+        self.state.lock().unwrap().queries.push(button);
+        (self.pressed_mask.load(Ordering::SeqCst) & bit_for(button)) != 0
+    }
+    fn now_ms(&mut self) -> u64 {
+        self.now_ms
+    }
+    fn output_log(&mut self, message: &str) {
+        self.state.lock().unwrap().logs.push(message.to_string());
+    }
+    fn cancel_default_event(&mut self) {
+        self.state.lock().unwrap().cancel_default = true;
+    }
+    fn unsupported_api(&mut self, name: &str) -> Result<(), RuntimeAbort> {
+        let msg = format!("不支持的 G HUB API：{name}（MVP 白名单之外）");
+        {
+            let mut st = self.state.lock().unwrap();
+            st.fatal = Some(msg.clone());
+            st.logs.push(msg.clone());
+        }
+        Err(RuntimeAbort::HostError(msg))
+    }
+    fn is_cancelled(&self) -> bool {
+        if self.cancel.load(Ordering::SeqCst) {
+            return true;
+        }
+        self.cancel_after
+            .map(|t| Instant::now() >= t)
+            .unwrap_or(false)
+    }
+    fn fatal_error(&self) -> Option<String> {
+        self.state.lock().unwrap().fatal.clone()
+    }
+}
+
+fn load_with_host(
+    source: &str,
+    config: RuntimeConfig,
+    host: SharedHost,
+) -> Result<RuntimeEngine, ghub_lua_runtime::RuntimeError> {
+    RuntimeEngine::load(source, config, Box::new(host))
+}
+
+fn run_g102(arg: i64) -> SharedLog {
+    let mask = Arc::new(AtomicU8::new(0));
+    let cancel = Arc::new(AtomicBool::new(false));
+    let button = if arg == 5 {
+        MacroMouseButton::X2
+    } else {
+        MacroMouseButton::X1
+    };
+    mask.fetch_or(bit_for(button), Ordering::SeqCst);
+    let (host, state) = SharedHost::new(mask, cancel);
+    let mut engine =
+        load_with_host(G102_SOURCE, RuntimeConfig::default(), host).expect("load g102");
+    engine
+        .dispatch_event("PROFILE_ACTIVATED", 0)
+        .expect("profile activated");
+    engine
+        .dispatch_event("MOUSE_BUTTON_PRESSED", arg)
+        .expect("trigger run ok");
+    let guard = state.lock().unwrap();
+    SharedLog {
+        actions: guard.actions.clone(),
+        explicit_sleep_ms: guard.explicit_sleep_ms,
+        logs: guard.logs.clone(),
+        queries: guard.queries.clone(),
+        fatal: guard.fatal.clone(),
+        cancel_default: guard.cancel_default,
+    }
+}
+
+#[test]
+fn g102_fixture_sha_and_size_sanity() {
+    assert_eq!(G102_SOURCE.len(), 8007);
+    assert!(G102_SOURCE.contains("local BINDINGS = { [5] = \"e3aq\", [4] = \"eq\" }"));
+    assert!(G102_SOURCE.contains("function OnEvent(event, arg)"));
+}
+
+#[test]
+fn g102_arg5_e3aq_exact_action_count_left_clicks_and_delays() {
+    let log = run_g102(5);
+    assert_eq!(
+        log.actions.len(),
+        70,
+        "actions: {:?}",
+        log.actions.iter().map(Action::label).collect::<Vec<_>>()
+    );
+    let left_presses = log
+        .actions
+        .iter()
+        .filter(|a| {
+            matches!(
+                a,
+                Action::PressMouse(MacroMouseButton::Left)
+                    | Action::TapMouse(MacroMouseButton::Left)
+            )
+        })
+        .count();
+    assert_eq!(left_presses, 31);
+    assert_eq!(log.explicit_sleep_ms, 15_885);
+    assert!(
+        held_after(&log.actions).is_empty(),
+        "残留输入：{:?}",
+        held_after(&log.actions)
+    );
+
+    // 首部：长 E（按下 E → 310ms → 松开 E → 610ms）→ 3A（三次左键）→ Q
+    assert_eq!(
+        &log.actions[..6],
+        &[
+            Action::PressKey(KeyRef::named("E")),
+            Action::ReleaseKey(KeyRef::named("E")),
+            Action::TapMouse(MacroMouseButton::Left),
+            Action::TapMouse(MacroMouseButton::Left),
+            Action::TapMouse(MacroMouseButton::Left),
+            Action::TapKey(KeyRef::named("Q")),
+        ]
+    );
+    // 末段：3AS 收尾（LD/LU 三组 + RD/RU）
+    assert_eq!(
+        &log.actions[log.actions.len() - 4..],
+        &[
+            Action::PressMouse(MacroMouseButton::Left),
+            Action::ReleaseMouse(MacroMouseButton::Left),
+            Action::PressMouse(MacroMouseButton::Right),
+            Action::ReleaseMouse(MacroMouseButton::Right),
+        ]
+    );
+    assert!(
+        log.logs
+            .iter()
+            .any(|l| l.contains("[女皇 113] 5 = e3aq, 4 = eq, hold")),
+        "logs: {:?}",
+        log.logs
+    );
+    assert!(
+        log.logs
+            .iter()
+            .any(|l| l.contains("[113-1200 e3aq] 侧键 5 启动")),
+        "logs: {:?}",
+        log.logs
+    );
+    assert!(
+        log.logs.iter().any(|l| l.contains("[113-1200 e3aq] 完成")),
+        "logs: {:?}",
+        log.logs
+    );
+    assert!(log.fatal.is_none());
+}
+
+#[test]
+fn g102_arg4_eq_exact_action_count_left_clicks_and_delays() {
+    let log = run_g102(4);
+    assert_eq!(log.actions.len(), 67);
+    let left_presses = log
+        .actions
+        .iter()
+        .filter(|a| {
+            matches!(
+                a,
+                Action::PressMouse(MacroMouseButton::Left)
+                    | Action::TapMouse(MacroMouseButton::Left)
+            )
+        })
+        .count();
+    assert_eq!(left_presses, 28);
+    assert_eq!(log.explicit_sleep_ms, 14_830);
+    assert!(held_after(&log.actions).is_empty());
+    // eq 不含 3A：首部为 E 按下/松开后直接 Q
+    assert_eq!(
+        &log.actions[..4],
+        &[
+            Action::PressKey(KeyRef::named("E")),
+            Action::ReleaseKey(KeyRef::named("E")),
+            Action::TapKey(KeyRef::named("Q")),
+            Action::TapMouse(MacroMouseButton::Left),
+        ]
+    );
+    assert!(log
+        .logs
+        .iter()
+        .any(|l| l.contains("[113-1200 eq] 侧键 4 启动")));
+}
+
+#[test]
+fn g102_hold_release_stops_and_releases_held_key() {
+    let mask = Arc::new(AtomicU8::new(BIT_X2));
+    let cancel = Arc::new(AtomicBool::new(false));
+    let (mut host, state) = SharedHost::new(mask.clone(), cancel);
+    let mask_for_sleep = mask.clone();
+    host.on_sleep = Some(Box::new(move |now| {
+        if now >= 100 {
+            mask_for_sleep.fetch_and(!BIT_X2, Ordering::SeqCst);
+        }
+    }));
+    let mut engine = load_with_host(G102_SOURCE, RuntimeConfig::default(), host).expect("load");
+    engine.dispatch_event("PROFILE_ACTIVATED", 0).unwrap();
+    engine
+        .dispatch_event("MOUSE_BUTTON_PRESSED", 5)
+        .expect("run stops cleanly");
+    {
+        let st = state.lock().unwrap();
+        // 100ms 时仍在长 E 按住阶段（310ms 后才松开），应只出现 E 按下 + 停止释放 E。
+        assert_eq!(
+            st.actions,
+            vec![
+                Action::PressKey(KeyRef::named("E")),
+                Action::ReleaseKey(KeyRef::named("E")),
+            ],
+            "actions={:?}",
+            st.actions.iter().map(Action::label).collect::<Vec<_>>()
+        );
+        assert!(held_after(&st.actions).is_empty());
+        assert!(
+            st.logs.iter().any(|l| l.contains("第 1 步停止")),
+            "logs={:?}",
+            st.logs
+        );
+    }
+
+    // 脚本回到 running=false，下一次按下可重新启动（不并行第二份）。
+    mask.fetch_or(BIT_X2, Ordering::SeqCst);
+    engine
+        .dispatch_event("MOUSE_BUTTON_PRESSED", 5)
+        .expect("restart ok");
+    let st = state.lock().unwrap();
+    let press_count = st
+        .actions
+        .iter()
+        .filter(|a| matches!(a, Action::PressKey(_)))
+        .count();
+    assert_eq!(
+        press_count,
+        2,
+        "restart should press E once more: {:?}",
+        st.actions.iter().map(Action::label).collect::<Vec<_>>()
+    );
+    assert!(held_after(&st.actions).is_empty());
+}
+
+#[test]
+fn g102_toggle_variant_second_press_stops_and_waits_release() {
+    let toggle_src = G102_SOURCE.replace(
+        "local TRIGGER_MODE = \"hold\"",
+        "local TRIGGER_MODE = \"toggle\"",
+    );
+    assert_ne!(toggle_src, G102_SOURCE);
+    let mask = Arc::new(AtomicU8::new(BIT_X2));
+    let cancel = Arc::new(AtomicBool::new(false));
+    let (mut host, state) = SharedHost::new(mask.clone(), cancel);
+    let mask_for_sleep = mask.clone();
+    let mut phase = 0u8;
+    host.on_sleep = Some(Box::new(move |now| {
+        if phase == 0 && now >= 50 {
+            mask_for_sleep.fetch_and(!BIT_X2, Ordering::SeqCst); // 第一次松开 → armed
+            phase = 1;
+        } else if phase == 1 && now >= 200 {
+            mask_for_sleep.fetch_or(BIT_X2, Ordering::SeqCst); // 再次按下 → 停止
+            phase = 2;
+        } else if phase == 2 && now >= 230 {
+            mask_for_sleep.fetch_and(!BIT_X2, Ordering::SeqCst); // 松开以结束 while 等待
+            phase = 3;
+        }
+    }));
+    let mut engine =
+        load_with_host(&toggle_src, RuntimeConfig::default(), host).expect("load toggle");
+    engine.dispatch_event("PROFILE_ACTIVATED", 0).unwrap();
+    engine
+        .dispatch_event("MOUSE_BUTTON_PRESSED", 5)
+        .expect("toggle run ok");
+    let st = state.lock().unwrap();
+    assert!(
+        st.actions.len() < 70,
+        "toggle 应在中途停止，实际 {} 动作",
+        st.actions.len()
+    );
+    assert!(st.actions.len() >= 2);
+    assert!(held_after(&st.actions).is_empty());
+    assert!(
+        st.logs
+            .iter()
+            .any(|l| l.contains("第") && l.contains("步停止")),
+        "logs={:?}",
+        st.logs
+    );
+}
+
+#[test]
+fn pcall_error_still_releases_held_inputs_and_logs() {
+    let src = r#"
+local held = false
+function OnEvent(event, arg)
+  if event == "MOUSE_BUTTON_PRESSED" then
+    PressKey("e")
+    held = true
+    local ok, err = pcall(function() error("boom-error") end)
+    OutputLogMessage("caught=%s ok=%s", tostring(err), tostring(ok))
+    if held then
+      ReleaseKey("e")
+      held = false
+    end
+  end
+end
+"#;
+    let mask = Arc::new(AtomicU8::new(0));
+    let cancel = Arc::new(AtomicBool::new(false));
+    let (host, state) = SharedHost::new(mask, cancel);
+    let mut engine = load_with_host(src, RuntimeConfig::default(), host).expect("load");
+    engine
+        .dispatch_event("MOUSE_BUTTON_PRESSED", 4)
+        .expect("pcall caught error keeps running");
+    let st = state.lock().unwrap();
+    assert_eq!(
+        st.actions,
+        vec![
+            Action::PressKey(KeyRef::named("E")),
+            Action::ReleaseKey(KeyRef::named("E")),
+        ]
+    );
+    assert!(
+        st.logs
+            .iter()
+            .any(|l| l.contains("caught=") && l.contains("boom-error")),
+        "logs={:?}",
+        st.logs
+    );
+    assert!(held_after(&st.actions).is_empty());
+}
+
+#[test]
+fn profile_deactivated_releases_held_inputs() {
+    let src = r#"
+local held = false
+function OnEvent(event, arg)
+  if event == "MOUSE_BUTTON_PRESSED" then
+    PressMouseButton(1)
+    PressKey("w")
+    held = true
+  elseif event == "PROFILE_DEACTIVATED" then
+    if held then
+      ReleaseMouseButton(1)
+      ReleaseKey("w")
+      held = false
+    end
+  end
+end
+"#;
+    let mask = Arc::new(AtomicU8::new(0));
+    let cancel = Arc::new(AtomicBool::new(false));
+    let (host, state) = SharedHost::new(mask, cancel);
+    let mut engine = load_with_host(src, RuntimeConfig::default(), host).expect("load");
+    engine.dispatch_event("MOUSE_BUTTON_PRESSED", 1).unwrap();
+    assert!(!held_after(&state.lock().unwrap().actions).is_empty());
+    engine.dispatch_event("PROFILE_DEACTIVATED", 0).unwrap();
+    let st = state.lock().unwrap();
+    assert!(
+        held_after(&st.actions).is_empty(),
+        "actions={:?}",
+        st.actions.iter().map(Action::label).collect::<Vec<_>>()
+    );
+    assert_eq!(st.actions.len(), 4);
+}
+
+#[test]
+fn sandbox_hides_dangerous_globals_and_exposes_safe_ones() {
+    let mask = Arc::new(AtomicU8::new(0));
+    let cancel = Arc::new(AtomicBool::new(false));
+    let (host, _state) = SharedHost::new(mask, cancel);
+    let engine =
+        load_with_host("function OnEvent(e, a) end", RuntimeConfig::default(), host).expect("load");
+    for forbidden in [
+        "os",
+        "io",
+        "package",
+        "debug",
+        "require",
+        "dofile",
+        "loadfile",
+        "load",
+        "loadstring",
+        "collectgarbage",
+        "module",
+        "newproxy",
+        "getfenv",
+        "setfenv",
+        "coroutine",
+        "print",
+    ] {
+        assert!(
+            !engine.has_global(forbidden),
+            "危险全局 `{forbidden}` 不得暴露"
+        );
+    }
+    for safe in [
+        "pcall",
+        "xpcall",
+        "error",
+        "assert",
+        "type",
+        "tostring",
+        "tonumber",
+        "select",
+        "pairs",
+        "ipairs",
+        "next",
+        "unpack",
+        "string",
+        "table",
+        "math",
+        "OnEvent",
+        "PressKey",
+        "IsMouseButtonPressed",
+        "Sleep",
+        "OutputLogMessage",
+        "CancelDefaultEvent",
+    ] {
+        assert!(engine.has_global(safe), "安全能力 `{safe}` 应可用");
+    }
+}
+
+#[test]
+fn sandbox_escape_attempts_error_without_side_effects() {
+    let marker =
+        std::env::temp_dir().join(format!("mb_lua_runtime_escape_{}.txt", std::process::id()));
+    let _ = std::fs::remove_file(&marker);
+    let p = marker.to_string_lossy().replace('\\', "/");
+    let cases = [
+        format!("function OnEvent(e,a) os.execute(\"echo pwn > '{p}'\") end"),
+        format!("function OnEvent(e,a) io.open('{p}', 'w') end"),
+        "function OnEvent(e,a) require('socket') end".to_string(),
+        "function OnEvent(e,a) loadstring(\"return 1\")() end".to_string(),
+        format!("function OnEvent(e,a) dofile('{p}') end"),
+    ];
+    for src in cases {
+        let mask = Arc::new(AtomicU8::new(0));
+        let cancel = Arc::new(AtomicBool::new(false));
+        let (host, _state) = SharedHost::new(mask, cancel);
+        let mut engine = load_with_host(&src, RuntimeConfig::default(), host).expect("load");
+        let err = engine
+            .dispatch_event("MOUSE_BUTTON_PRESSED", 4)
+            .unwrap_err();
+        assert_eq!(
+            err.kind,
+            RuntimeErrorKind::LuaError,
+            "src={src} err={err:?}"
+        );
+        assert!(!marker.exists(), "禁止产生文件副作用：{src}");
+    }
+}
+
+#[test]
+fn infinite_loop_interrupted_by_cancel_within_milliseconds() {
+    let src = "function OnEvent(e, a) while true do end end";
+    let mask = Arc::new(AtomicU8::new(0));
+    let cancel = Arc::new(AtomicBool::new(false));
+    let (mut host, _state) = SharedHost::new(mask, cancel);
+    host.cancel_after = Some(Instant::now() + Duration::from_millis(40));
+    let mut engine = load_with_host(src, RuntimeConfig::default(), host).expect("load");
+    let started = Instant::now();
+    let err = engine
+        .dispatch_event("MOUSE_BUTTON_PRESSED", 4)
+        .unwrap_err();
+    let elapsed = started.elapsed();
+    assert_eq!(err.kind, RuntimeErrorKind::Cancelled, "{err:?}");
+    assert!(
+        elapsed < Duration::from_millis(1000),
+        "取消中断过慢：{elapsed:?}"
+    );
+}
+
+#[test]
+fn infinite_loop_interrupted_by_time_limit() {
+    let src = "function OnEvent(e, a) while true do end end";
+    let cfg = RuntimeConfig {
+        max_event_duration_ms: 60,
+        ..RuntimeConfig::default()
+    };
+    let mask = Arc::new(AtomicU8::new(0));
+    let cancel = Arc::new(AtomicBool::new(false));
+    let (host, _state) = SharedHost::new(mask, cancel);
+    let mut engine = load_with_host(src, cfg, host).expect("load");
+    let started = Instant::now();
+    let err = engine
+        .dispatch_event("MOUSE_BUTTON_PRESSED", 4)
+        .unwrap_err();
+    let elapsed = started.elapsed();
+    assert_eq!(err.kind, RuntimeErrorKind::TimeLimit, "{err:?}");
+    assert!(
+        elapsed >= Duration::from_millis(40),
+        "不应过早触发：{elapsed:?}"
+    );
+    assert!(
+        elapsed < Duration::from_millis(2000),
+        "超时中断过慢：{elapsed:?}"
+    );
+}
+
+#[test]
+fn memory_bomb_triggers_memory_limit_error() {
+    let src = r#"
+function OnEvent(e, a)
+  local s = "xxxxxxxxxxxxxxxx"
+  while true do
+    s = s .. s
+  end
+end
+"#;
+    let cfg = RuntimeConfig {
+        memory_limit_bytes: 4 * 1024 * 1024,
+        ..RuntimeConfig::default()
+    };
+    let mask = Arc::new(AtomicU8::new(0));
+    let cancel = Arc::new(AtomicBool::new(false));
+    let (host, _state) = SharedHost::new(mask, cancel);
+    let mut engine = load_with_host(src, cfg, host).expect("load");
+    let err = engine
+        .dispatch_event("MOUSE_BUTTON_PRESSED", 4)
+        .unwrap_err();
+    assert!(
+        matches!(
+            err.kind,
+            RuntimeErrorKind::MemoryLimit | RuntimeErrorKind::LuaError
+        ),
+        "内存炸弹应返回错误而不是崩溃：{err:?}"
+    );
+    assert!(
+        err.message.to_ascii_lowercase().contains("memory") || err.message.contains("内存"),
+        "错误信息应说明内存上限：{err:?}"
+    );
+}
+
+#[test]
+fn unsupported_api_reports_explicit_error_and_fatal_state() {
+    let src = "function OnEvent(e, a) PlayMacro(\"x\") end";
+    let mask = Arc::new(AtomicU8::new(0));
+    let cancel = Arc::new(AtomicBool::new(false));
+    let (host, state) = SharedHost::new(mask, cancel);
+    let mut engine = load_with_host(src, RuntimeConfig::default(), host).expect("load");
+    let err = engine
+        .dispatch_event("MOUSE_BUTTON_PRESSED", 4)
+        .unwrap_err();
+    assert_eq!(err.kind, RuntimeErrorKind::LuaError);
+    assert!(err.message.contains("PlayMacro"), "{err:?}");
+    let st = state.lock().unwrap();
+    assert!(st.fatal.as_deref().unwrap_or("").contains("PlayMacro"));
+    assert!(st.logs.iter().any(|l| l.contains("PlayMacro")));
+    assert_eq!(
+        scan_unsupported_api_mentions("PlayMacro('x'); SetBacklightColor(1,2,3)"),
+        vec!["PlayMacro", "SetBacklightColor"]
+    );
+}
+
+#[test]
+fn ghub_button_numbering_anti_confusion() {
+    let src = r#"
+function OnEvent(e, a)
+  if e == "MOUSE_BUTTON_PRESSED" and a == 4 then
+    PressMouseButton(2)
+    ReleaseMouseButton(2)
+    PressMouseButton(3)
+    ReleaseMouseButton(3)
+    PressAndReleaseMouseButton(2)
+    IsMouseButtonPressed(1)
+    IsMouseButtonPressed(2)
+    IsMouseButtonPressed(3)
+    IsMouseButtonPressed(4)
+    IsMouseButtonPressed(5)
+  end
+end
+"#;
+    let mask = Arc::new(AtomicU8::new(
+        BIT_LEFT | BIT_MIDDLE | BIT_RIGHT | BIT_X1 | BIT_X2,
+    ));
+    let cancel = Arc::new(AtomicBool::new(false));
+    let (host, state) = SharedHost::new(mask, cancel);
+    let mut engine = load_with_host(src, RuntimeConfig::default(), host).expect("load");
+    engine.dispatch_event("MOUSE_BUTTON_PRESSED", 4).unwrap();
+    let st = state.lock().unwrap();
+    // 动作编号：1左/2中/3右/4X1/5X2（PressMouseButton(2)=中键、PressMouseButton(3)=右键）
+    assert_eq!(
+        st.actions,
+        vec![
+            Action::PressMouse(MacroMouseButton::Middle),
+            Action::ReleaseMouse(MacroMouseButton::Middle),
+            Action::PressMouse(MacroMouseButton::Right),
+            Action::ReleaseMouse(MacroMouseButton::Right),
+            Action::TapMouse(MacroMouseButton::Middle),
+        ]
+    );
+    // IsMouseButtonPressed：1左/2右/3中/4X1/5X2（事件 arg 语义，2/3 与动作编号相反）
+    assert_eq!(
+        st.queries,
+        vec![
+            MacroMouseButton::Left,
+            MacroMouseButton::Right,
+            MacroMouseButton::Middle,
+            MacroMouseButton::X1,
+            MacroMouseButton::X2,
+        ]
+    );
+}
+
+#[test]
+fn sleep_validation_get_running_time_and_log_formatting() {
+    let bad_scripts = [
+        "function OnEvent(e,a) Sleep('x') end",
+        "function OnEvent(e,a) Sleep(-1) end",
+        "function OnEvent(e,a) Sleep(600001) end",
+        "function OnEvent(e,a) Sleep(1.5) end",
+    ];
+    for src in bad_scripts {
+        let mask = Arc::new(AtomicU8::new(0));
+        let cancel = Arc::new(AtomicBool::new(false));
+        let (host, _state) = SharedHost::new(mask, cancel);
+        let mut engine = load_with_host(src, RuntimeConfig::default(), host).expect("load");
+        let err = engine
+            .dispatch_event("MOUSE_BUTTON_PRESSED", 4)
+            .unwrap_err();
+        assert_eq!(
+            err.kind,
+            RuntimeErrorKind::LuaError,
+            "src={src} err={err:?}"
+        );
+    }
+
+    let src = r#"
+function OnEvent(e, a)
+  local t0 = GetRunningTime()
+  Sleep(100)
+  local t1 = GetRunningTime()
+  OutputLogMessage("dt=%d fmt=%s-%d", t1 - t0, "x", 42)
+  Sleep(0)
+  CancelDefaultEvent()
+end
+"#;
+    let mask = Arc::new(AtomicU8::new(0));
+    let cancel = Arc::new(AtomicBool::new(false));
+    let (host, state) = SharedHost::new(mask, cancel);
+    let mut engine = load_with_host(src, RuntimeConfig::default(), host).expect("load");
+    engine
+        .dispatch_event("MOUSE_BUTTON_PRESSED", 4)
+        .expect("ok");
+    let st = state.lock().unwrap();
+    assert!(
+        st.logs.iter().any(|l| l == "dt=100 fmt=x-42"),
+        "logs={:?}",
+        st.logs
+    );
+    assert_eq!(st.explicit_sleep_ms, 100);
+    assert!(st.cancel_default);
+}
+
+#[test]
+fn load_rejects_missing_onevent_and_bad_syntax_and_long_line() {
+    let mask = Arc::new(AtomicU8::new(0));
+    let cancel = Arc::new(AtomicBool::new(false));
+    let (host, _s) = SharedHost::new(mask.clone(), cancel.clone());
+    let err = match load_with_host("local x = 1", RuntimeConfig::default(), host) {
+        Ok(_) => panic!("missing OnEvent must fail"),
+        Err(e) => e,
+    };
+    assert_eq!(err.kind, RuntimeErrorKind::LoadError);
+    assert!(err.message.contains("OnEvent"), "{err:?}");
+
+    let (host, _s) = SharedHost::new(mask.clone(), cancel.clone());
+    let err = match load_with_host(
+        "function OnEvent(e, a) if then end",
+        RuntimeConfig::default(),
+        host,
+    ) {
+        Ok(_) => panic!("syntax error must fail"),
+        Err(e) => e,
+    };
+    assert_eq!(err.kind, RuntimeErrorKind::LoadError);
+
+    let long_line = format!("-- {}\nfunction OnEvent(e,a) end", "x".repeat(40 * 1024));
+    let (host, _s) = SharedHost::new(mask, cancel);
+    let err = match load_with_host(&long_line, RuntimeConfig::default(), host) {
+        Ok(_) => panic!("line too long must fail"),
+        Err(e) => e,
+    };
+    assert_eq!(err.kind, RuntimeErrorKind::LoadError);
+    assert!(
+        err.message.contains("32 KiB") || err.message.contains("单行"),
+        "{err:?}"
+    );
+}
+
+#[test]
+fn numeric_scancode_key_argument_and_uppercase_string_key() {
+    let src = r#"
+function OnEvent(e, a)
+  PressKey(30)
+  ReleaseKey(30)
+  PressAndReleaseKey("E")
+  PressAndReleaseKey("num1")
+end
+"#;
+    let mask = Arc::new(AtomicU8::new(0));
+    let cancel = Arc::new(AtomicBool::new(false));
+    let (host, state) = SharedHost::new(mask, cancel);
+    let mut engine = load_with_host(src, RuntimeConfig::default(), host).expect("load");
+    engine.dispatch_event("MOUSE_BUTTON_PRESSED", 4).unwrap();
+    let st = state.lock().unwrap();
+    assert_eq!(
+        st.actions,
+        vec![
+            Action::PressKey(KeyRef::named("A")),
+            Action::ReleaseKey(KeyRef::named("A")),
+            Action::TapKey(KeyRef::named("E")),
+            Action::TapKey(KeyRef::named("NUM1")),
+        ]
+    );
+}

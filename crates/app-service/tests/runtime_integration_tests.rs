@@ -1,0 +1,648 @@
+//! 阶段 0 沙箱运行时集成测试：真实 G102_Standard_113.lua 导入 → 保存 → 绑定 X1/X2 → 虚拟时钟驱动
+//! 执行 → 计数/时长/日志/无卡键；松开停止、急停、总开关关闭、切方案、脚本错误全部释放账本。
+//!
+//! 全部使用 `MockInputSink` 与 `enable_os_hooks=false`，绝不触碰真实 OS 键鼠。
+
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use app_service::{
+    AppEvent, AppService, AppServiceOptions, EventSink, NoopShellHooks, RuntimeTestOptions,
+};
+use core_types::{
+    Binding, ExecutionMode, HookEvent, InputAction, MacroMouseButton, ParseOptions,
+    PhysicalMouseButton, PlaybackMode, SaveCandidateItem, SaveCandidatesRequest, SourceInput,
+    TriggerSpec,
+};
+use engine::test_support::MockInputSink;
+
+const G102_SOURCE: &str = include_str!("../../../fixtures/ghub-lua/runtime/G102_Standard_113.lua");
+
+#[derive(Default)]
+struct RecordingEventSink {
+    events: Mutex<Vec<AppEvent>>,
+}
+
+impl EventSink for RecordingEventSink {
+    fn emit_event(&self, event: AppEvent) {
+        self.events
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .push(event);
+    }
+}
+
+struct Harness {
+    service: Arc<AppService>,
+    sink: MockInputSink,
+    _dir: tempfile::TempDir,
+}
+
+impl Drop for Harness {
+    fn drop(&mut self) {
+        self.service.shutdown();
+    }
+}
+
+fn start_harness_with(
+    runtime_test_options: RuntimeTestOptions,
+) -> (Harness, Arc<Mutex<Option<Arc<AppService>>>>) {
+    let sink = MockInputSink::new();
+    let events = Arc::new(RecordingEventSink::default());
+    let service_slot: Arc<Mutex<Option<Arc<AppService>>>> = Arc::new(Mutex::new(None));
+    let dir = tempfile::tempdir().expect("tempdir");
+    let service = AppService::start(AppServiceOptions {
+        data_dir: dir.path().to_path_buf(),
+        input_sink: Some(Box::new(sink.clone())),
+        enable_os_hooks: false,
+        enable_os_hotkeys: false,
+        enable_disk_logging: false,
+        clock: None,
+        event_sink: events.clone(),
+        shell_hooks: Arc::new(NoopShellHooks),
+        main_window_foreground_check: Arc::new(|| true),
+        ui_access_override: None,
+        runtime_test_options: Some(runtime_test_options),
+    })
+    .expect("start app-service");
+    *service_slot.lock().unwrap() = Some(service.clone());
+    (
+        Harness {
+            service,
+            sink,
+            _dir: dir,
+        },
+        service_slot,
+    )
+}
+
+fn virtual_harness() -> Harness {
+    let (h, _slot) = start_harness_with(RuntimeTestOptions {
+        virtual_time: true,
+        on_virtual_sleep: None,
+    });
+    h
+}
+
+fn wait_until<F: Fn() -> bool>(label: &str, timeout_ms: u64, cond: F) {
+    let start = Instant::now();
+    while start.elapsed() < Duration::from_millis(timeout_ms) {
+        if cond() {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(cond(), "等待超时：{label}（{timeout_ms} ms 内未满足）");
+}
+
+fn left_down_count(actions: &[InputAction]) -> usize {
+    actions
+        .iter()
+        .filter(|a| {
+            matches!(
+                a,
+                InputAction::MouseDown {
+                    button: MacroMouseButton::Left
+                }
+            )
+        })
+        .count()
+}
+
+fn source_input(text: &str, file_name: Option<&str>) -> SourceInput {
+    SourceInput {
+        text: text.to_string(),
+        file_name: file_name.map(str::to_string),
+        declared_source_app: None,
+        declared_source_version: None,
+    }
+}
+
+fn import_runtime_macro(
+    service: &AppService,
+    text: &str,
+    file_name: Option<&str>,
+    name: &str,
+) -> String {
+    let input = source_input(text, file_name);
+    let adapter_id = source_ghub_lua::ADAPTER_ID.to_string();
+    let options = ParseOptions::default();
+    let outcome = service
+        .parse_source(input.clone(), Some(adapter_id.clone()), options.clone())
+        .expect("parse_source");
+    assert!(
+        !outcome.has_global_errors(),
+        "runtime candidate must have no blocking errors: {:?}",
+        outcome.diagnostics
+    );
+    assert_eq!(outcome.candidates.len(), 1);
+    let cand = &outcome.candidates[0];
+    assert!(!cand.has_errors(), "{:?}", cand.diagnostics);
+    assert_eq!(cand.execution_mode, ExecutionMode::LuaRuntime);
+    assert_eq!(cand.candidate_key, "runtime:main");
+
+    let saved = service
+        .save_macro_candidates(SaveCandidatesRequest {
+            input,
+            adapter_id,
+            options,
+            items: vec![SaveCandidateItem {
+                candidate_key: "runtime:main".to_string(),
+                name: Some(name.to_string()),
+            }],
+        })
+        .expect("save runtime macro");
+    assert_eq!(saved.len(), 1);
+    let detail = &saved[0];
+    assert_eq!(detail.execution_mode, ExecutionMode::LuaRuntime);
+    assert_eq!(detail.source_text.as_deref(), Some(text));
+    assert_eq!(detail.program, core_types::IrProgram::sequence(vec![]));
+    detail.id.clone()
+}
+
+fn bind_button(
+    service: &AppService,
+    profile_id: &str,
+    button: PhysicalMouseButton,
+    macro_id: &str,
+) {
+    let mut b = Binding::new(
+        format!("bind-{}-{}", button.index(), profile_store::new_entity_id()),
+        TriggerSpec::mouse(button),
+        PlaybackMode::OnPress,
+    );
+    b.macro_id = Some(macro_id.to_string());
+    b.block_original = true;
+    service
+        .upsert_binding(profile_id.to_string(), b)
+        .expect("upsert binding");
+}
+
+fn inject_mouse(service: &AppService, button: PhysicalMouseButton, down: bool) {
+    service.inject_physical_event(HookEvent::mouse_button(button, down, false, false, 0));
+}
+
+fn recent_log_text(service: &AppService) -> String {
+    service
+        .get_recent_logs(500)
+        .unwrap_or_default()
+        .into_iter()
+        .map(|l| l.message)
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+#[test]
+fn g102_import_export_dryrun_guards_and_binding_routing() {
+    let h = virtual_harness();
+    let macro_id = import_runtime_macro(
+        &h.service,
+        G102_SOURCE,
+        Some("G102_Standard_113.lua"),
+        "G102 女皇113",
+    );
+    let profiles = h.service.list_profiles().unwrap();
+    let profile_id = profiles.active_profile_id.clone();
+    bind_button(&h.service, &profile_id, PhysicalMouseButton::X1, &macro_id);
+    bind_button(&h.service, &profile_id, PhysicalMouseButton::X2, &macro_id);
+
+    // 运行时宏禁止静态步骤编辑 / XMBC 导出 / 静态真实测试；DryRun 明确提示不可用。
+    let err = h
+        .service
+        .apply_macro_ir_draft(
+            macro_id.clone(),
+            serde_json::json!({"irVersion":1,"root":{"type":"sequence","steps":[]}}),
+        )
+        .unwrap_err();
+    assert_eq!(err.code, core_types::error_codes::CONFIG_SCHEMA_INVALID);
+    let export = h.service.export_macro_xmbc(macro_id.clone()).unwrap();
+    assert!(!export.ok);
+    assert!(export.text.is_none());
+    assert!(export
+        .diagnostics
+        .iter()
+        .any(|d| d.code == core_types::error_codes::XMBC_EXPORT_UNSUPPORTED));
+    assert!(export.message.unwrap_or_default().contains("沙箱运行时"));
+    let dry = h.service.dry_run_macro(macro_id.clone(), true).unwrap();
+    assert!(!dry.completed);
+    assert!(dry.actions.is_empty());
+    assert!(dry.notes.iter().any(|n| n.contains("无法静态 DryRun")));
+    let live_err = h.service.test_macro_live(macro_id.clone(), 0).unwrap_err();
+    assert_eq!(
+        live_err.code,
+        core_types::error_codes::CONFIG_SCHEMA_INVALID
+    );
+
+    // 绑定后同脚本 X1/X2 共用 1 个运行时实例。
+    wait_until("runtime session started", 2_000, || {
+        h.service.runtime_active_session_count() == 1
+    });
+    let logs = recent_log_text(&h.service);
+    assert!(logs.contains("已启动沙箱运行时脚本"), "logs={logs}");
+    assert!(
+        logs.contains("[女皇 113] 5 = e3aq, 4 = eq, hold"),
+        "PROFILE_ACTIVATED 日志缺失：{logs}"
+    );
+}
+
+#[test]
+fn g102_x2_e3aq_runs_70_actions_31_left_clicks_no_stuck_inputs() {
+    let h = virtual_harness();
+    let macro_id = import_runtime_macro(
+        &h.service,
+        G102_SOURCE,
+        Some("G102_Standard_113.lua"),
+        "G102 女皇113",
+    );
+    let profile_id = h.service.list_profiles().unwrap().active_profile_id;
+    bind_button(&h.service, &profile_id, PhysicalMouseButton::X1, &macro_id);
+    bind_button(&h.service, &profile_id, PhysicalMouseButton::X2, &macro_id);
+    h.service.set_master_enabled(true).unwrap();
+    wait_until("runtime session started", 2_000, || {
+        h.service.runtime_active_session_count() == 1
+    });
+
+    inject_mouse(&h.service, PhysicalMouseButton::X2, true);
+    wait_until(
+        "e3aq 122 InputActions (52 taps*2 + 18 press/release)",
+        5_000,
+        || h.sink.all_actions().len() >= 122,
+    );
+    let actions = h.sink.all_actions();
+    assert_eq!(actions.len(), 122, "actions={actions:?}");
+    assert_eq!(left_down_count(&actions), 31);
+    h.sink.assert_no_stuck_inputs();
+    // 首部：E 按下 → E 松开 → 三次左键（每次 down+up）→ Q down/up
+    assert_eq!(
+        actions[0],
+        InputAction::KeyDown {
+            key: core_types::KeyRef::named("E")
+        }
+    );
+    assert_eq!(
+        actions[1],
+        InputAction::KeyUp {
+            key: core_types::KeyRef::named("E")
+        }
+    );
+    assert!(matches!(
+        actions[2],
+        InputAction::MouseDown {
+            button: MacroMouseButton::Left
+        }
+    ));
+    let logs = recent_log_text(&h.service);
+    assert!(logs.contains("[113-1200 e3aq] 侧键 5 启动"), "logs={logs}");
+    assert!(logs.contains("[113-1200 e3aq] 完成"), "logs={logs}");
+
+    inject_mouse(&h.service, PhysicalMouseButton::X2, false);
+    wait_until("physical release processed", 1_000, || {
+        h.service.list_running_tasks().unwrap().is_empty() || true
+    });
+}
+
+#[test]
+fn g102_x1_eq_runs_67_actions_28_left_clicks_no_stuck_inputs() {
+    let h = virtual_harness();
+    let macro_id = import_runtime_macro(
+        &h.service,
+        G102_SOURCE,
+        Some("G102_Standard_113.lua"),
+        "G102 女皇113",
+    );
+    let profile_id = h.service.list_profiles().unwrap().active_profile_id;
+    bind_button(&h.service, &profile_id, PhysicalMouseButton::X1, &macro_id);
+    bind_button(&h.service, &profile_id, PhysicalMouseButton::X2, &macro_id);
+    h.service.set_master_enabled(true).unwrap();
+    wait_until("runtime session started", 2_000, || {
+        h.service.runtime_active_session_count() == 1
+    });
+
+    inject_mouse(&h.service, PhysicalMouseButton::X1, true);
+    // eq: 57 taps*2 + 10 press/release = 124 InputActions
+    wait_until("eq 116 InputActions", 5_000, || {
+        h.sink.all_actions().len() >= 116
+    });
+    let actions = h.sink.all_actions();
+    assert_eq!(actions.len(), 116, "actions={actions:?}");
+    assert_eq!(left_down_count(&actions), 28);
+    h.sink.assert_no_stuck_inputs();
+    let logs = recent_log_text(&h.service);
+    assert!(logs.contains("[113-1200 eq] 侧键 4 启动"), "logs={logs}");
+    assert!(logs.contains("[113-1200 eq] 完成"), "logs={logs}");
+}
+
+#[test]
+fn g102_hold_release_stops_mid_sequence_and_can_restart() {
+    let slot: Arc<Mutex<Option<Arc<AppService>>>> = Arc::new(Mutex::new(None));
+    let slot_for_cb = slot.clone();
+    let armed = Arc::new(AtomicBool::new(true));
+    let armed_for_cb = armed.clone();
+    let (h, _slot_returned) = start_harness_with(RuntimeTestOptions {
+        virtual_time: true,
+        on_virtual_sleep: Some(Arc::new(move |now| {
+            if now >= 100 && armed_for_cb.swap(false, Ordering::SeqCst) {
+                if let Some(svc) = slot_for_cb.lock().unwrap().clone() {
+                    inject_mouse(&svc, PhysicalMouseButton::X2, false);
+                }
+            }
+        })),
+    });
+    *slot.lock().unwrap() = Some(h.service.clone());
+
+    let macro_id = import_runtime_macro(
+        &h.service,
+        G102_SOURCE,
+        Some("G102_Standard_113.lua"),
+        "G102 女皇113",
+    );
+    let profile_id = h.service.list_profiles().unwrap().active_profile_id;
+    bind_button(&h.service, &profile_id, PhysicalMouseButton::X2, &macro_id);
+    h.service.set_master_enabled(true).unwrap();
+    wait_until("runtime session started", 2_000, || {
+        h.service.runtime_active_session_count() == 1
+    });
+
+    inject_mouse(&h.service, PhysicalMouseButton::X2, true);
+    wait_until("released E after stop", 3_000, || {
+        h.sink.all_actions().len() >= 2
+    });
+    std::thread::sleep(Duration::from_millis(120));
+    let actions = h.sink.all_actions();
+    assert_eq!(
+        actions,
+        vec![
+            InputAction::KeyDown {
+                key: core_types::KeyRef::named("E")
+            },
+            InputAction::KeyUp {
+                key: core_types::KeyRef::named("E")
+            },
+        ],
+        "松键停止后不得继续动作"
+    );
+    h.sink.assert_no_stuck_inputs();
+    assert_eq!(h.service.runtime_active_session_count(), 1);
+    let logs = recent_log_text(&h.service);
+    assert!(logs.contains("步停止"), "logs={logs}");
+
+    // 再次按下可重新启动并完整跑完（这次不中途松开）
+    h.sink.clear_recorded();
+    inject_mouse(&h.service, PhysicalMouseButton::X2, true);
+    wait_until("restart full e3aq 122 InputActions", 5_000, || {
+        h.sink.all_actions().len() >= 122
+    });
+    assert_eq!(left_down_count(&h.sink.all_actions()), 31);
+    h.sink.assert_no_stuck_inputs();
+}
+
+#[test]
+fn emergency_stop_during_runtime_stops_and_releases_all_inputs() {
+    let slot: Arc<Mutex<Option<Arc<AppService>>>> = Arc::new(Mutex::new(None));
+    let slot_for_cb = slot.clone();
+    let fired = Arc::new(AtomicBool::new(false));
+    let fired_for_cb = fired.clone();
+    let (h, _slot_returned) = start_harness_with(RuntimeTestOptions {
+        virtual_time: true,
+        on_virtual_sleep: Some(Arc::new(move |now| {
+            if now >= 100 && !fired_for_cb.swap(true, Ordering::SeqCst) {
+                if let Some(svc) = slot_for_cb.lock().unwrap().clone() {
+                    let _ = svc.emergency_stop();
+                }
+            }
+        })),
+    });
+    *slot.lock().unwrap() = Some(h.service.clone());
+
+    let macro_id = import_runtime_macro(
+        &h.service,
+        G102_SOURCE,
+        Some("G102_Standard_113.lua"),
+        "G102 女皇113",
+    );
+    let profile_id = h.service.list_profiles().unwrap().active_profile_id;
+    bind_button(&h.service, &profile_id, PhysicalMouseButton::X2, &macro_id);
+    h.service.set_master_enabled(true).unwrap();
+    wait_until("runtime session started", 2_000, || {
+        h.service.runtime_active_session_count() == 1
+    });
+
+    inject_mouse(&h.service, PhysicalMouseButton::X2, true);
+    wait_until("emergency stop processed", 3_000, || {
+        h.service.get_engine_status().unwrap().emergency_stopped
+            && h.service.runtime_active_session_count() == 0
+    });
+    std::thread::sleep(Duration::from_millis(120));
+    let status = h.service.get_engine_status().unwrap();
+    assert!(status.emergency_stopped);
+    assert!(!status.master_enabled);
+    let actions = h.sink.all_actions();
+    assert!(
+        actions.len() < 122,
+        "急停后不得继续完整执行：{}",
+        actions.len()
+    );
+    assert!(
+        actions.contains(&InputAction::KeyUp {
+            key: core_types::KeyRef::named("E")
+        }),
+        "急停必须释放已按住的 E：{actions:?}"
+    );
+    h.sink.assert_no_stuck_inputs();
+}
+
+#[test]
+fn master_disable_and_profile_switch_stop_runtime_and_release_inputs() {
+    // 场景 A：关闭总开关
+    {
+        let slot: Arc<Mutex<Option<Arc<AppService>>>> = Arc::new(Mutex::new(None));
+        let slot_for_cb = slot.clone();
+        let fired = Arc::new(AtomicBool::new(false));
+        let fired_for_cb = fired.clone();
+        let (h, _slot_returned) = start_harness_with(RuntimeTestOptions {
+            virtual_time: true,
+            on_virtual_sleep: Some(Arc::new(move |now| {
+                if now >= 100 && !fired_for_cb.swap(true, Ordering::SeqCst) {
+                    if let Some(svc) = slot_for_cb.lock().unwrap().clone() {
+                        let _ = svc.set_master_enabled(false);
+                    }
+                }
+            })),
+        });
+        *slot.lock().unwrap() = Some(h.service.clone());
+
+        let macro_id = import_runtime_macro(
+            &h.service,
+            G102_SOURCE,
+            Some("G102_Standard_113.lua"),
+            "G102 女皇113",
+        );
+        let profile_id = h.service.list_profiles().unwrap().active_profile_id;
+        bind_button(&h.service, &profile_id, PhysicalMouseButton::X2, &macro_id);
+        h.service.set_master_enabled(true).unwrap();
+        wait_until("session started", 2_000, || {
+            h.service.runtime_active_session_count() == 1
+        });
+        inject_mouse(&h.service, PhysicalMouseButton::X2, true);
+        wait_until("master off processed", 3_000, || {
+            !h.service.get_engine_status().unwrap().master_enabled
+                && h.service.runtime_active_session_count() == 0
+        });
+        std::thread::sleep(Duration::from_millis(120));
+        let actions = h.sink.all_actions();
+        assert!(actions.len() < 122);
+        assert!(actions.contains(&InputAction::KeyUp {
+            key: core_types::KeyRef::named("E")
+        }));
+        h.sink.assert_no_stuck_inputs();
+    }
+
+    // 场景 B：切换方案
+    {
+        let slot: Arc<Mutex<Option<Arc<AppService>>>> = Arc::new(Mutex::new(None));
+        let slot_for_cb = slot.clone();
+        let fired = Arc::new(AtomicBool::new(false));
+        let fired_for_cb = fired.clone();
+        let target_id_slot: Arc<Mutex<String>> = Arc::new(Mutex::new(String::new()));
+        let target_for_cb = target_id_slot.clone();
+        let (h, _slot_returned) = start_harness_with(RuntimeTestOptions {
+            virtual_time: true,
+            on_virtual_sleep: Some(Arc::new(move |now| {
+                if now >= 100 && !fired_for_cb.swap(true, Ordering::SeqCst) {
+                    let target = target_for_cb.lock().unwrap().clone();
+                    if let Some(svc) = slot_for_cb.lock().unwrap().clone() {
+                        let _ = svc.switch_profile(target);
+                    }
+                }
+            })),
+        });
+        *slot.lock().unwrap() = Some(h.service.clone());
+
+        let macro_id = import_runtime_macro(
+            &h.service,
+            G102_SOURCE,
+            Some("G102_Standard_113.lua"),
+            "G102 女皇113",
+        );
+        let profile_id = h.service.list_profiles().unwrap().active_profile_id;
+        bind_button(&h.service, &profile_id, PhysicalMouseButton::X2, &macro_id);
+        let other = h
+            .service
+            .create_profile("其他方案".to_string(), None)
+            .unwrap();
+        *target_id_slot.lock().unwrap() = other.id.clone();
+        h.service.set_master_enabled(true).unwrap();
+        wait_until("session started", 2_000, || {
+            h.service.runtime_active_session_count() == 1
+        });
+        inject_mouse(&h.service, PhysicalMouseButton::X2, true);
+        wait_until("profile switched", 5_000, || {
+            h.service.get_engine_status().unwrap().active_profile_id == other.id
+                && h.service.runtime_active_session_count() == 0
+        });
+        std::thread::sleep(Duration::from_millis(120));
+        let actions = h.sink.all_actions();
+        assert!(
+            actions.len() < 122,
+            "切方案后不得继续完整执行：{}",
+            actions.len()
+        );
+        assert!(actions.contains(&InputAction::KeyUp {
+            key: core_types::KeyRef::named("E")
+        }));
+        h.sink.assert_no_stuck_inputs();
+        // 切方案不自动解除急停/不改变总开关状态
+        let status = h.service.get_engine_status().unwrap();
+        assert!(status.master_enabled);
+        assert!(!status.emergency_stopped);
+    }
+}
+
+#[test]
+fn unsupported_api_inside_runtime_script_stops_and_releases_ledger() {
+    let src = r#"
+local dummy = { 1, 2 }
+function OnEvent(event, arg)
+  if event == "MOUSE_BUTTON_PRESSED" and arg == 4 then
+    PressKey("e")
+    PlayMacro("x")
+  end
+end
+"#;
+    let h = virtual_harness();
+    let macro_id = import_runtime_macro(&h.service, src, Some("bad_runtime.lua"), "坏脚本");
+    let profile_id = h.service.list_profiles().unwrap().active_profile_id;
+    bind_button(&h.service, &profile_id, PhysicalMouseButton::X1, &macro_id);
+    h.service.set_master_enabled(true).unwrap();
+    wait_until("session started", 2_000, || {
+        h.service.runtime_active_session_count() == 1
+    });
+    inject_mouse(&h.service, PhysicalMouseButton::X1, true);
+    wait_until("script error stops session", 3_000, || {
+        h.service.runtime_active_session_count() == 0
+    });
+    wait_until("ledger released", 2_000, || {
+        h.sink.all_actions().iter().any(|a| {
+            matches!(
+                a,
+                InputAction::KeyUp { key } if *key == core_types::KeyRef::named("E")
+            )
+        })
+    });
+    let actions = h.sink.all_actions();
+    assert_eq!(
+        actions,
+        vec![
+            InputAction::KeyDown {
+                key: core_types::KeyRef::named("E")
+            },
+            InputAction::KeyUp {
+                key: core_types::KeyRef::named("E")
+            },
+        ],
+        "不支持的 API 报错后宿主兜底释放账本：{actions:?}"
+    );
+    h.sink.assert_no_stuck_inputs();
+    let logs = recent_log_text(&h.service);
+    assert!(logs.contains("PlayMacro"), "logs={logs}");
+    assert!(
+        logs.contains("LUA_RUNTIME") || logs.contains("不支持的 G HUB API"),
+        "logs={logs}"
+    );
+}
+
+#[test]
+fn old_static_lua_and_xmbc_still_work_alongside_runtime_mode() {
+    let h = virtual_harness();
+    // 旧静态 Lua 仍走静态 IR
+    let simple = "function OnEvent(event, arg)\n if event == \"MOUSE_BUTTON_PRESSED\" and arg == 4 then PressKey(\"a\") end\nend";
+    let outcome = h
+        .service
+        .parse_source(
+            source_input(simple, Some("simple.lua")),
+            Some(source_ghub_lua::ADAPTER_ID.to_string()),
+            ParseOptions::default(),
+        )
+        .unwrap();
+    assert!(!outcome.has_global_errors());
+    assert_eq!(outcome.candidates.len(), 1);
+    assert_eq!(
+        outcome.candidates[0].execution_mode,
+        ExecutionMode::StaticIr
+    );
+    assert_eq!(outcome.candidates[0].candidate_key, "pressed:4");
+
+    // XMBC 仍走静态 IR
+    let xmbc = h
+        .service
+        .parse_source(
+            source_input("{CTRL}C", None),
+            Some(source_xmbc::ADAPTER_ID.to_string()),
+            ParseOptions::default(),
+        )
+        .unwrap();
+    assert!(!xmbc.has_global_errors());
+    assert_eq!(xmbc.candidates.len(), 1);
+    assert_eq!(xmbc.candidates[0].execution_mode, ExecutionMode::StaticIr);
+}

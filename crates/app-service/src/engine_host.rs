@@ -16,8 +16,9 @@ use std::time::{Duration, Instant};
 use arc_swap::ArcSwap;
 use core_types::{
     ApiError, Clock, EngineControlCommand, EngineNotification, EngineRunState,
-    EngineRunState as ERun, EngineStatusDto, InputAction, InputSink, LogLevel, MacroEngine,
-    MacroRunSummary, ProfileSwitchSource, RuntimeRoutingTable, SendMeta, TasksChangedEvent,
+    EngineRunState as ERun, EngineStatusDto, HookEvent, HookEventKind, InputAction, InputSink,
+    LogLevel, MacroEngine, MacroRunSummary, ProfileSwitchSource, RuntimeRoutingTable, SendMeta,
+    TasksChangedEvent,
 };
 use crossbeam_channel::{Receiver, Sender, TryRecvError};
 use engine::EngineCore;
@@ -112,6 +113,10 @@ pub struct EngineHostContext {
     pub shell_hooks: Arc<dyn ShellHooks>,
     pub shutdown: Arc<AtomicBool>,
     pub recent_runs: Arc<Mutex<std::collections::VecDeque<MacroRunSummary>>>,
+    /// 物理鼠标按下位掩码（阶段 0 沙箱运行时 `IsMouseButtonPressed` 数据源；排除注入事件）。
+    pub physical_mouse: Arc<AtomicU8>,
+    /// 沙箱运行时会话管理器（阶段 0）。
+    pub runtime_manager: Arc<crate::runtime_manager::RuntimeManager>,
 }
 
 pub struct EngineHostChannels {
@@ -119,6 +124,29 @@ pub struct EngineHostChannels {
     pub hotkey_rx: Receiver<HotkeyAction>,
     pub release_rx: Receiver<core_types::HookEvent>,
     pub normal_rx: Receiver<core_types::HookEvent>,
+    /// 沙箱运行时控制/动作通道（Start/Actions/End 有序处理）。
+    pub runtime_rx: Receiver<EngineControlCommand>,
+}
+
+const RUNTIME_BATCH_LIMIT: usize = 512;
+
+fn update_physical_mouse_mask(mask: &AtomicU8, ev: &HookEvent) {
+    if ev.is_injected() || ev.is_self_injected() {
+        return;
+    }
+    match ev.kind {
+        HookEventKind::MouseDown => {
+            if let Some(b) = ev.mouse_button_from_code() {
+                mask.fetch_or(1_u8 << b.index(), Ordering::SeqCst);
+            }
+        }
+        HookEventKind::MouseUp => {
+            if let Some(b) = ev.mouse_button_from_code() {
+                mask.fetch_and(!(1_u8 << b.index()), Ordering::SeqCst);
+            }
+        }
+        _ => {}
+    }
 }
 
 fn clear_hook_suppression(hook_handle: &Mutex<Option<HookHandle>>) {
@@ -196,6 +224,11 @@ fn schedule_hotkey_profile_switch(
             "热键切换方案",
         );
         clear_hook_suppression(&ctx.hook_handle);
+        // 运行时会话切换在独立线程执行（避免引擎宿主线程内等待会话线程退出造成阻塞）。
+        let rm = ctx.runtime_manager.clone();
+        let _ = std::thread::Builder::new()
+            .name("macrobridge-runtime-sync".to_string())
+            .spawn(move || rm.on_profile_switched());
     }
 }
 
@@ -327,6 +360,7 @@ pub fn run_engine_host(
         hotkey_rx,
         release_rx,
         normal_rx,
+        runtime_rx,
     } = ch;
 
     let mut notes: Vec<EngineNotification> = Vec::with_capacity(128);
@@ -412,10 +446,22 @@ pub fn run_engine_host(
         // 倒计时到期的真实测试：在排空取消/急停之后触发，防止同批取消后仍发 RunMacroOnce。
         fire_due_live_test(&mut engine, &ctx, &mut notes);
 
+        // 1.5 沙箱运行时控制/动作批次（在控制命令之后、钩子事件之前处理）。
+        for _ in 0..RUNTIME_BATCH_LIMIT {
+            match runtime_rx.try_recv() {
+                Ok(cmd) => {
+                    engine.handle_control(cmd, &mut notes);
+                }
+                Err(TryRecvError::Empty) => break,
+                Err(TryRecvError::Disconnected) => break,
+            }
+        }
+
         // 2. Release 保留队列优先排空（有界批次防极端洪峰单轮过长，剩余下轮立即继续）。
         for _ in 0..RELEASE_BATCH_LIMIT {
             match release_rx.try_recv() {
                 Ok(ev) => {
+                    update_physical_mouse_mask(&ctx.physical_mouse, &ev);
                     engine.handle_hook_event(&ev, &mut notes);
                 }
                 Err(TryRecvError::Empty) => break,
@@ -426,6 +472,7 @@ pub fn run_engine_host(
         for _ in 0..NORMAL_BATCH_LIMIT {
             match normal_rx.try_recv() {
                 Ok(ev) => {
+                    update_physical_mouse_mask(&ctx.physical_mouse, &ev);
                     engine.handle_hook_event(&ev, &mut notes);
                 }
                 Err(TryRecvError::Empty) => break,
@@ -448,6 +495,11 @@ pub fn run_engine_host(
         // 同步钩子路由快照与实时状态快照。
         let stats = engine.runtime_stats();
         let tasks = engine.running_tasks();
+        {
+            let active_ids: std::collections::HashSet<String> =
+                tasks.iter().map(|t| t.task_id.clone()).collect();
+            ctx.runtime_manager.stop_missing_from_engine(&active_ids);
+        }
         log_macro_task_starts(&ctx, &tasks, &mut seen_task_ids, &mut start_log_at);
         let (sync_key, routing_table) = {
             let cfg = lock_or_recover(&ctx.shared_config);
@@ -608,6 +660,7 @@ pub fn run_engine_host(
             || !hotkey_rx.is_empty()
             || !release_rx.is_empty()
             || !normal_rx.is_empty()
+            || !runtime_rx.is_empty()
         {
             Some(0)
         } else {
@@ -899,6 +952,14 @@ fn process_notifications(
                 profile_events_for_hooks.push(ev);
                 *status_dirty = true;
                 *force_status_emit = true;
+            }
+            EngineNotification::RuntimeEvent {
+                macro_id,
+                event,
+                arg,
+            } => {
+                ctx.runtime_manager
+                    .dispatch_engine_event(macro_id, event.clone(), *arg);
             }
         }
     }

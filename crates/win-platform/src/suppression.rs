@@ -244,6 +244,7 @@ pub(crate) mod test_support {
             program: None,
             on_press_program: None,
             on_release_program: None,
+            runtime_macro_id: None,
         }
     }
 
@@ -653,6 +654,22 @@ mod tests {
         assert_eq!(s.suppressed_mouse_mask(), 0);
         assert_eq!(s.ident_suppressed_mouse_mask(), 0);
         assert!(!s.on_mouse_button_ident(PhysicalMouseButton::Right, false));
+        assert!(!s.on_mouse_button(PhysicalMouseButton::X1, false, &r));
+    }
+
+    #[test]
+    fn runtime_route_binding_still_swallows_original_with_paired_up_and_clear() {
+        let mut s = SuppressionState::new();
+        let mut r = base_routing(true);
+        let mut route = make_route(TriggerSpec::mouse(PhysicalMouseButton::X1), true);
+        route.runtime_macro_id = Some("runtime-macro-1".to_string());
+        route.program = None;
+        r.mouse_routes[PhysicalMouseButton::X1.index()] = Some(route);
+        assert!(s.on_mouse_button(PhysicalMouseButton::X1, true, &r));
+        assert!(s.on_mouse_button(PhysicalMouseButton::X1, false, &r));
+        assert_eq!(s.suppressed_mouse_mask(), 0);
+        assert!(s.on_mouse_button(PhysicalMouseButton::X1, true, &r));
+        s.clear_all_suppression();
         assert!(!s.on_mouse_button(PhysicalMouseButton::X1, false, &r));
     }
 

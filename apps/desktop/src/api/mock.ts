@@ -736,6 +736,7 @@ export function createMockTransport(): IpcTransport {
       referenceCount: refCount,
       referencingProfileNames: [...refNames],
       nodeCount: countNodes(m.program.root),
+      executionMode: m.executionMode ?? "staticIr",
     };
   }
 
@@ -1028,6 +1029,46 @@ export function createMockTransport(): IpcTransport {
         code: "LUA_NO_ON_EVENT",
         message: "未找到 OnEvent(event, arg) 入口函数，无法提取按键分支（Mock 提示）",
         suggestion: "罗技 G HUB Lua 脚本需包含 function OnEvent(event, arg) ... end",
+      });
+      return outcome;
+    }
+    // 复杂状态机脚本（顶层表 + while 轮询等）→ 沙箱运行时候选（Mock 演示；真实判定由 Rust 适配器完成）。
+    if (/(^|\n)\s*local\s+\w+\s*=\s*\{/.test(text) && /\bwhile\b/.test(text)) {
+      const commentMatch = text.match(/^\s*--\s*(.+)$/m);
+      const suggested =
+        (commentMatch ? commentMatch[1].split("|")[0].trim().slice(0, 48) : "") ||
+        "G HUB Lua 运行时脚本";
+      outcome.candidates.push({
+        candidateKey: "runtime:main",
+        suggestedName: suggested,
+        triggerHint: null,
+        defaultBindingSuggestion: {
+          mode: "onPress",
+          blockOriginal: false,
+          retriggerPolicy: "ignoreIfRunning",
+          repeatIntervalMs: 10,
+          intervalIncludesBodyDelay: true,
+        },
+        suggestBlockOriginal: false,
+        program: { irVersion: 1, root: { type: "sequence", steps: [] } },
+        previewSteps: [],
+        estimatedLeafActions: 0,
+        xmbcPreview: {
+          exportable: false,
+          previewText: null,
+          message: "沙箱运行时脚本按事件动态执行，不转换为静态 IR，不支持步骤预览与 XMBC 导出",
+          diagnostics: [],
+        },
+        diagnostics: [
+          {
+            severity: "warning",
+            code: "LUA_RUNTIME_MODE",
+            message:
+              "已识别为复杂 G HUB Lua 脚本，将使用沙箱运行时模式（Lua 5.1 隔离执行）运行（Mock 示例）；不会转换为静态 IR，不支持步骤编辑与 XMBC 导出",
+          },
+        ],
+        downgradeNotes: [],
+        executionMode: "luaRuntime",
       });
       return outcome;
     }
@@ -1385,6 +1426,7 @@ export function createMockTransport(): IpcTransport {
             adapterId: m.origin.adapterId,
             nodeCount: countNodes(m.program.root),
             referenceCount: referenceCount(m.id),
+            executionMode: m.executionMode ?? "staticIr",
           };
           return m.triggerHint ? { ...summary, triggerHint: m.triggerHint } : summary;
         });
@@ -1445,6 +1487,7 @@ export function createMockTransport(): IpcTransport {
             defaults: { clickHoldMs: a.req.options.clickHoldMs ?? 10 },
             program: structuredClone(cand.program),
             sourceText: a.req.input.text,
+            executionMode: cand.executionMode ?? "staticIr",
           };
           staged.push(m);
         }
@@ -1457,6 +1500,12 @@ export function createMockTransport(): IpcTransport {
       case "apply_macro_ir_draft": {
         const a = args as CommandArgs<"apply_macro_ir_draft">;
         const m = requireMacro(a.id);
+        if ((m.executionMode ?? "staticIr") === "luaRuntime") {
+          throw new ApiRequestError(
+            "CONFIG_SCHEMA_INVALID",
+            "沙箱运行时脚本按事件动态执行，不支持静态 IR 步骤编辑",
+          );
+        }
         const draft = a.draftIr as { root?: IrNode; irVersion?: number } | null;
         if (!draft || typeof draft !== "object" || !draft.root) {
           throw new ApiRequestError("IR_VALIDATION_FAILED", "草稿 IR 缺少 root 字段", {
@@ -1479,6 +1528,12 @@ export function createMockTransport(): IpcTransport {
       case "recompile_macro_from_xmbc": {
         const a = args as CommandArgs<"recompile_macro_from_xmbc">;
         const m = requireMacro(a.id);
+        if ((m.executionMode ?? "staticIr") === "luaRuntime") {
+          throw new ApiRequestError(
+            "CONFIG_SCHEMA_INVALID",
+            "沙箱运行时脚本不支持用 XMBC 文本重编译（请编辑 Lua 原文）",
+          );
+        }
         const outcome = makeXmbcCandidate(a.source);
         if (outcome.candidates.length === 0 || outcome.diagnostics.some((d) => d.severity === "error")) {
           throw new ApiRequestError(
@@ -1545,6 +1600,22 @@ export function createMockTransport(): IpcTransport {
       case "export_macro_xmbc": {
         const a = args as CommandArgs<"export_macro_xmbc">;
         const m = requireMacro(a.id);
+        if ((m.executionMode ?? "staticIr") === "luaRuntime") {
+          return {
+            macroId: m.id,
+            ok: false,
+            text: null,
+            byteLength: 0,
+            message: "沙箱运行时脚本不支持 XMBC 导出/静态步骤编辑（由隔离 Lua 运行时执行）",
+            diagnostics: [
+              {
+                severity: "error",
+                code: "XMBC_EXPORT_UNSUPPORTED",
+                message: "沙箱运行时脚本（Lua 5.1）按事件动态执行，不是固定线性指令，无法导出为 XMBC 文本",
+              },
+            ],
+          };
+        }
         const exp = mockExportXmbcText(m.program);
         if (!exp.ok) {
           return {
@@ -1763,6 +1834,22 @@ export function createMockTransport(): IpcTransport {
         const a = args as CommandArgs<"dry_run_macro">;
         const m = requireMacro(a.id);
         const skip = a.skipDelays ?? true;
+        if ((m.executionMode ?? "staticIr") === "luaRuntime") {
+          return {
+            macroId: m.id,
+            skipDelays: skip,
+            completed: false,
+            truncated: false,
+            virtualDurationMs: 0,
+            displayDurationMs: 0,
+            elapsedWallMicros: 0,
+            actionCount: 0,
+            actions: [],
+            notes: [
+              "沙箱运行时脚本按事件动态执行（含状态机/物理按键查询），无法静态 DryRun 推演；请绑定触发键后通过真实触发流程验证（Mock 提示）",
+            ],
+          };
+        }
         const actions: DryRunActionDto[] = [];
         let virtualTime = 0;
         let displayTime = 0;
@@ -1889,6 +1976,12 @@ export function createMockTransport(): IpcTransport {
       case "test_macro_live": {
         const a = args as CommandArgs<"test_macro_live">;
         const m = requireMacro(a.id);
+        if ((m.executionMode ?? "staticIr") === "luaRuntime") {
+          throw new ApiRequestError(
+            "CONFIG_SCHEMA_INVALID",
+            "沙箱运行时脚本依赖真实物理按键状态与事件流，不支持静态真实测试倒计时；请绑定触发键后在目标窗口直接验证",
+          );
+        }
         if (state.emergencyStopped || state.runState === "emergencyStopped") {
           throw new ApiRequestError("ENGINE_EMERGENCY_STOPPED", "当前处于紧急停止保护状态，请先开启顶部总开关恢复后再进行真实测试");
         }

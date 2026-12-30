@@ -1487,6 +1487,14 @@
       ],
       "type": "object"
     },
+    "ExecutionMode": {
+      "description": "宏执行模式（ADR 0009）：默认 `staticIr`（旧配置/旧 JSON 缺省值），`luaRuntime` 为沙箱运行时脚本。",
+      "enum": [
+        "staticIr",
+        "luaRuntime"
+      ],
+      "type": "string"
+    },
     "ExportPreviewStatus": {
       "properties": {
         "diagnostics": {
@@ -2493,6 +2501,15 @@
         "defaults": {
           "$ref": "#/definitions/MacroDefaults"
         },
+        "executionMode": {
+          "allOf": [
+            {
+              "$ref": "#/definitions/ExecutionMode"
+            }
+          ],
+          "default": "staticIr",
+          "description": "执行模式（阶段 0 新增，缺省 `staticIr` 保证旧配置与旧 JSON 兼容）。"
+        },
         "id": {
           "type": "string"
         },
@@ -2552,6 +2569,14 @@
       "properties": {
         "defaults": {
           "$ref": "#/definitions/MacroDefaults"
+        },
+        "executionMode": {
+          "allOf": [
+            {
+              "$ref": "#/definitions/ExecutionMode"
+            }
+          ],
+          "default": "staticIr"
         },
         "id": {
           "type": "string"
@@ -2648,6 +2673,14 @@
       "properties": {
         "adapterId": {
           "type": "string"
+        },
+        "executionMode": {
+          "allOf": [
+            {
+              "$ref": "#/definitions/ExecutionMode"
+            }
+          ],
+          "default": "staticIr"
         },
         "id": {
           "type": "string"
@@ -2903,6 +2936,15 @@
           "format": "uint64",
           "minimum": 0,
           "type": "integer"
+        },
+        "executionMode": {
+          "allOf": [
+            {
+              "$ref": "#/definitions/ExecutionMode"
+            }
+          ],
+          "default": "staticIr",
+          "description": "候选执行模式（阶段 0 新增，缺省 `staticIr` 保证旧 JSON 兼容）。"
         },
         "previewSteps": {
           "items": {

@@ -58,8 +58,140 @@ impl MacroSourceAdapter for GhubLuaAdapter {
     }
 
     fn parse(&self, input: &SourceInput, options: &ParseOptions) -> ParseOutcome {
-        parse_source_impl(&input.text, options)
+        parse_source_impl(&input.text, options, input.file_name.as_deref())
     }
+}
+
+/// 已知但 MVP 沙箱运行时白名单之外的 G HUB API（仅用于导入提示，不阻止运行时候选）。
+const RUNTIME_UNSUPPORTED_API_HINTS: &[&str] = &[
+    "PlayMacro",
+    "PressMacro",
+    "ReleaseMacro",
+    "AbortMacro",
+    "SetBacklightColor",
+    "OutputLCDMessage",
+    "SetMouseDPITable",
+    "SetMouseDPITableIndex",
+    "MoveMouseRelative",
+    "MoveMouseTo",
+    "MoveMouseToVirtual",
+    "MoveMouseWheel",
+    "GetDate",
+    "GetMousePosition",
+    "GetMKeyState",
+    "SetMKeyState",
+    "IsModifierPressed",
+    "IsKeyLockOn",
+    "ClearLog",
+];
+
+/// 判断静态编译失败是否应降级为「G HUB Lua 沙箱运行时候选」（ADR 0009）。
+///
+/// 仅在以下条件同时满足时启用，避免改变旧静态子集对简单片段的拒绝行为：
+/// 1. 已通过 Lua 5.1 语法/AST/大小/行宽/词法护栏检查且存在唯一全局 `OnEvent`；
+/// 2. 静态全局错误全部来自表构造与顶层循环限制（`LUA_UNSUPPORTED_TABLE` / `LUA_UNSUPPORTED_LOOP_KIND`）；
+/// 3. 至少存在一处表构造错误，且源码包含至少一个键鼠动作/延时 API 调用（排除空壳 `local t = {}` 片段）。
+fn runtime_fallback_eligible(source: &str, global_errors: &[Diagnostic]) -> bool {
+    if global_errors.is_empty() {
+        return false;
+    }
+    let has_table_error = global_errors
+        .iter()
+        .any(|d| d.code == codes::LUA_UNSUPPORTED_TABLE);
+    if !has_table_error {
+        return false;
+    }
+    let only_static_limits = global_errors.iter().all(|d| {
+        matches!(
+            d.code.as_str(),
+            codes::LUA_UNSUPPORTED_TABLE | codes::LUA_UNSUPPORTED_LOOP_KIND
+        )
+    });
+    if !only_static_limits {
+        return false;
+    }
+    [
+        "PressMouseButton(",
+        "ReleaseMouseButton(",
+        "PressAndReleaseMouseButton(",
+        "PressKey(",
+        "ReleaseKey(",
+        "PressAndReleaseKey(",
+        "Sleep(",
+        "IsMouseButtonPressed(",
+    ]
+    .iter()
+    .any(|needle| source.contains(needle))
+}
+
+fn derive_runtime_suggested_name(source: &str, file_name: Option<&str>) -> String {
+    if let Some(name) = file_name {
+        let trimmed = name.trim();
+        let stem = trimmed
+            .rsplit_once('.')
+            .map(|(s, _)| s)
+            .unwrap_or(trimmed)
+            .trim();
+        if !stem.is_empty() {
+            return stem.chars().take(64).collect();
+        }
+    }
+    for line in source.lines().take(5) {
+        let t = line.trim();
+        if let Some(rest) = t.strip_prefix("--") {
+            let rest = rest.trim().trim_start_matches('-').trim();
+            if !rest.is_empty() {
+                let head = rest.split('|').next().unwrap_or(rest).trim();
+                let candidate: String = head.chars().take(48).collect();
+                if !candidate.is_empty() {
+                    return candidate;
+                }
+            }
+        }
+        if !t.is_empty() && !t.starts_with("--") {
+            break;
+        }
+    }
+    "G HUB Lua 运行时脚本".to_string()
+}
+
+fn build_runtime_candidate(source: &str, file_name: Option<&str>) -> ParsedMacroCandidate {
+    let suggested_name = derive_runtime_suggested_name(source, file_name);
+    let mut cand = ParsedMacroCandidate::new(
+        "runtime:main",
+        suggested_name,
+        core_types::IrProgram::sequence(Vec::new()),
+        ExportPreviewStatus {
+            exportable: false,
+            preview_text: None,
+            message: Some(
+                "沙箱运行时脚本按事件动态执行，不转换为静态 IR，不支持步骤预览与 XMBC 导出"
+                    .to_string(),
+            ),
+            diagnostics: Vec::new(),
+        },
+        core_types::BindingDefaults::for_mode_and_trigger(PlaybackMode::OnPress, None),
+    );
+    cand.execution_mode = core_types::ExecutionMode::LuaRuntime;
+    cand.diagnostics.push(Diagnostic::warning(
+        "LUA_RUNTIME_MODE",
+        "已识别为复杂 G HUB Lua 脚本，将使用沙箱运行时模式（Lua 5.1 隔离执行）运行；不会转换为静态 IR，不支持步骤编辑与 XMBC 导出",
+    ));
+    let mentions: Vec<&str> = RUNTIME_UNSUPPORTED_API_HINTS
+        .iter()
+        .copied()
+        .filter(|name| source.contains(name))
+        .collect();
+    if !mentions.is_empty() {
+        cand.diagnostics.push(Diagnostic::warning(
+            "LUA_RUNTIME_UNSUPPORTED_API_HINT",
+            format!(
+                "脚本引用了沙箱白名单之外的 G HUB API：{}；运行到这些调用时会明确报错并停止（不会静默忽略）",
+                mentions.join("、")
+            ),
+        ));
+    }
+    cand
 }
 
 fn detect_lua_source(text: &str) -> DetectionResult {
@@ -1885,7 +2017,11 @@ fn program_has_matching_press(
     false
 }
 
-fn parse_source_impl(source: &str, options: &ParseOptions) -> ParseOutcome {
+fn parse_source_impl(
+    source: &str,
+    options: &ParseOptions,
+    file_name: Option<&str>,
+) -> ParseOutcome {
     let base_outcome = || ParseOutcome::new(ADAPTER_ID, ADAPTER_VERSION);
     let request_id = options.request_id.as_deref();
     if let Some(id) = request_id {
@@ -2305,6 +2441,18 @@ fn parse_source_impl(source: &str, options: &ParseOptions) -> ParseOutcome {
     }
 
     if !global_errors.is_empty() {
+        let on_event_ok = on_event_decls.len() == 1 && local_onevent_count == 0;
+        if on_event_ok && runtime_fallback_eligible(source, &global_errors) {
+            let mut out = ParseOutcome::new(ADAPTER_ID, ADAPTER_VERSION);
+            let cand = build_runtime_candidate(source, file_name);
+            out.diagnostics.push(Diagnostic::info(
+                "LUA_RUNTIME_MODE",
+                "复杂 G HUB Lua 脚本（含表/状态机/动态循环等）已降级为沙箱运行时候选；运行行为由隔离的 Lua 5.1 运行时执行",
+            ));
+            out.candidates.push(cand);
+            out.enable_primary_mouse_button_events = top_primary_mouse;
+            return out;
+        }
         let mut out = ParseOutcome::new(ADAPTER_ID, ADAPTER_VERSION);
         out.diagnostics = global_errors;
         out.enable_primary_mouse_button_events = top_primary_mouse;

@@ -1,0 +1,74 @@
+# ADR 0009：G HUB Lua 沙箱运行时模式（`executionMode = "luaRuntime"`）
+
+- **状态**：已接受（阶段 0，修订 ADR 0001 2.2 的“永不创建 Lua 虚拟机”条款）
+- **日期**：2026-12-30
+- **关联**：`crates/ghub-lua-runtime`、`crates/source-ghub-lua`、`crates/app-service/src/runtime_manager.rs`、`crates/engine`、`crates/core-types`
+
+## 1. 背景
+
+原 `source-ghub-lua` 静态子集只解析 AST 并静态展开（ADR 0001 2.2 明确“不建 Lua VM”）。真实复杂脚本
+（例如 `G102_Standard_113.lua`：顶层表状态机、闭包、动态 `while` 轮询、`pcall`、可变全局、动态参数
+`Sleep`/API）无法静态展开，且逐条补静态支持等于手写半个 Lua 解释器。经用户确认，新增独立的
+**「G HUB Lua 沙箱运行时模式」**：在严格隔离的 Lua 5.1 沙箱中真正执行脚本，并接入既有触发、输入账本、
+限流、急停、方案切换与日志体系。
+
+## 2. 决策
+
+1. **静态路径保持不变**：静态可编译脚本仍优先走原静态 IR 路径（`executionMode = "staticIr"`，默认值），
+   既有静态 Lua/XMBC 语义与测试不回归。
+2. **运行时候选降级（`source-ghub-lua`）**：当静态编译仅因静态子集限制失败（全局错误仅含
+   `LUA_UNSUPPORTED_TABLE` / `LUA_UNSUPPORTED_LOOP_KIND` 且至少含表构造错误、源码包含键鼠动作/延时 API、
+   语法合法且存在唯一全局 `OnEvent`）时，返回单个 `candidateKey = "runtime:main"`、
+   `executionMode = "luaRuntime"` 的运行时候选：空 `sequence` 占位、无阻塞 Error、Warning `LUA_RUNTIME_MODE`
+   说明不转静态 IR / 不支持步骤编辑与 XMBC 导出。语法错误、无 `OnEvent`、超大小/超长行、AST/词法护栏失败、
+   以及旧测试覆盖的简单片段仍按原静态规则拒绝。
+3. **新 crate `ghub-lua-runtime`**：`#![forbid(unsafe_code)]`，仅依赖 `core-types` + `mlua`（Lua 5.1 语义，
+   `lua51 + vendored`，关闭默认特性）。公开 API 为 `RuntimeEngine::load/dispatch_event` 与 `RuntimeHost` trait；
+   所有键鼠动作/延时/物理按键查询/日志通过 `RuntimeHost` 回调宿主，不直接调用系统 API。
+4. **沙箱安全边界**：
+   - 仅加载 `table`/`string`/`math` 标准库与基础函数（`pcall`/`xpcall`/`error`/`assert`/`type`/`tostring`/
+     `tonumber`/`select`/`pairs`/`ipairs`/`next`/`unpack`）；加载后显式将 `io/os/package/debug/require/dofile/
+     loadfile/load/loadstring/collectgarbage/module/newproxy/getfenv/setfenv/coroutine/print` 置 nil；
+   - 内存上限默认 32 MiB（`mlua::Lua::set_memory_limit`）；单次 `OnEvent` 最长执行 10 分钟（每事件重置截止时间）；
+   - 每 1000 条 Lua 指令的计数 hook 检查取消标志与截止时间，`while true do end` 可在毫秒级打断；
+   - 已知但不在白名单的 G HUB API（`PlayMacro`/`SetBacklightColor`/`OutputLCDMessage`/`MoveMouse*` 等）
+     安装显式报错桩：调用即产生明确 Lua 错误、记录致命错误并终止会话；未列出的全局为 nil，调用产生 Lua 错误；
+   - `Sleep(ms)` 只接受 `0..=600000` 整数，生产宿主用 condvar 可中断等待（取消立即唤醒，不占 CPU）；
+   - 所有跨 FFI 的 Rust 回调避免 `unwrap/expect/panic`；`mlua` 默认 `catch_rust_panics` 保证 Rust panic 不跨边界。
+5. **G HUB API 白名单与编号防混淆**：
+   - 动作：`PressMouseButton`/`ReleaseMouseButton`/`PressAndReleaseMouseButton`（1 左/2 中/3 右/4 X1/5 X2，
+     复用 `core_types::ghub::map_ghub_action_button_with_map` 并支持设置中的 `ghubActionButtonMap` 覆盖）；
+   - 键盘：`PressKey`/`ReleaseKey`/`PressAndReleaseKey`（字符串走 `resolve_ghub_key_name`，整数走
+     `resolve_ghub_scancode`）；
+   - 状态：`IsMouseButtonPressed(1..=5)` 按官方事件编号 1 左/2 右/3 中/4 X1/5 X2（与动作编号 2/3 相反，
+     复用 `map_ghub_event_arg_to_trigger_mouse`），读取**物理**按键位掩码（排除本软件/第三方注入事件）；
+   - 时间/日志/事件：`Sleep`、`GetRunningTime`、`OutputLogMessage`（支持 printf 风格格式化并进入运行日志，
+     每会话限 400 行/500 字符）、`CancelDefaultEvent`（记录请求；原键拦截仍由绑定 `blockOriginal` 决定）。
+6. **线程与输入链路**：
+   - 每个激活方案中的每个运行时宏维护**一个** Lua 实例（同一脚本绑定 X1/X2 共用），实例只在专用 OS 线程
+     创建/运行/销毁，`RuntimeEngine` 为 `!Send`；事件经有界队列（64）串行派发，满则丢弃并节流告警；
+   - 脚本动作经 `app-service` 运行时通道提交给引擎 `StartRuntimeSession` / `RuntimeSessionActions` /
+     `EndRuntimeSession`：引擎为每个会话建立独立任务与输入账本，走现有令牌桶限流、`InputSink`/`SendMeta`/
+     `dwExtraInfo` 发送；`PressAndRelease*` 由宿主按 `settings.clickHoldMs` 展开为 down → 可中断保持等待 → up；
+   - 急停、总开关关闭、切换方案、停止任务、限流熔断、后端故障、退出、脚本错误时：引擎取消会话任务并
+     逆序释放账本全部未松开键鼠；运行时线程停止后续事件，尝试派发 `PROFILE_DEACTIVATED` 让脚本
+     `releaseHeldInputs`（急停/错误后仍以宿主账本兜底为准），最终 `MockInputSink::assert_no_stuck_inputs` 通过；
+   - 触发与路由：`RuntimeRoute.runtime_macro_id` 标记运行时绑定，`blockOriginal` 吞键由现有
+     `SuppressionState` 照常执行（按下/松开成对，切方案/急停 `clear_suppression` 清位）；引擎不为其生成
+     静态 IR 任务，仅向宿主发出 `EngineNotification::RuntimeEvent`（`MOUSE_BUTTON_PRESSED`/`RELEASED` arg 按事件映射；
+     键盘绑定转发 `KEY_PRESSED`/`KEY_RELEASED`，脚本可自行忽略）。
+7. **存储与兼容**：`MacroDefinition.executionMode`、`ParsedMacroCandidate.executionMode` 与
+   `MacroSummaryDto`/`MacroDetailDto.executionMode` 均 `#[serde(default)]` 缺省 `staticIr`，配置 schema 保持 v1；
+   运行时宏原文存 `sourceText`，`program` 为空 `sequence` 占位并由 `MacroDefinition::validate` 强制校验。
+   运行时宏禁止 `apply_macro_ir_draft` / `recompile_macro_from_xmbc` / `test_macro_live`（明确报错），
+   `export_macro_xmbc` 返回 `ok=false` + `XMBC_EXPORT_UNSUPPORTED`，`dry_run_macro` 返回 `completed=false` 与说明。
+8. **测试与基准约束**：全部自动测试不触碰真实 OS 键鼠；真实脚本在运行时 crate 以可控虚拟时钟宿主断言
+   e3aq = 70 动作 / 31 次左键 / 显式延迟 15,885 ms，eq = 67 动作 / 28 次左键 / 14,830 ms；`app-service`
+   集成测试用 `RuntimeTestOptions::virtual_time` 加速 15 秒脚本并验证松键停止、急停/总开关/切方案释放账本。
+
+## 3. 后果
+
+- 新增 `mlua 0.11.6`（`lua51 + vendored`）依赖，编译需 MSVC C 工具链（本机已有 VS 2022 Build Tools）。
+- 复杂 G HUB 脚本可以原样导入并在沙箱中运行；静态路径与 XMBC 导出不回归。
+- 运行时脚本依赖物理按键状态与真实事件流，因此不提供静态步骤编辑/XMBC 导出/DryRun/真实测试倒计时，
+  需要用户在目标应用中通过绑定触发键真机验证；沙箱白名单外 API 调用会明确报错并停止，不静默忽略。

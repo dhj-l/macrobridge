@@ -20,13 +20,14 @@ use core_types::{
     map_ghub_action_button_with_map, request_parse_cancel, unique_name, AdapterInfo, ApiError,
     AppConfig, AppSettings, Binding, CancelFlagGuard, Clock, CompiledProgram, ConfigBundle,
     Diagnostic, DryRunTraceDto, EngineControlCommand, EngineRunState, EngineStatusDto,
-    ExportPreviewStatus, ExportXmbcDto, HookEvent, HookEventKind, HookStatus, HotkeySettings,
-    ImportPreviewDto, ImportResolutionDto, InputSink, IrNode, IrProgram, KeyRef, LogEntryDto,
-    MacroDefaults, MacroDefinition, MacroDetailDto, MacroMouseButton, MacroSourceAdapter,
-    MacroSourceKind, MacroSummaryDto, OriginMetadata, ParseOptions, PhysicalMouseButton, Profile,
-    ProfileSwitchSource, ProfilesStateDto, ProgramValidator, RunningTaskDto, RuntimeRoutingTable,
-    SaveCandidateRequest, SaveCandidatesRequest, SelfTestEvent, SelfTestEventKind, SourceInput,
-    TestSessionDto, TestSessionStatus, MAX_BINDINGS_PER_PROFILE, MAX_MACROS, MAX_PROFILES,
+    ExecutionMode, ExportPreviewStatus, ExportXmbcDto, HookEvent, HookEventKind, HookStatus,
+    HotkeySettings, ImportPreviewDto, ImportResolutionDto, InputSink, IrNode, IrProgram, KeyRef,
+    LogEntryDto, MacroDefaults, MacroDefinition, MacroDetailDto, MacroMouseButton,
+    MacroSourceAdapter, MacroSourceKind, MacroSummaryDto, OriginMetadata, ParseOptions,
+    PhysicalMouseButton, Profile, ProfileSwitchSource, ProfilesStateDto, ProgramValidator,
+    RunningTaskDto, RuntimeRoutingTable, SaveCandidateRequest, SaveCandidatesRequest,
+    SelfTestEvent, SelfTestEventKind, SourceInput, TestSessionDto, TestSessionStatus,
+    MAX_BINDINGS_PER_PROFILE, MAX_MACROS, MAX_PROFILES,
 };
 use crossbeam_channel::{Receiver, Sender};
 use engine::EngineCore;
@@ -47,6 +48,7 @@ use crate::engine_host::{
 };
 use crate::live_test::{LiveTestRecord, LiveTestShared};
 use crate::logging::LogHub;
+use crate::runtime_manager::{RuntimeManager, RuntimeTestOptions};
 use crate::state::{AppEvent, ConfigState, EventSink, ShellHooks};
 
 /// 配置包/用户路径大小限制（契约 4.5：导出 5 MiB 内目标；导入同样限制 5 MiB 防超大文件占内存）。
@@ -67,6 +69,8 @@ pub struct AppServiceOptions {
     pub main_window_foreground_check: Arc<dyn Fn() -> bool + Send + Sync>,
     /// 覆盖 `EngineStatusDto.ui_access` 的真实令牌查询（仅测试/Mock 注入用；生产为 `None` 走 `has_ui_access()`）。
     pub ui_access_override: Option<bool>,
+    /// 阶段 0：沙箱运行时宿主测试选项（虚拟时钟；生产为 `None` 使用真实等待）。
+    pub runtime_test_options: Option<RuntimeTestOptions>,
 }
 
 impl AppServiceOptions {
@@ -86,6 +90,7 @@ impl AppServiceOptions {
             shell_hooks,
             main_window_foreground_check,
             ui_access_override: None,
+            runtime_test_options: None,
         }
     }
 }
@@ -125,6 +130,7 @@ pub struct AppService {
     engine_join: Mutex<Option<std::thread::JoinHandle<()>>>,
     monitor_stop_tx: Sender<()>,
     recent_runs: Arc<Mutex<std::collections::VecDeque<core_types::MacroRunSummary>>>,
+    runtime_manager: Arc<RuntimeManager>,
 }
 
 fn lock_or_poison<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
@@ -453,6 +459,17 @@ impl AppService {
         let live_test = Arc::new(LiveTestShared::new());
 
         let (ctrl_tx, ctrl_rx) = make_ctrl_channel();
+        let (runtime_tx, runtime_rx) = crossbeam_channel::bounded::<EngineControlCommand>(2_048);
+        let physical_mouse = Arc::new(AtomicU8::new(0));
+        let runtime_manager = Arc::new(RuntimeManager::new(
+            shared_config.clone(),
+            runtime_tx.clone(),
+            timer.clone(),
+            log_hub.clone(),
+            physical_mouse.clone(),
+            shutdown.clone(),
+            options.runtime_test_options.clone().unwrap_or_default(),
+        ));
         let queues = create_hook_event_queues();
         let (self_test_tx, self_test_rx) = crossbeam_channel::bounded::<HookEvent>(1_024);
         let input_switches = Arc::new(InputEventSwitches::new());
@@ -578,6 +595,8 @@ impl AppService {
             shell_hooks: options.shell_hooks.clone(),
             shutdown: shutdown.clone(),
             recent_runs: recent_runs.clone(),
+            physical_mouse: physical_mouse.clone(),
+            runtime_manager: runtime_manager.clone(),
         };
         let (ready_tx, ready_rx) = mpsc::sync_channel::<()>(1);
         let engine_channels = EngineHostChannels {
@@ -585,6 +604,7 @@ impl AppService {
             hotkey_rx: eng_hotkey_rx,
             release_rx: eng_release_rx,
             normal_rx: eng_normal_rx,
+            runtime_rx,
         };
         let engine_join = std::thread::Builder::new()
             .name("macrobridge-engine".to_string())
@@ -693,9 +713,11 @@ impl AppService {
             engine_join: Mutex::new(Some(engine_join)),
             monitor_stop_tx,
             recent_runs,
+            runtime_manager,
         });
 
         let _ = ready_rx.recv_timeout(Duration::from_secs(5));
+        service.runtime_manager.sync_active_profile();
         service.log_hub.info(format!(
             "MacroBridge 服务已启动（数据目录：{}；初始运行时总开关={}）",
             service.data_dir.display(),
@@ -749,6 +771,8 @@ impl AppService {
         );
         self.live_test.mark_shutdown();
         self.force_disable_mouse_identification("退出流程");
+        // 1.5 停止全部沙箱运行时会话（引擎仍存活以接收 PROFILE_DEACTIVATED 期间的动作并兜底释放账本）。
+        self.runtime_manager.shutdown();
 
         // 2. 置停机标志并唤醒所有挂起中的线程。
         self.shutdown.store(true, Ordering::Release);
@@ -975,7 +999,7 @@ impl AppService {
             return Err(ApiError::from_diagnostics(outcome.diagnostics));
         }
         for cand in &mut outcome.candidates {
-            if !cand.has_errors() {
+            if !cand.has_errors() && cand.execution_mode == ExecutionMode::StaticIr {
                 let exp = export_xmbc(&cand.program);
                 cand.xmbc_preview = ExportPreviewStatus::from_export(&exp);
             }
@@ -1073,8 +1097,10 @@ impl AppService {
                 )
                 .with_details(serde_json::json!({ "diagnostics": diags })));
             }
-            if let Err(ir_errs) = ProgramValidator::validate(&cand.program) {
-                return Err(ApiError::from_diagnostics(ir_errs));
+            if cand.execution_mode == ExecutionMode::StaticIr {
+                if let Err(ir_errs) = ProgramValidator::validate(&cand.program) {
+                    return Err(ApiError::from_diagnostics(ir_errs));
+                }
             }
             let desired_name = item
                 .name
@@ -1138,6 +1164,7 @@ impl AppService {
                     },
                     program: cand.program.clone(),
                     source_text: Some(req.input.text.clone()),
+                    execution_mode: cand.execution_mode,
                 };
                 defs.push(m);
             }
@@ -1182,6 +1209,11 @@ impl AppService {
             let m = draft.macros.get_mut(&id).ok_or_else(|| {
                 ApiError::new(codes::MACRO_NOT_FOUND, format!("宏 `{id}` 不存在"))
             })?;
+            if m.execution_mode == ExecutionMode::LuaRuntime {
+                return Err(err_invalid(
+                    "沙箱运行时脚本按事件动态执行，不支持静态 IR 步骤编辑",
+                ));
+            }
             m.program = program.clone();
             m.revision = m.revision.saturating_add(1);
             Ok(())
@@ -1233,6 +1265,11 @@ impl AppService {
             let m = draft.macros.get_mut(&id).ok_or_else(|| {
                 ApiError::new(codes::MACRO_NOT_FOUND, format!("宏 `{id}` 不存在"))
             })?;
+            if m.execution_mode == ExecutionMode::LuaRuntime {
+                return Err(err_invalid(
+                    "沙箱运行时脚本不支持用 XMBC 文本重编译（请编辑 Lua 原文）",
+                ));
+            }
             m.program = new_program.clone();
             m.source_text = Some(source.clone());
             m.revision = m.revision.saturating_add(1);
@@ -1328,6 +1365,7 @@ impl AppService {
         })?;
         self.reload_engine_routing(&committed)?;
         self.clear_hook_suppression();
+        self.runtime_manager.sync_active_profile();
         Ok(())
     }
 
@@ -1337,6 +1375,21 @@ impl AppService {
             st.config.macros.get(&id).ok_or_else(|| {
                 ApiError::new(codes::MACRO_NOT_FOUND, format!("宏 `{id}` 不存在"))
             })?;
+        if m.execution_mode == ExecutionMode::LuaRuntime {
+            return Ok(ExportXmbcDto {
+                macro_id: m.id.clone(),
+                ok: false,
+                text: None,
+                byte_length: 0,
+                diagnostics: vec![Diagnostic::error(
+                    codes::XMBC_EXPORT_UNSUPPORTED,
+                    "沙箱运行时脚本（Lua 5.1）按事件动态执行，不是固定线性指令，无法导出为 XMBC 文本",
+                )],
+                message: Some(
+                    "沙箱运行时脚本不支持 XMBC 导出/静态步骤编辑（由隔离 Lua 运行时执行）".to_string(),
+                ),
+            });
+        }
         let result = export_xmbc(&m.program);
         Ok(ExportXmbcDto::from_result(&m.id, &result))
     }
@@ -1481,11 +1534,11 @@ impl AppService {
             Ok((active_changed, target_to_switch))
         })?;
 
-        if let Some(target_id) = switched_target {
+        if let Some(target_id) = switched_target.as_deref() {
             let status_master = self.status_arcswap.load_full().master_enabled;
             let routing = {
                 let st = lock_or_poison(&self.shared_config);
-                st.profile_by_id(&target_id)
+                st.profile_by_id(target_id)
                     .map(|p| st.build_routing(p, 0, status_master).0)
             };
             if let Some(routing) = routing {
@@ -1504,6 +1557,11 @@ impl AppService {
             self.reload_engine_routing(&committed_cfg)?;
         }
         self.clear_hook_suppression();
+        if switched_target.is_some() {
+            self.runtime_manager.on_profile_switched();
+        } else {
+            self.runtime_manager.sync_active_profile();
+        }
         self.list_profiles()
     }
 
@@ -1611,6 +1669,7 @@ impl AppService {
         })?;
         self.reload_engine_routing(&committed)?;
         self.clear_hook_suppression();
+        self.runtime_manager.sync_active_profile();
         Ok(updated)
     }
 
@@ -1642,6 +1701,7 @@ impl AppService {
         })?;
         self.reload_engine_routing(&committed)?;
         self.clear_hook_suppression();
+        self.runtime_manager.sync_active_profile();
         Ok(updated)
     }
 
@@ -1672,6 +1732,7 @@ impl AppService {
         self.persist_runtime_flag_best_effort(|c| c.active_profile_id = id.to_string());
         self.force_disable_mouse_identification("切换方案");
         self.clear_hook_suppression();
+        self.runtime_manager.on_profile_switched();
         Ok(status)
     }
 
@@ -1748,6 +1809,7 @@ impl AppService {
                 let _ = self.live_test.cancel_active("手动停止真实测试");
             }
         }
+        self.runtime_manager.stop_by_task_id(&task_id);
         let _ = send_ctrl_and_wait(
             &self.ctrl_tx,
             &self.timer,
@@ -1763,13 +1825,33 @@ impl AppService {
     }
 
     pub fn dry_run_macro(&self, id: String, skip_delays: bool) -> Result<DryRunTraceDto, ApiError> {
-        let (program, hold) = {
+        let (program, hold, execution_mode) = {
             let st = lock_or_poison(&self.shared_config);
             let m = st.config.macros.get(&id).ok_or_else(|| {
                 ApiError::new(codes::MACRO_NOT_FOUND, format!("宏 `{id}` 不存在"))
             })?;
-            (m.program.clone(), st.config.settings.click_hold_ms)
+            (
+                m.program.clone(),
+                st.config.settings.click_hold_ms,
+                m.execution_mode,
+            )
         };
+        if execution_mode == ExecutionMode::LuaRuntime {
+            return Ok(DryRunTraceDto {
+                macro_id: id,
+                skip_delays,
+                completed: false,
+                truncated: false,
+                virtual_duration_ms: 0,
+                display_duration_ms: 0,
+                elapsed_wall_micros: 0,
+                action_count: 0,
+                actions: Vec::new(),
+                notes: vec![
+                    "沙箱运行时脚本按事件动态执行（含状态机/物理按键查询），无法静态 DryRun 推演；请绑定触发键后通过真实触发流程验证".to_string(),
+                ],
+            });
+        }
         let mut trace = engine::dry_run(&program, skip_delays, hold);
         trace.macro_id = id;
         Ok(trace)
@@ -1809,6 +1891,11 @@ impl AppService {
             let m = st.config.macros.get(&id).ok_or_else(|| {
                 ApiError::new(codes::MACRO_NOT_FOUND, format!("宏 `{id}` 不存在"))
             })?;
+            if m.execution_mode == ExecutionMode::LuaRuntime {
+                return Err(err_invalid(
+                    "沙箱运行时脚本依赖真实物理按键状态与事件流，不支持静态真实测试倒计时；请绑定触发键后在目标窗口直接验证",
+                ));
+            }
             let compiled = st
                 .compiled
                 .get(&id)
@@ -1973,6 +2060,7 @@ impl AppService {
             true,
         )?;
         self.clear_hook_suppression();
+        self.runtime_manager.restart_all();
         Ok(patch)
     }
 
@@ -2138,6 +2226,7 @@ impl AppService {
             }
         }
         self.clear_hook_suppression();
+        self.runtime_manager.sync_active_profile();
         self.log_hub.info("配置包已事务性导入完成（未自动运行宏）");
         Ok(())
     }
@@ -2394,6 +2483,11 @@ impl AppService {
 
     pub fn recent_runs_snapshot(&self) -> Vec<core_types::MacroRunSummary> {
         lock_or_poison(&self.recent_runs).iter().cloned().collect()
+    }
+
+    /// 当前活跃的沙箱运行时会话数（测试/诊断用）。
+    pub fn runtime_active_session_count(&self) -> usize {
+        self.runtime_manager.active_session_count()
     }
 
     /// 供外部文件导入工具在字节解码阶段复用（UTF-8/UTF-16/系统 ANSI 回退）。

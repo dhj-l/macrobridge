@@ -570,7 +570,16 @@ const unlisten = await listenEvent(EVENT_NAMES.profileChanged, (p) => {
 - **主窗口前台硬门控**：`set_mouse_identification_mode(true)` 必须通过 `main_window_foreground_check`（可见 && 未最小化 && 前台聚焦）才置位并刷新心跳；前台为 false 时保持关闭、不延心跳、返回 Ok（无错误 toast）。识别激活期间轻量前台观察线程每 50ms 检查前台，失焦/最小化/隐藏即强制关闭并写日志「已自动关闭鼠标按键识别模式（主窗口失去前台），已恢复鼠标默认行为」；壳层 `WindowEvent::Focused(false)` / 最小化 `Resized` / `CloseRequested` 隐藏到托盘同步调用 `notify_main_window_foreground_lost()`。钩子热路径通过共享原子 `IdentForegroundGate` 判定，前台门控为 false 时清残留识别掩码、不进入 `on_mouse_button_ident`、不吞右键/中键/X1/X2 且走正常路由投递（左键始终不吞）。
 - **识别期物理 Up 送引擎**：`ident_consumed=true` 的 Down 仍只投 `self_test_tx`；物理 Up 额外投 `release_tx`（满则兜底 `normal_tx`），引擎只做 `physically_pressed_mouse`/`release_barrier` 清理与 `holdRepeat` 取消（`CancelledByRelease`），不启动新宏。切方案后屏障随物理 Up 清除，新方案第一次按下即可触发。
 - **前端生命周期**：`createMouseIdentificationLifecycle` 心跳仅在 active && focused && visible 时续期，失焦/隐藏立即 stop 且后台 start 无效（含 start 在途 stop 竞态）；新增 `createMouseIdentificationController` 协调页面开关/窗口前台与外部事件；`stores/engine.ts` 增补 `profileChangeSeq`（监听 `engine://profile-changed`），切方案/总开关/急停立即关闭开关、停止心跳并提示，绝不 5 秒后复活，需手动重新开启；回到方案页且前台可按开关状态自动恢复。
-- **安全识别按钮例外**：方案页「暂时暂停宏触发以便安全识别」按钮的总开关关闭视为内部操作（`createMasterPauseCoordinator` 内部标记跳过 `notifyMasterChanged`），成功后立即 `identController.reassert()` 重新声明识别并重置心跳，总开关关闭但识别保持生效、无自动关闭提示；其他来源总开关切换仍传播并关闭识别。后端 `set_master_enabled(false)` 语义不变，日志可能出现一次自动关闭后立即已开启，最终识别 active。
+- **安全识别按钮例外**：方案页「暂时暂停宏识别以便安全识别」按钮的总开关关闭视为内部操作（`createMasterPauseCoordinator` 内部标记跳过 `notifyMasterChanged`），成功后立即 `identController.reassert()` 重新声明识别并重置心跳，总开关关闭但识别保持生效、无自动关闭提示；其他来源总开关切换仍传播并关闭识别。后端 `set_master_enabled(false)` 语义不变，日志可能出现一次自动关闭后立即已开启，最终识别 active。
+
+#### 阶段 0 增补：G HUB Lua 沙箱运行时模式（ADR 0009）
+
+- **契约增量（只增不改旧字段语义）**：`core-types` 新增 `ExecutionMode`（`"staticIr" | "luaRuntime"`，缺省 `staticIr`）；`MacroDefinition`、`ParsedMacroCandidate`、`MacroSummaryDto`、`MacroDetailDto` 新增 `executionMode`（全部 `#[serde(default)]`，旧 `config.json`/旧 JSON/旧配置包缺省按 `staticIr` 加载，schema 版本保持 v1）。命令数量仍为 44 个，事件仍为 6 个（5 冻结 + `engine://key-flash`），无新增 IPC 命令名。
+- **静态/运行时降级**：`source-ghub-lua` 静态编译失败且仅含静态子集限制（全局错误仅 `LUA_UNSUPPORTED_TABLE`/`LUA_UNSUPPORTED_LOOP_KIND` 且至少含表构造错误、源码包含键鼠动作/延时 API、语法合法且唯一全局 `OnEvent`）时，返回单个 `candidateKey="runtime:main"`、`executionMode="luaRuntime"` 候选：空 `sequence` 占位、无阻塞 Error、Warning `LUA_RUNTIME_MODE`（及可选 `LUA_RUNTIME_UNSUPPORTED_API_HINT`）。旧静态可编译脚本仍优先走原静态路径与既有候选键不变；语法错误/无 `OnEvent`/超大小/超长行/AST 护栏/旧静态测试片段仍按原规则拒绝。
+- **运行时宏行为**：`MacroDefinition::validate` 要求 `executionMode=luaRuntime` 时 `sourceText` 非空且不超 2 MiB、`program` 为空 `sequence`；`apply_macro_ir_draft` / `recompile_macro_from_xmbc` / `test_macro_live` 对运行时宏返回 `CONFIG_SCHEMA_INVALID` 明确说明；`export_macro_xmbc` 返回 `ok=false` + Error `XMBC_EXPORT_UNSUPPORTED` + `message`；`dry_run_macro` 返回 `completed=false`、`actions=[]` 与说明 `notes`。
+- **引擎契约增量（仅新增枚举变体与字段）**：`RuntimeRoute.runtime_macro_id: Option<String>`（运行时绑定不生成静态 IR 任务）；`RuntimeRoutingTable::from_profile_with_runtime(..., runtime_macro_ids, ...)`（旧 `from_profile` 保持签名委托空集合）；`EngineControlCommand` 新增 `StartRuntimeSession` / `RuntimeSessionActions` / `EndRuntimeSession`；`EngineNotification` 新增 `RuntimeEvent { macro_id, event, arg }`。运行时触发事件名：`MOUSE_BUTTON_PRESSED`/`MOUSE_BUTTON_RELEASED`（arg 1左/2右/3中/4X1/5X2）与 `KEY_PRESSED`/`KEY_RELEASED`（arg=VK）；方案激活/停用由宿主派发 `PROFILE_ACTIVATED`/`PROFILE_DEACTIVATED`。
+- **运行时沙箱与依赖**：新 crate `ghub-lua-runtime`（依赖 `core-types` + `mlua 0.11.6`，`default-features=false, features=["lua51","vendored"]`）；沙箱仅暴露安全标准库与 G HUB API 白名单（`PressMouseButton/ReleaseMouseButton/PressAndReleaseMouseButton/PressKey/ReleaseKey/PressAndReleaseKey/Sleep/GetRunningTime/IsMouseButtonPressed/OutputLogMessage/CancelDefaultEvent`），已知白名单外 API 安装显式报错桩（`PlayMacro`/`SetBacklightColor`/`OutputLCDMessage`/`MoveMouse*` 等）；内存上限 32 MiB、单次 `OnEvent` 上限 10 分钟、每 1000 条指令 hook 检查取消/截止时间。运行时宏动作经引擎运行时会话账本/令牌桶/`InputSink` 发送；急停/切方案/关总开关/停止任务/错误/退出均逆序释放账本并尝试派发 `PROFILE_DEACTIVATED`。
+- **日志与前端**：脚本 `OutputLogMessage` 进入运行日志（前缀 `[G HUB Lua <宏名>]`，每会话限 400 行）；前端导入预览显示「G HUB Lua 运行时脚本（沙箱）」徽章并隐藏步骤/XMBC 预览；宏详情隐藏步骤编辑/XMBC 导出/真实测试并给出原因；绑定编辑器可选择运行时宏（标注「Lua 沙箱运行时」）。
 
 
 ---
@@ -644,6 +653,7 @@ const unlisten = await listenEvent(EVENT_NAMES.profileChanged, (p) => {
 
 - 基础：`serde 1.0.230`（features `derive`，`core-types` 另加 `rc`）、`serde_json 1.0.157`、`schemars 1.2.3`（`default-features=false, features=["derive","std"]`）、`sha2 0.11.3`、`encoding_rs 0.8.44`。
 - 解析：`full_moon 3.2.0`（`default-features = false`，**不加** `lua52`/`luau`）。
+- 运行时（阶段 0 新增，ADR 0009）：`mlua 0.11.6`（`default-features = false, features = ["lua51", "vendored"]`，Lua 5.1 语义，仅 `ghub-lua-runtime` 与 `app-service` 使用）。
 - 平台/并发：`windows 0.101.0`、`arc-swap 1.9.5`、`crossbeam-channel 0.5.17`（注意 crate 导入名为 `arc_swap`）。
 - 存储/测试：`uuid 1.30.0`（`v4`, `v7`, `serde`）、`tempfile 3.27.0`（dev）、`proptest 1.12.0`（dev；如 Agent C 需要跑场景 JSON 解析也可加 `serde_json` dev-dep）。
 - 日志/桌面壳（阶段 2 按需引入）：`tracing 0.1.45`、`tracing-appender 0.2.6`、`tauri 2.13.1`（features `tray-icon`, `image-png`, `image-ico`）、`tauri-build 2.8.1`、`tauri-plugin-dialog 2.9.0`。

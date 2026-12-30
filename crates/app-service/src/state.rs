@@ -71,6 +71,10 @@ impl ConfigState {
         let mut next: HashMap<String, Arc<CompiledProgram>> =
             HashMap::with_capacity(self.config.macros.len());
         for (id, m) in &self.config.macros {
+            // 沙箱运行时宏不进入静态 IR 编译表（由 RuntimeManager 托管执行）。
+            if m.execution_mode == core_types::ExecutionMode::LuaRuntime {
+                continue;
+            }
             if let Some(existing) = self.compiled.get(id) {
                 if existing.program == m.program {
                     next.insert(id.clone(), existing.clone());
@@ -94,16 +98,27 @@ impl ConfigState {
         Ok(())
     }
 
+    pub fn runtime_macro_ids(&self) -> std::collections::HashSet<String> {
+        self.config
+            .macros
+            .iter()
+            .filter(|(_, m)| m.execution_mode == core_types::ExecutionMode::LuaRuntime)
+            .map(|(id, _)| id.clone())
+            .collect()
+    }
+
     pub fn build_routing(
         &self,
         profile: &Profile,
         generation: u64,
         triggers_enabled: bool,
     ) -> (Arc<RuntimeRoutingTable>, Vec<core_types::Diagnostic>) {
-        let (table, warnings) = RuntimeRoutingTable::from_profile(
+        let runtime_ids = self.runtime_macro_ids();
+        let (table, warnings) = RuntimeRoutingTable::from_profile_with_runtime(
             profile,
             &self.compiled,
             &self.macro_names,
+            &runtime_ids,
             generation,
             triggers_enabled,
             self.config.settings.ignore_third_party_injected_triggers,

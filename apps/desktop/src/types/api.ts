@@ -1,6 +1,10 @@
 // 本文件由 `pnpm api:generate` 从 `core-types`（serde + schemars）自动生成，阶段 0 冻结。
 // 禁止手工修改：要调整契约必须先向总指挥 Agent 申请，修改 Rust 类型后重新生成。
 
+/**
+ * 宏执行模式（ADR 0009）：默认 `staticIr`（旧配置/旧 JSON 缺省值），`luaRuntime` 为沙箱运行时脚本。
+ */
+export type ExecutionMode = "staticIr" | "luaRuntime";
 export type MacroMouseButton = "Left" | "Middle" | "Right" | "X1" | "X2";
 export type MacroSourceKind = "xmbc" | "ghubLua" | "manual";
 export type IrNode =
@@ -358,6 +362,7 @@ export interface ApplyMacroIrDraftArgs {
 }
 export interface MacroDetailDto {
   defaults: MacroDefaults;
+  executionMode?: ExecutionMode;
   id: string;
   irVersion: number;
   name: string;
@@ -636,6 +641,7 @@ export interface AdapterInfo {
 }
 export interface MacroSummaryDto {
   adapterId: string;
+  executionMode?: ExecutionMode;
   id: string;
   irVersion: number;
   name: string;
@@ -709,6 +715,10 @@ export interface ParsedMacroCandidate {
   diagnostics: Diagnostic[];
   downgradeNotes?: string[];
   estimatedLeafActions: number;
+  /**
+   * 候选执行模式（阶段 0 新增，缺省 `staticIr` 保证旧 JSON 兼容）。
+   */
+  executionMode?: ExecutionMode;
   previewSteps: StepSummary[];
   program: IrProgram;
   /**
@@ -907,6 +917,10 @@ export interface AppConfig {
 }
 export interface MacroDefinition {
   defaults: MacroDefaults;
+  /**
+   * 执行模式（阶段 0 新增，缺省 `staticIr` 保证旧配置与旧 JSON 兼容）。
+   */
+  executionMode?: ExecutionMode;
   id: string;
   irVersion: number;
   name: string;

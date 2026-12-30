@@ -16,9 +16,11 @@ mod adapter_registry;
 mod engine_host;
 mod live_test;
 mod logging;
+mod runtime_manager;
 mod service;
 mod state;
 
+pub use runtime_manager::RuntimeTestOptions;
 pub use service::{AppService, AppServiceOptions, SINGLE_INSTANCE_MUTEX_NAME};
 pub use state::{AppEvent, EventSink, NoopEventSink, NoopShellHooks, ShellHooks};
 

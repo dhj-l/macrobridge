@@ -13,6 +13,7 @@ core-types = { path = "../core-types" }
 engine = { path = "../engine" }
 source-xmbc = { path = "../source-xmbc" }
 source-ghub-lua = { path = "../source-ghub-lua" }
+ghub-lua-runtime = { path = "../ghub-lua-runtime" }
 win-platform = { path = "../win-platform" }
 profile-store = { path = "../profile-store" }
 serde.workspace = true
