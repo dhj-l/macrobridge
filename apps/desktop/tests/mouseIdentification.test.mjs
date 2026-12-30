@@ -385,6 +385,119 @@ test("识别模式控制器：store 切方案/总开关事件触发外部关闭�
   store.dispose();
 });
 
+test("暂停宏触发按钮流程：内部标记跳过外部关闭并立即 reassert，识别保持开启且心跳恢复", async () => {
+  const fake = makeFakeTimers();
+  const calls = [];
+  let masterEnabled = true;
+  const controller = mi.createMouseIdentificationController({
+    setEnabled: async (on) => {
+      calls.push(on);
+    },
+    setTimer: fake.setTimer,
+    clearTimer: fake.clearTimer,
+  });
+  let coordinator = null;
+  coordinator = mi.createMasterPauseCoordinator({
+    setMasterEnabled: async (enabled) => {
+      const prev = masterEnabled;
+      masterEnabled = enabled;
+      // 模拟组件 watcher：只有应传播的外部开关变化才调用 notifyMasterChanged。
+      if (coordinator.shouldPropagateMasterChange(enabled, prev)) {
+        controller.notifyMasterChanged();
+      }
+    },
+    reassertIdentification: () => controller.reassert(),
+  });
+
+  await controller.setPageEnabled(true);
+  assert.deepEqual(calls, [true]);
+  assert.equal(controller.state().active, true);
+
+  await coordinator.pauseForRecognition();
+  assert.equal(masterEnabled, false, "按钮必须确实关闭总开关");
+  assert.equal(controller.state().userEnabled, true, "按钮关闭总开关不得关闭识别开关");
+  assert.equal(controller.state().active, true, "识别模式必须保持生效");
+  assert.equal(controller.state().notice, "", "不得出现总开关变化自动关闭提示");
+  assert.equal(controller.state().paused, false);
+  assert.equal(coordinator.isInternalPause(), false, "流程结束后内部标记必须复位");
+  // 初始开启 + reassert 重新声明（后端关闭总开关时强制关闭识别后立即恢复）
+  assert.deepEqual(calls, [true, true]);
+  assert.equal(fake.pendingCount(), 1, "reassert 后心跳定时器仍在");
+  fake.advance(5000);
+  await Promise.resolve();
+  assert.deepEqual(calls, [true, true, true], "等待 >5s 后心跳继续发送 enable 续期");
+  assert.equal(controller.state().active, true);
+});
+
+test("暂停宏触发协调器：其他来源总开关变化仍传播并关闭识别", async () => {
+  const fake = makeFakeTimers();
+  const calls = [];
+  const controller = mi.createMouseIdentificationController({
+    setEnabled: async (on) => {
+      calls.push(on);
+    },
+    setTimer: fake.setTimer,
+    clearTimer: fake.clearTimer,
+  });
+  const coordinator = mi.createMasterPauseCoordinator({
+    setMasterEnabled: async () => undefined,
+    reassertIdentification: () => controller.reassert(),
+  });
+
+  await controller.setPageEnabled(true);
+  // 顶栏/托盘/热键直接产生 true→false：内部标记为 false，必须传播。
+  assert.equal(coordinator.shouldPropagateMasterChange(false, true), true);
+  controller.notifyMasterChanged();
+  assert.equal(controller.state().userEnabled, false);
+  assert.equal(controller.state().active, false);
+  assert.match(controller.state().notice, /总开关/);
+
+  // false→true 同样传播（并保持内部标记清理）。
+  assert.equal(coordinator.shouldPropagateMasterChange(true, false), true);
+  await controller.setUserEnabled(true);
+  assert.equal(coordinator.shouldPropagateMasterChange(true, false), true);
+  controller.notifyMasterChanged();
+  assert.equal(controller.state().userEnabled, false);
+});
+
+test("暂停宏触发协调器：关闭总开关失败时复位内部标记且不误关识别", async () => {
+  const fake = makeFakeTimers();
+  const calls = [];
+  const controller = mi.createMouseIdentificationController({
+    setEnabled: async (on) => {
+      calls.push(on);
+    },
+    setTimer: fake.setTimer,
+    clearTimer: fake.clearTimer,
+  });
+  let reassertCalls = 0;
+  const coordinator = mi.createMasterPauseCoordinator({
+    setMasterEnabled: async () => {
+      throw new Error("boom");
+    },
+    reassertIdentification: async () => {
+      reassertCalls += 1;
+      await controller.reassert();
+    },
+  });
+
+  await controller.setPageEnabled(true);
+  assert.deepEqual(calls, [true]);
+  await assert.rejects(coordinator.pauseForRecognition(), /boom/);
+  assert.equal(reassertCalls, 0, "失败不得执行 reassert");
+  assert.equal(coordinator.isInternalPause(), false);
+  assert.equal(coordinator.isRunning(), false);
+  assert.equal(controller.state().userEnabled, true);
+  assert.equal(controller.state().active, true);
+  assert.equal(controller.state().notice, "");
+  // 标记已复位：之后其他来源的 false→true/false 变化仍正常传播。
+  assert.equal(coordinator.shouldPropagateMasterChange(false, true), true);
+  // 心跳仍按原周期工作。
+  fake.advance(5000);
+  await Promise.resolve();
+  assert.deepEqual(calls, [true, true]);
+});
+
 test("contextmenu 守卫：开启期间取消默认行为，关闭后恢复允许，dispose 后彻底移除监听", () => {
   const listeners = new Set();
   const target = {

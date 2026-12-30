@@ -26,6 +26,7 @@ import {
   type KeyFlashSnapshot,
 } from "../utils/keyFlash";
 import {
+  createMasterPauseCoordinator,
   createMouseIdentificationController,
 } from "../utils/mouseIdentification";
 
@@ -124,6 +125,12 @@ const identController = createMouseIdentificationController({
   },
 });
 
+// 「暂时暂停宏触发以便安全识别」按钮：本次总开关关闭不视为外部切换，成功后立即重新声明识别模式。
+const masterPauseCoordinator = createMasterPauseCoordinator({
+  setMasterEnabled: (enabled) => engineStore.setMasterEnabled(enabled),
+  reassertIdentification: () => identController.reassert(),
+});
+
 function handleWindowBlur(): void {
   windowFocused.value = false;
   identController.setWindowForeground(windowFocused.value, documentVisible.value);
@@ -180,7 +187,10 @@ watch(
 watch(
   () => engineStore.engineStatus?.masterEnabled,
   (next, prev) => {
-    if (prev !== undefined && next !== prev) identController.notifyMasterChanged();
+    if (next === undefined) return;
+    // 安全识别按钮发起的总开关关闭不触发外部关闭；其他来源（顶栏/托盘/热键/急停）照旧关闭识别。
+    if (!masterPauseCoordinator.shouldPropagateMasterChange(next, prev)) return;
+    identController.notifyMasterChanged();
   },
   { flush: "sync" },
 );
@@ -283,10 +293,11 @@ async function pauseMasterForRecognition(): Promise<void> {
   if (pausingMaster.value) return;
   pausingMaster.value = true;
   try {
-    await engineStore.setMasterEnabled(false);
+    // 内部标记 → 关闭总开关 → 立即重新声明识别模式并重置心跳；失败会自动复位标记。
+    await masterPauseCoordinator.pauseForRecognition();
     pausedForRecognition.value = true;
     message.info(
-      "已暂时关闭宏触发总开关以便安全识别；识别完需要手动重新开启宏总开关。",
+      "已暂时关闭宏触发总开关以便安全识别；识别模式保持开启，识别完需要手动重新开启宏总开关。",
     );
   } catch (e) {
     const err = toApiError(e);

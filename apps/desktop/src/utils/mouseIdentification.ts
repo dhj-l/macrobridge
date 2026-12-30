@@ -21,6 +21,11 @@ export interface MouseIdentificationLifecycleDeps {
 export interface MouseIdentificationLifecycle {
   start(): Promise<void>;
   stop(): Promise<void>;
+  /**
+   * 在仍 active 且前台允许时立即重新发送 setEnabled(true) 并重置心跳周期：
+   * 用于后端因“暂停宏触发以便安全识别”按钮关闭总开关而顺带关闭识别后，无闪烁地重新声明识别模式。
+   */
+  reassert(): Promise<void>;
   setFocused(focused: boolean): void;
   setVisible(visible: boolean): void;
   isActive(): boolean;
@@ -96,6 +101,17 @@ export function createMouseIdentificationLifecycle(
     }
   }
 
+  async function reassert(): Promise<void> {
+    if (!active || !foregroundAllowed()) return;
+    const myGeneration = generation;
+    scheduleHeartbeat(myGeneration);
+    try {
+      await deps.setEnabled(true);
+    } catch (error) {
+      if (active && myGeneration === generation) deps.onError?.(error);
+    }
+  }
+
   function setFocused(on: boolean): void {
     if (focused === on) return;
     focused = on;
@@ -111,6 +127,7 @@ export function createMouseIdentificationLifecycle(
   return {
     start,
     stop,
+    reassert,
     setFocused,
     setVisible,
     isActive: () => active,
@@ -142,6 +159,8 @@ export interface MouseIdentificationController {
   notifyProfileChanged(): void;
   notifyMasterChanged(): void;
   notifyEmergencyStopped(): void;
+  /** 页面/开关/前台/可见仍满足时立即重新开启识别并重置心跳（用于按钮关闭总开关后的兜底恢复）。 */
+  reassert(): Promise<void>;
   dispose(): Promise<void>;
   state(): MouseIdentificationState;
 }
@@ -241,6 +260,18 @@ export function createMouseIdentificationController(
     void reconcile();
   }
 
+  async function reassert(): Promise<void> {
+    if (disposed) return;
+    const want = pageEnabled && userEnabled && focused && visible;
+    if (!want) return;
+    if (!lifecycle.isActive()) {
+      await reconcile();
+      return;
+    }
+    await lifecycle.reassert();
+    emit();
+  }
+
   async function dispose(): Promise<void> {
     if (disposed) return;
     disposed = true;
@@ -265,8 +296,76 @@ export function createMouseIdentificationController(
     notifyProfileChanged: () => autoDisable("方案切换"),
     notifyMasterChanged: () => autoDisable("总开关变化"),
     notifyEmergencyStopped: () => autoDisable("急停"),
+    reassert,
     dispose,
     state: computeState,
+  };
+}
+
+export interface MasterPauseCoordinatorDeps {
+  /** 调用后端把总开关暂时关掉（通常为 engineStore.setMasterEnabled(false)）。 */
+  setMasterEnabled: (enabled: boolean) => Promise<unknown>;
+  /** 总开关关闭成功后立即重新声明识别模式并重置心跳（通常为 identController.reassert()）。 */
+  reassertIdentification: () => Promise<void>;
+}
+
+export interface MasterPauseCoordinator {
+  /** 本流程是否为“页面按钮发起的总开关关闭”；期间应跳过外部 notifyMasterChanged。 */
+  isInternalPause(): boolean;
+  /**
+   * 判断一次 masterEnabled 变化是否应作为外部总开关切换关闭识别：
+   * - 总开关变为 true 时照旧清理内部标记；
+   * - 按钮内部关闭（false 且标记为真）不触发外部关闭；
+   * - 其余真实变化全部返回 true。
+   */
+  shouldPropagateMasterChange(next: boolean, prev: boolean | undefined): boolean;
+  /** 按钮点击流程：设置内部标记 → 关闭总开关 → 重新声明识别；失败时复位标记并抛出原错误。 */
+  pauseForRecognition(): Promise<void>;
+  isRunning(): boolean;
+}
+
+/**
+ * 「暂时暂停宏触发以便安全识别」按钮协调器（纯逻辑，可被 node:test 直接测试）。
+ * 关键保证：按钮导致的总开关关闭不会触发外部 `notifyMasterChanged`，成功后立即 reassert 识别模式；
+ * 失败/中断时内部标记必定复位，不会误伤之后其他来源的总开关切换。
+ */
+export function createMasterPauseCoordinator(
+  deps: MasterPauseCoordinatorDeps,
+): MasterPauseCoordinator {
+  let running = false;
+  let internalPause = false;
+
+  function shouldPropagateMasterChange(
+    next: boolean,
+    prev: boolean | undefined,
+  ): boolean {
+    if (next === true) internalPause = false;
+    if (prev === undefined || next === prev) return false;
+    if (next === false && internalPause) return false;
+    return true;
+  }
+
+  async function pauseForRecognition(): Promise<void> {
+    if (running) return;
+    running = true;
+    internalPause = true;
+    try {
+      await deps.setMasterEnabled(false);
+      await deps.reassertIdentification();
+    } catch (error) {
+      internalPause = false;
+      throw error;
+    } finally {
+      running = false;
+      internalPause = false;
+    }
+  }
+
+  return {
+    isInternalPause: () => internalPause,
+    isRunning: () => running,
+    shouldPropagateMasterChange,
+    pauseForRecognition,
   };
 }
 

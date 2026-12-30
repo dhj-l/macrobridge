@@ -35,6 +35,7 @@
 - 新增纯逻辑 `createMouseIdentificationController`：协调「页面高亮开 + 页面识别开关 + 窗口聚焦 + 文档可见」四条件；失焦暂停（开关保持开、显示暂停提示）并停止心跳，回到前台自动恢复；通知外部切方案/总开关/急停时关闭开关、停止心跳并显示非侵入提示，绝不自动重开，手动重新打开才恢复。
 - `stores/engine.ts` 新增 `profileChangeSeq`，每次收到 `engine://profile-changed` 递增（覆盖热键/托盘/界面切方案，即使方案未变化）；`MouseKeyIndicator.vue` 监听 `window blur/focus`、`document visibilitychange` 及 store 的 `profileChangeSeq` / `activeProfileId` / `masterEnabled` / `emergencyStopped` 变化驱动控制器，并在卸载时 `dispose()` 兜底关闭；`contextmenu` 守卫继续仅在方案页根容器、`ident-mode` 为真时生效。
 - 文案明确：仅当 MacroBridge 窗口在前台且停留在本页时屏蔽右键/中键/X1/X2，切到其他应用/失焦/最小化自动恢复正常，左键保持正常。
+- **「暂时暂停宏触发以便安全识别」按钮**：该按钮调用 `engineStore.setMasterEnabled(false)` 仅用于临时关闭宏触发，不能同时关闭识别模式。前端新增纯逻辑 `createMasterPauseCoordinator`：调用前设置内部标记，watcher 对本次“内部发起”的 `masterEnabled true→false` 跳过 `notifyMasterChanged()`；成功后在总开关关闭状态立即调用 `identController.reassert()`（`lifecycle.reassert()` 重新发送 `set_mouse_identification_mode(true)` 并重置心跳），识别开关保持开、无 notice、心跳正常；失败时复位内部标记且不动识别。其他来源（顶栏/托盘/热键/急停）的 masterEnabled 变化照旧传播关闭识别。后端 `set_master_enabled` 语义与冻结 IPC 不变（仍会先强制关闭识别），因此按钮场景日志可能出现“自动关闭（切换总开关）→ 已开启”两条，但最终识别保持生效且总开关关闭；总开关关闭 + 识别开启时钩子识别分支独立优先于 `triggers_enabled=false` 路由（X1/X2/右键仍只识别/吞默认行为/不触发宏）。
 
 ## 5. 测试约束
 

@@ -1454,6 +1454,47 @@ fn emergency_stop_switch_profile_and_master_toggle_force_disable_identification(
 }
 
 #[test]
+fn master_off_then_identification_reassert_keeps_ident_active_and_other_master_switches_close_it() {
+    let h = new_harness();
+    let s = &h.service;
+
+    // 模拟安全识别按钮流程：先识别开启 → 关闭总开关（旧语义强制关闭识别）→ 前端立即 reassert 重新开启。
+    s.set_mouse_identification_mode(true).unwrap();
+    assert!(s.mouse_identification_active());
+    s.set_master_enabled(false).unwrap();
+    assert!(
+        !s.mouse_identification_active(),
+        "既有 set_master_enabled 仍应关闭识别"
+    );
+    let hb_before = s.mouse_identification_heartbeat();
+    std::thread::sleep(Duration::from_millis(2));
+    s.set_mouse_identification_mode(true).unwrap();
+    assert!(
+        s.mouse_identification_active(),
+        "总开关关闭后前台 reassert 仍可重新开启识别"
+    );
+    assert!(
+        s.mouse_identification_heartbeat() > hb_before,
+        "reassert 必须刷新心跳"
+    );
+    assert!(!s.get_engine_status().unwrap().master_enabled);
+
+    // 总开关关闭 + 识别 active 状态下，心跳时间与 20 秒超时行为保持正常。
+    let hb = s.mouse_identification_heartbeat();
+    assert!(!s.enforce_mouse_identification_timeout_at(hb + Duration::from_secs(19)));
+    assert!(s.mouse_identification_active());
+
+    // 其他来源重新打开总开关（顶栏/托盘/热键语义）仍强制关闭识别，绝不自动重开。
+    s.set_master_enabled(true).unwrap();
+    assert!(!s.mouse_identification_active());
+    let logs = s.get_recent_logs(500).unwrap();
+    assert!(logs
+        .iter()
+        .any(|l| l.message.contains("切换总开关")
+            && l.message.contains("已自动关闭鼠标按键识别模式")));
+}
+
+#[test]
 fn identification_requires_foreground_hard_gate_and_auto_disables_on_foreground_loss() {
     let h = new_harness();
     let s = &h.service;
@@ -1701,8 +1742,7 @@ fn hotkey_profile_switch_with_identification_active_clears_barrier_and_first_pre
         5_000,
     ));
     wait_until("宏 B 执行完毕并释放全部输入", 1_500, || {
-        s.list_running_tasks().unwrap().is_empty()
-            && h.sink.currently_held_inputs().is_empty()
+        s.list_running_tasks().unwrap().is_empty() && h.sink.currently_held_inputs().is_empty()
     });
     h.sink.assert_no_stuck_inputs();
 }

@@ -570,6 +570,7 @@ const unlisten = await listenEvent(EVENT_NAMES.profileChanged, (p) => {
 - **主窗口前台硬门控**：`set_mouse_identification_mode(true)` 必须通过 `main_window_foreground_check`（可见 && 未最小化 && 前台聚焦）才置位并刷新心跳；前台为 false 时保持关闭、不延心跳、返回 Ok（无错误 toast）。识别激活期间轻量前台观察线程每 50ms 检查前台，失焦/最小化/隐藏即强制关闭并写日志「已自动关闭鼠标按键识别模式（主窗口失去前台），已恢复鼠标默认行为」；壳层 `WindowEvent::Focused(false)` / 最小化 `Resized` / `CloseRequested` 隐藏到托盘同步调用 `notify_main_window_foreground_lost()`。钩子热路径通过共享原子 `IdentForegroundGate` 判定，前台门控为 false 时清残留识别掩码、不进入 `on_mouse_button_ident`、不吞右键/中键/X1/X2 且走正常路由投递（左键始终不吞）。
 - **识别期物理 Up 送引擎**：`ident_consumed=true` 的 Down 仍只投 `self_test_tx`；物理 Up 额外投 `release_tx`（满则兜底 `normal_tx`），引擎只做 `physically_pressed_mouse`/`release_barrier` 清理与 `holdRepeat` 取消（`CancelledByRelease`），不启动新宏。切方案后屏障随物理 Up 清除，新方案第一次按下即可触发。
 - **前端生命周期**：`createMouseIdentificationLifecycle` 心跳仅在 active && focused && visible 时续期，失焦/隐藏立即 stop 且后台 start 无效（含 start 在途 stop 竞态）；新增 `createMouseIdentificationController` 协调页面开关/窗口前台与外部事件；`stores/engine.ts` 增补 `profileChangeSeq`（监听 `engine://profile-changed`），切方案/总开关/急停立即关闭开关、停止心跳并提示，绝不 5 秒后复活，需手动重新开启；回到方案页且前台可按开关状态自动恢复。
+- **安全识别按钮例外**：方案页「暂时暂停宏触发以便安全识别」按钮的总开关关闭视为内部操作（`createMasterPauseCoordinator` 内部标记跳过 `notifyMasterChanged`），成功后立即 `identController.reassert()` 重新声明识别并重置心跳，总开关关闭但识别保持生效、无自动关闭提示；其他来源总开关切换仍传播并关闭识别。后端 `set_master_enabled(false)` 语义不变，日志可能出现一次自动关闭后立即已开启，最终识别 active。
 
 
 ---
