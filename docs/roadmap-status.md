@@ -1,7 +1,7 @@
 # MacroBridge 路线图与 PRD 22 状态总表
 
 > 基线：`863b023`（V1.1 + 收尾，Rust 953 passed / 4 ignored、前端 92/92）。
-> 本轮（V1.2 收尾 + V1.1-3 块复制粘贴 + 验收文档）在任务 A/B/C/D 完成后更新。
+> 本轮（V1.2 收尾 + V1.1-3 块复制粘贴 + 验收文档）实现提交：`02a3664`。
 > 详细设计见各 ADR 与本轮 `docs/adr/0010-v1.2-xmbc-media-browser-and-gated-external-launch.md`。
 
 ## 1. PRD 22 V1.1 状态
