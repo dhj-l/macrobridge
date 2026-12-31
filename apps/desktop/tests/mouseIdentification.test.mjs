@@ -110,6 +110,125 @@ test("识别模式生命周期：开启失败时清理定时器并回调 onError
   assert.equal(attempts, 1, "失败后不得继续心跳续期");
 });
 
+async function flushMicrotasks() {
+  for (let i = 0; i < 8; i += 1) await Promise.resolve();
+}
+
+test("识别模式消除假开启：start 被拒（IDENT_FOREGROUND_NOT_ACTIVE）或返回未生效时 active=false 且不建心跳", async () => {
+  for (const mode of ["reject", "notEffective"]) {
+    const fake = makeFakeTimers();
+    const errors = [];
+    const failed = [];
+    let attempts = 0;
+    const lc = mi.createMouseIdentificationLifecycle({
+      setEnabled: async (on) => {
+        if (on) attempts += 1;
+        if (mode === "reject") {
+          throw { code: mi.IDENT_FOREGROUND_NOT_ACTIVE, message: "主窗口未处于系统前台，已保持默认鼠标行为" };
+        }
+        return on ? { enabled: false } : null;
+      },
+      setTimer: fake.setTimer,
+      clearTimer: fake.clearTimer,
+      onError: (e) => errors.push(e),
+      onEnableFailed: (e) => failed.push(e),
+    });
+    await lc.start();
+    await flushMicrotasks();
+    assert.equal(lc.isActive(), false);
+    assert.equal(lc.isHeartbeatScheduled(), false);
+    assert.equal(fake.pendingCount(), 0);
+    assert.equal(errors.length, 1);
+    assert.equal(failed.length, 1);
+    fake.advance(30000);
+    await flushMicrotasks();
+    assert.equal(attempts, 1, "开启失败后不得残留心跳继续请求");
+  }
+});
+
+test("识别模式控制器：心跳续期返回 IDENT_FOREGROUND_NOT_ACTIVE 时同步 userEnabled=false、active=false 且不刷屏", async () => {
+  const fake = makeFakeTimers();
+  const calls = [];
+  const errors = [];
+  let rejectHeartbeat = false;
+  const controller = mi.createMouseIdentificationController({
+    setEnabled: async (on) => {
+      calls.push(on);
+      if (on && rejectHeartbeat) {
+        throw { code: mi.IDENT_FOREGROUND_NOT_ACTIVE, message: "主窗口未处于系统前台，已保持默认鼠标行为" };
+      }
+      return null;
+    },
+    setTimer: fake.setTimer,
+    clearTimer: fake.clearTimer,
+    onError: (e) => errors.push(e),
+  });
+
+  await controller.setPageEnabled(true);
+  assert.equal(controller.state().active, true);
+  assert.equal(controller.state().userEnabled, true);
+
+  rejectHeartbeat = true;
+  fake.advance(5000);
+  await flushMicrotasks();
+  assert.equal(controller.state().active, false);
+  assert.equal(controller.state().userEnabled, false);
+  assert.equal(controller.state().paused, false);
+  assert.match(controller.state().notice, /主窗口未处于系统前台，已保持默认鼠标行为/);
+  assert.equal(errors.length, 1);
+  assert.equal(fake.pendingCount(), 0, "心跳失败必须清理下一次心跳定时器");
+
+  const callsAfterFail = [...calls];
+  fake.advance(60000);
+  await flushMicrotasks();
+  assert.deepEqual(calls, callsAfterFail, "失败后不得继续心跳请求");
+  assert.equal(errors.length, 1, "失败后不得持续弹窗刷屏");
+
+  // 系统前台恢复后由用户手动重新开启可恢复。
+  rejectHeartbeat = false;
+  await controller.setUserEnabled(true);
+  assert.equal(controller.state().active, true);
+  assert.equal(controller.state().userEnabled, true);
+  assert.equal(controller.state().notice, "");
+  await controller.dispose();
+});
+
+test("识别模式控制器：用户手动开启被后端前台检查拒绝时开关回落 userEnabled=false 并显示明确原因", async () => {
+  const fake = makeFakeTimers();
+  const errors = [];
+  const controller = mi.createMouseIdentificationController({
+    setEnabled: async (on) => {
+      if (on) {
+        throw { code: mi.IDENT_FOREGROUND_NOT_ACTIVE, message: "主窗口未处于系统前台，已保持默认鼠标行为" };
+      }
+      return null;
+    },
+    setTimer: fake.setTimer,
+    clearTimer: fake.clearTimer,
+    onError: (e) => errors.push(e),
+  });
+
+  await controller.setPageEnabled(true);
+  await flushMicrotasks();
+  assert.deepEqual(controller.state(), {
+    userEnabled: false,
+    active: false,
+    paused: false,
+    notice: "主窗口未处于系统前台，已保持默认鼠标行为",
+  });
+  assert.equal(errors.length, 1);
+  assert.equal(fake.pendingCount(), 0);
+
+  // 后续前台/焦点抖动不会自动重开或再次报错。
+  controller.setWindowForeground(false, true);
+  controller.setWindowForeground(true, true);
+  await flushMicrotasks();
+  assert.equal(controller.state().userEnabled, false);
+  assert.equal(controller.state().active, false);
+  assert.equal(errors.length, 1);
+  await controller.dispose();
+});
+
 test("识别模式生命周期：start 未完成即 stop 时以最后意图为准，不残留开启状态", async () => {
   const fake = makeFakeTimers();
   const calls = [];

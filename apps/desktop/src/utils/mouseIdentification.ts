@@ -8,6 +8,7 @@
 // - contextmenu 守卫：开启期间拦截方案配置页根容器右键菜单，关闭或卸载立即恢复。
 
 export const MOUSE_IDENT_HEARTBEAT_MS = 5000;
+export const IDENT_FOREGROUND_NOT_ACTIVE = "IDENT_FOREGROUND_NOT_ACTIVE";
 
 export interface MouseIdentificationLifecycleDeps {
   /** 调用后端 `set_mouse_identification_mode({ enabled })`。 */
@@ -16,6 +17,48 @@ export interface MouseIdentificationLifecycleDeps {
   clearTimer?: (id: unknown) => void;
   heartbeatMs?: number;
   onError?: (error: unknown) => void;
+  /** `setEnabled(true)` 抛错或返回未生效结果时触发（在清理 active 与心跳之后、onError 之后调用）。 */
+  onEnableFailed?: (error: unknown) => void;
+}
+
+function isEnableEffectiveResult(result: unknown): boolean {
+  if (result === false) return false;
+  if (typeof result === "object" && result !== null) {
+    const rec = result as Record<string, unknown>;
+    if (rec.enabled === false || rec.active === false) return false;
+  }
+  return true;
+}
+
+function foregroundNotActiveError(): { code: string; message: string } {
+  return {
+    code: IDENT_FOREGROUND_NOT_ACTIVE,
+    message: "主窗口未处于系统前台，已保持默认鼠标行为",
+  };
+}
+
+function extractErrorCode(error: unknown): string | null {
+  if (typeof error === "object" && error !== null) {
+    const code = (error as Record<string, unknown>).code;
+    if (typeof code === "string") return code;
+  }
+  return null;
+}
+
+function extractErrorMessage(error: unknown): string {
+  if (typeof error === "object" && error !== null) {
+    const message = (error as Record<string, unknown>).message;
+    if (typeof message === "string" && message) return message;
+  }
+  if (error instanceof Error) return error.message;
+  return String(error);
+}
+
+function enableFailureNotice(error: unknown): string {
+  if (extractErrorCode(error) === IDENT_FOREGROUND_NOT_ACTIVE) {
+    return "主窗口未处于系统前台，已保持默认鼠标行为";
+  }
+  return `按键识别模式未能开启：${extractErrorMessage(error)}`;
 }
 
 export interface MouseIdentificationLifecycle {
@@ -59,15 +102,35 @@ export function createMouseIdentificationLifecycle(
     }
   }
 
+  function failEnableAttempt(myGeneration: number, error: unknown): void {
+    if (myGeneration !== generation) return;
+    active = false;
+    generation += 1;
+    clearHeartbeat();
+    deps.onError?.(error);
+    deps.onEnableFailed?.(error);
+  }
+
   function scheduleHeartbeat(myGeneration: number): void {
     clearHeartbeat();
     timer = setTimer(() => {
       timer = null;
       if (!active || myGeneration !== generation || !foregroundAllowed()) return;
       // 每 5 秒续期一次：重复调用 enabled=true 会刷新后端心跳（幂等）。
+      // 续期被拒（如失去系统前台）时立即回落 active=false 并停止心跳，避免定时器错误刷屏。
       void Promise.resolve()
         .then(() => deps.setEnabled(true))
-        .catch((error) => deps.onError?.(error));
+        .then(
+          (result) => {
+            if (myGeneration !== generation) return;
+            if (!isEnableEffectiveResult(result)) {
+              failEnableAttempt(myGeneration, foregroundNotActiveError());
+            }
+          },
+          (error) => {
+            failEnableAttempt(myGeneration, error);
+          },
+        );
       scheduleHeartbeat(myGeneration);
     }, heartbeatMs);
   }
@@ -78,14 +141,12 @@ export function createMouseIdentificationLifecycle(
     const myGeneration = ++generation;
     scheduleHeartbeat(myGeneration);
     try {
-      await deps.setEnabled(true);
-    } catch (error) {
-      if (active && myGeneration === generation) {
-        active = false;
-        generation += 1;
-        clearHeartbeat();
-        deps.onError?.(error);
+      const result = await deps.setEnabled(true);
+      if (!isEnableEffectiveResult(result)) {
+        failEnableAttempt(myGeneration, foregroundNotActiveError());
       }
+    } catch (error) {
+      failEnableAttempt(myGeneration, error);
     }
   }
 
@@ -106,9 +167,12 @@ export function createMouseIdentificationLifecycle(
     const myGeneration = generation;
     scheduleHeartbeat(myGeneration);
     try {
-      await deps.setEnabled(true);
+      const result = await deps.setEnabled(true);
+      if (!isEnableEffectiveResult(result)) {
+        failEnableAttempt(myGeneration, foregroundNotActiveError());
+      }
     } catch (error) {
-      if (active && myGeneration === generation) deps.onError?.(error);
+      failEnableAttempt(myGeneration, error);
     }
   }
 
@@ -181,7 +245,16 @@ export function createMouseIdentificationController(
   let notice = "";
   let disposed = false;
 
-  const lifecycle = createMouseIdentificationLifecycle(deps);
+  const lifecycle = createMouseIdentificationLifecycle({
+    ...deps,
+    onEnableFailed: (error) => {
+      deps.onEnableFailed?.(error);
+      if (disposed) return;
+      userEnabled = false;
+      notice = enableFailureNotice(error);
+      emit();
+    },
+  });
 
   function computeState(): MouseIdentificationState {
     return {

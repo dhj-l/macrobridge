@@ -1,5 +1,6 @@
 //! Tauri 2 桌面壳入口：注册全部 56 个 command（42 个阶段 0 冻结命令 + 阶段 2～4 增补的按键识别/按键高亮、录制器、XMBC 配置导入、自动切换与临时层命令）、事件转发（含 `engine://key-flash`）、系统托盘、非抢焦点提示、单实例与 UAC 交接。
 
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
@@ -12,6 +13,36 @@ mod commands;
 mod shell;
 
 const SINGLE_INSTANCE_RETRY_MAX_WAIT: Duration = Duration::from_millis(1_500);
+/// `Focused(false)` 延迟复核窗口：过滤 WebView2 子窗口持有键盘焦点导致的顶层 HWND `WM_KILLFOCUS`。
+const FOCUS_LOSS_CLOSE_DELAY: Duration = Duration::from_millis(100);
+
+/// `Focused(false)` 延迟关闭代次：窗口重新获得焦点或执行立即关闭时递增，使在途延迟任务失效。
+#[derive(Default)]
+struct FocusLossEpoch(AtomicU64);
+
+impl FocusLossEpoch {
+    fn bump(&self) -> u64 {
+        self.0.fetch_add(1, Ordering::SeqCst) + 1
+    }
+
+    fn is_current(&self, expected_epoch: u64) -> bool {
+        self.0.load(Ordering::SeqCst) == expected_epoch
+    }
+}
+
+/// 后台线程执行：延迟 `delay` 后复核代次与系统级前台检查，只有确认系统前台已离开主窗口才返回 true。
+fn run_delayed_focus_loss_check<F>(
+    epoch: &FocusLossEpoch,
+    expected_epoch: u64,
+    delay: Duration,
+    foreground_check: &F,
+) -> bool
+where
+    F: Fn() -> bool + ?Sized,
+{
+    std::thread::sleep(delay);
+    epoch.is_current(expected_epoch) && !foreground_check()
+}
 
 use shell::{
     acquire_single_instance_with_retry, show_native_message,
@@ -43,7 +74,7 @@ pub fn decide_admin_restart_after_launch(result: Result<(), ApiError>) -> AdminR
     }
 }
 
-/// 壳层窗口失焦/最小化/隐藏到托盘时的即时关闭入口（幂等；后台线程执行，绝不阻塞主线程）。
+/// 壳层窗口最小化/隐藏到托盘/CloseRequested 的即时关闭入口，以及失焦延迟复核确认后的关闭入口（幂等，不阻塞主线程）。
 fn notify_identification_foreground_lost(app: &tauri::AppHandle) {
     let Some(svc) = app.try_state::<Arc<AppService>>() else {
         return;
@@ -112,24 +143,33 @@ pub fn run() {
         handle: handle_cell.clone(),
     });
 
-    // 主窗口可见、未最小化且前台聚焦判定（自检模拟鼠标动作与识别模式前台门控共用；主窗口句柄在 setup 时绑定）。
+    // 主窗口可见、未最小化且系统前台属于主窗口窗口树（自检模拟鼠标动作、50ms 观察线程与识别门控共用；
+    // 不使用 `w.is_focused()`，避免 WebView2 子窗口持焦点时顶层 HWND 收 WM_KILLFOCUS 误判失焦）。
     let main_window_check_cell: Arc<OnceLock<tauri::AppHandle>> = handle_cell.clone();
-    let fg_check = move || {
-        main_window_check_cell
-            .get()
-            .and_then(|h| h.get_webview_window("main"))
-            .map(|w| {
-                w.is_visible().unwrap_or(false)
-                    && !w.is_minimized().unwrap_or(false)
-                    && w.is_focused().unwrap_or(false)
-            })
-            .unwrap_or(false)
-    };
+    let fg_check: Arc<dyn Fn() -> bool + Send + Sync> = Arc::new(move || {
+        let Some(h) = main_window_check_cell.get() else {
+            return false;
+        };
+        let Some(w) = h.get_webview_window("main") else {
+            return false;
+        };
+        let visible = w.is_visible().unwrap_or(false);
+        let minimized = w.is_minimized().unwrap_or(true);
+        let Ok(hwnd) = w.hwnd() else {
+            return false;
+        };
+        win_platform::foreground::main_window_is_system_foreground(
+            hwnd.0 as isize,
+            visible,
+            minimized,
+        )
+    });
+    let fg_check_for_window = fg_check.clone();
 
     let service = match AppService::start(AppServiceOptions::production(
         event_sink,
         shell_hooks.clone(),
-        Arc::new(fg_check),
+        fg_check,
     )) {
         Ok(s) => s,
         Err(e) => {
@@ -161,6 +201,7 @@ pub fn run() {
             let flags_close = flags_for_window.clone();
             if let Some(main_win) = app.get_webview_window("main") {
                 let app_for_window = app.handle().clone();
+                let focus_epoch = Arc::new(FocusLossEpoch::default());
                 main_win.on_window_event(move |event| {
                     match event {
                         WindowEvent::CloseRequested { api, .. } => {
@@ -168,6 +209,7 @@ pub fn run() {
                                 .allow_exit
                                 .load(std::sync::atomic::Ordering::SeqCst)
                             {
+                                focus_epoch.bump();
                                 api.prevent_close();
                                 if let Some(w) = app_for_window.get_webview_window("main") {
                                     let _ = w.hide();
@@ -189,11 +231,39 @@ pub fn run() {
                             }
                         }
                         WindowEvent::Focused(false) => {
-                            notify_identification_foreground_lost(&app_for_window);
+                            // WebView2 子窗口拿键盘焦点时顶层 HWND 也会收到 Focused(false)/WM_KILLFOCUS：
+                            // 投递后台线程延迟 100ms 复核系统级前台，确认系统前台不再属于主窗口才关闭。
+                            let expected_epoch = focus_epoch.bump();
+                            let active = app_for_window
+                                .try_state::<Arc<AppService>>()
+                                .map(|svc| svc.mouse_identification_active())
+                                .unwrap_or(false);
+                            if active {
+                                let ah = app_for_window.clone();
+                                let epoch = focus_epoch.clone();
+                                let check = fg_check_for_window.clone();
+                                let _ = std::thread::spawn(move || {
+                                    if run_delayed_focus_loss_check(
+                                        &epoch,
+                                        expected_epoch,
+                                        FOCUS_LOSS_CLOSE_DELAY,
+                                        check.as_ref(),
+                                    ) {
+                                        if let Some(svc) = ah.try_state::<Arc<AppService>>() {
+                                            svc.notify_main_window_foreground_lost();
+                                        }
+                                    }
+                                });
+                            }
+                        }
+                        WindowEvent::Focused(true) => {
+                            // 重新获得顶层焦点：立即取消尚未执行的延迟关闭。
+                            focus_epoch.bump();
                         }
                         WindowEvent::Resized(_) => {
                             if let Some(w) = app_for_window.get_webview_window("main") {
                                 if w.is_minimized().unwrap_or(false) {
+                                    focus_epoch.bump();
                                     notify_identification_foreground_lost(&app_for_window);
                                 }
                             }
@@ -364,5 +434,108 @@ mod tests {
             decide_admin_restart_after_launch(Ok(())),
             AdminRestartDecision::ProceedShutdownOnMainThread
         );
+    }
+
+    #[test]
+    fn wm_killfocus_with_main_window_tree_foreground_keeps_identification_open() {
+        const MAIN_HWND: isize = 0x1000;
+        const WEBVIEW_CHILD_HWND: isize = 0x2000;
+        const CURRENT_PID: u32 = 5151;
+
+        for foreground_hwnd in [MAIN_HWND, WEBVIEW_CHILD_HWND] {
+            // 模拟顶层 HWND 收到 WM_KILLFOCUS（Tao is_focused 已为 false），但系统前台仍在主窗口/WebView 子窗口。
+            let system_foreground = move || {
+                win_platform::foreground::is_main_window_tree_foreground(
+                    MAIN_HWND,
+                    Some(foreground_hwnd),
+                    Some(MAIN_HWND),
+                    Some(CURRENT_PID),
+                    CURRENT_PID,
+                    true,
+                    false,
+                )
+            };
+            assert!(system_foreground());
+
+            let epoch = FocusLossEpoch::default();
+            let expected = epoch.bump(); // Focused(false)
+            let mut identification_active = true;
+            if run_delayed_focus_loss_check(
+                &epoch,
+                expected,
+                Duration::from_millis(10),
+                &system_foreground,
+            ) {
+                identification_active = false;
+            }
+            assert!(
+                identification_active,
+                "系统前台仍指向主窗口/WebView 子窗口时，WM_KILLFOCUS 不得关闭识别"
+            );
+        }
+    }
+
+    #[test]
+    fn real_switch_to_other_process_closes_on_100ms_recheck() {
+        use std::sync::mpsc;
+        use std::time::Instant;
+
+        const MAIN_HWND: isize = 0x1000;
+        const CURRENT_PID: u32 = 5151;
+
+        let epoch = Arc::new(FocusLossEpoch::default());
+        let expected = epoch.bump(); // Focused(false)
+        let epoch_for_thread = epoch.clone();
+        let (tx, rx) = mpsc::channel();
+        let started = Instant::now();
+        let _ = std::thread::spawn(move || {
+            // 前台为其他进程窗口（PID 不同、根句柄不同）。
+            let check = || {
+                win_platform::foreground::is_main_window_tree_foreground(
+                    MAIN_HWND,
+                    Some(0x9000),
+                    Some(0x9000),
+                    Some(CURRENT_PID + 99),
+                    CURRENT_PID,
+                    true,
+                    false,
+                )
+            };
+            if run_delayed_focus_loss_check(
+                &epoch_for_thread,
+                expected,
+                FOCUS_LOSS_CLOSE_DELAY,
+                &check,
+            ) {
+                let _ = tx.send(Instant::now());
+            }
+        });
+
+        let closed_at = rx
+            .recv_timeout(Duration::from_millis(500))
+            .expect("真实切到其他进程窗口后必须在延迟复核后关闭识别");
+        let elapsed = closed_at.duration_since(started);
+        assert!(
+            elapsed >= Duration::from_millis(90) && elapsed < Duration::from_millis(400),
+            "关闭应在 100ms 延迟复核点附近发生，实际 {elapsed:?}"
+        );
+    }
+
+    #[test]
+    fn regaining_focus_before_recheck_cancels_delayed_close() {
+        let epoch = Arc::new(FocusLossEpoch::default());
+        let expected = epoch.bump();
+        let epoch_for_thread = epoch.clone();
+        let handle = std::thread::spawn(move || {
+            run_delayed_focus_loss_check(
+                &epoch_for_thread,
+                expected,
+                FOCUS_LOSS_CLOSE_DELAY,
+                &|| false, // 即使前台检查闭包短暂为 false，代次已失效也不得关闭
+            )
+        });
+        std::thread::sleep(Duration::from_millis(20));
+        epoch.bump(); // 模拟 Focused(true) 取消本次延迟关闭
+        assert!(!handle.join().unwrap());
     }
 }

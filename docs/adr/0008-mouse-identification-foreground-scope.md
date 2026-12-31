@@ -1,6 +1,6 @@
 # ADR 0008：按键识别模式绑定「主窗口前台 + 方案页」作用域与识别期物理 Up 送达引擎
 
-- 状态：已接受（阶段 2 热修，2026-12-30）
+- 状态：已接受（阶段 2 热修，2026-12-30；2026-12-31 热修修订系统级前台判定与 `IDENT_FOREGROUND_NOT_ACTIVE` 契约收紧）
 - 关联：ADR 0006、`docs/api-contract.md` 4.4 / 7.7，PRD 6.3 / 11.1 / 12.3 / 12.4
 
 ## 1. 背景与已实锤根因
@@ -12,11 +12,13 @@
 
 ## 2. 决策一：后端权威前台门控（前端无法绕过）
 
-- `AppService::set_mouse_identification_mode(true)` 先调用已有的 `main_window_foreground_check`（壳层 `lib.rs` 实现为 `is_visible() && !is_minimized() && is_focused()`）：
-  - 前台为 false：不置位、不刷新 `ident_heartbeat`、不返回错误（`Ok(())`，避免失焦竞态 toast）；若此刻仍处于激活态则立即 `force_disable_mouse_identification("主窗口失去前台")`。
+- **2026-12-31 根因修订**：Tao 0.38 的 `w.is_focused()` 读取顶层 HWND `WM_SETFOCUS/WM_KILLFOCUS` 维护的字段；WebView2 子窗口持有键盘焦点时顶层 HWND 收到 `WM_KILLFOCUS`，`is_focused()` 变为 false，而系统前台仍是主窗口窗口树，导致识别被误判关闭（且旧契约返回 `Ok(())` 造成前端假开启）。因此 `main_window_foreground_check` 不再使用 `w.is_focused()`，统一改为 `win_platform::foreground::main_window_is_system_foreground`：主窗口 `is_visible() && !is_minimized()`，且 `GetForegroundWindow` 非空、`GetWindowThreadProcessId` 的 PID == `GetCurrentProcessId`、前台 HWND 的 `GetAncestor(hwnd, GA_ROOT)` 等于主窗口根句柄（主窗口自身或其 WebView 子窗口均算；同进程 toast/浮层 HWND 根句柄不同，不能冒充主窗口）。Win32 `unsafe` 仍封装在 `crates/win-platform/src/win32/foreground.rs` 并附 SAFETY 注释，纯判定函数在 `src/foreground.rs` 可无 OS 依赖测试。
+- `AppService::set_mouse_identification_mode(true)` 先调用 `main_window_foreground_check`（契约收紧）：
+  - 前台为 false：不置位、不刷新 `ident_heartbeat`、返回 `Err(ApiError { code: "IDENT_FOREGROUND_NOT_ACTIVE", message: "主窗口未处于系统前台，已保持默认鼠标行为" })`；若此刻仍处于激活态则立即 `force_disable_mouse_identification("主窗口失去前台")`（`enabled=false` 不受门控影响，始终幂等 `Ok`）。
   - 前台为 true：同步设置 `IdentForegroundGate = true`、刷新心跳、在 `InputEventSwitches::sync_lock` 内写 `identification_active` 并同步钩子开关。
-- 新增轻量前台观察线程 `macrobridge-ident-foreground`：识别激活期间每 50ms 检查一次前台，失焦/最小化/隐藏即写门控 false 并强制关闭（写日志 `已自动关闭鼠标按键识别模式（主窗口失去前台），已恢复鼠标默认行为`）。未激活时不调用壳层闭包、不改门控，无后台空转开销。
-- 壳层 `lib.rs` 监听主窗口 `WindowEvent::Focused(false)`、`Resized` 且 `is_minimized()`、`CloseRequested` 隐藏到托盘，立即调用 `AppService::notify_main_window_foreground_lost()`（幂等，`spawn_blocking`，不阻塞主线程）。
+  - 返回类型仍为 `Result<(), ApiError>`（TS `null`），不改变 `api.ts` IR 结构。
+- 新增轻量前台观察线程 `macrobridge-ident-foreground`：识别激活期间每 50ms 检查一次上述系统级前台，失焦/最小化/隐藏即写门控 false 并强制关闭（写日志 `已自动关闭鼠标按键识别模式（主窗口失去前台），已恢复鼠标默认行为`）。未激活时不调用壳层闭包、不改门控，无后台空转开销。
+- 壳层 `lib.rs` 对最小化 `Resized` 且 `is_minimized()`、`CloseRequested` 隐藏到托盘立即调用 `AppService::notify_main_window_foreground_lost()`；对 `WindowEvent::Focused(false)` 不再立即强关，而是后台线程延迟 100ms 后用代次计数器（`FocusLossEpoch`）与同一系统级前台闭包复核：代次仍有效且系统前台已不属于主窗口窗口树才调用 `notify_main_window_foreground_lost()`；期间收到 `Focused(true)`（或其他使代次递增的立即关闭事件）或复核时系统前台已回到主窗口树则取消关闭。
 - `win_platform::hook::IdentForegroundGate` 通过 `HookHandle::start` 共享给 `HookShared`；鼠标钩子回调只做一次原子 `is_allowed()` load，绝不调用 Tauri/阻塞 API。`evaluate_mouse_event` 必须同时满足 `ident_enabled && ident_foreground_allowed` 才进入识别消费；门控为 false 时清掉残留 `ident_suppressed_mouse_mask` 并按正常 `on_mouse_button` 路由/投递，左键始终不吞。
 
 ## 3. 决策二：识别消费的物理 Up 必须送达引擎 release 通道（架构不变量）
@@ -31,7 +33,7 @@
 
 ## 4. 决策三：前端焦点/可见性感知且不再复活外部自动关闭
 
-- `utils/mouseIdentification.ts`：`createMouseIdentificationLifecycle` 增加 `setFocused/setVisible`，仅 `active && focused && visible` 才心跳续期；失焦/隐藏立即 `stop()`（清定时器 + `setEnabled(false)`），后台 `start()` 直接返回；保留 generation guard 处理 start 在途 stop 的竞态。
+- `utils/mouseIdentification.ts`：`createMouseIdentificationLifecycle` 增加 `setFocused/setVisible`，仅 `active && focused && visible` 才心跳续期；失焦/隐藏立即 `stop()`（清定时器 + `setEnabled(false)`），后台 `start()` 直接返回；保留 generation guard 处理 start 在途 stop 的竞态。2026-12-31 起消除假开启：`start`/`reassert`/心跳的 `setEnabled(true)` 抛错或返回未生效结果（`false` / `{enabled:false}` / `{active:false}`）时，lifecycle 在代次匹配下置 `active=false`、清心跳定时器并依次回调 `onError` 与 `onEnableFailed`；controller 的 `onEnableFailed` 将 `userEnabled=false`、写入明确 `notice`（`IDENT_FOREGROUND_NOT_ACTIVE` 对应「主窗口未处于系统前台，已保持默认鼠标行为」）并 `emit()`。心跳失败同时终止后续心跳定时器，不会每 5 秒重复请求/弹窗刷屏；开关须由用户手动重新开启。
 - 新增纯逻辑 `createMouseIdentificationController`：协调「页面高亮开 + 页面识别开关 + 窗口聚焦 + 文档可见」四条件；失焦暂停（开关保持开、显示暂停提示）并停止心跳，回到前台自动恢复；通知外部切方案/总开关/急停时关闭开关、停止心跳并显示非侵入提示，绝不自动重开，手动重新打开才恢复。
 - `stores/engine.ts` 新增 `profileChangeSeq`，每次收到 `engine://profile-changed` 递增（覆盖热键/托盘/界面切方案，即使方案未变化）；`MouseKeyIndicator.vue` 监听 `window blur/focus`、`document visibilitychange` 及 store 的 `profileChangeSeq` / `activeProfileId` / `masterEnabled` / `emergencyStopped` 变化驱动控制器，并在卸载时 `dispose()` 兜底关闭；`contextmenu` 守卫继续仅在方案页根容器、`ident-mode` 为真时生效。
 - 文案明确：仅当 MacroBridge 窗口在前台且停留在本页时屏蔽右键/中键/X1/X2，切到其他应用/失焦/最小化自动恢复正常，左键保持正常。
@@ -40,4 +42,4 @@
 ## 5. 测试约束
 
 - 所有自动测试使用 Mock / 纯状态机与假定时器，不触碰真实 OS 键鼠、不安装真实全局钩子、不弹 UAC。
-- 覆盖：钩子前台门控与残留识别掩码清理、识别 Down/Up 分流与 release 队列满兜底、引擎识别期 Up 清理 holdRepeat/物理状态且不启动新任务、切方案屏障清除后新方案第一次按下触发、前台门控不置位/不延心跳/失焦快速自动关闭、20 秒超时行为保持、前端失焦/隐藏停止与恢复、在途 start 竞态、外部切方案/总开关/急停关闭且不复活、store 事件联动。
+- 覆盖：钩子前台门控与残留识别掩码清理、识别 Down/Up 分流与 release 队列满兜底、引擎识别期 Up 清理 holdRepeat/物理状态且不启动新任务、切方案屏障清除后新方案第一次按下触发、前台门控不置位/不延心跳/失焦快速自动关闭、20 秒超时行为保持、前端失焦/隐藏停止与恢复、在途 start 竞态、外部切方案/总开关/急停关闭且不复活、store 事件联动；2026-12-31 增补：模拟顶层 `WM_KILLFOCUS` 但系统前台仍在主窗口/WebView 子窗口时检查为 true 且识别不被关闭（同进程 toast 根句柄不符不算）、真实切到其他进程 100ms 延迟复核后关闭、`Focused(true)` 代次取消延迟关闭、开启/心跳前台失败返回 `IDENT_FOREGROUND_NOT_ACTIVE` 且前端 `active`/`userEnabled` 同步回落与防刷屏。

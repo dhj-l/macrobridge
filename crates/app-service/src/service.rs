@@ -3805,8 +3805,8 @@ impl AppService {
     }
 
     /// 方案页「按键识别模式」开关（幂等）：
-    /// - 只有主窗口可见、未最小化且前台聚焦时才允许启用/续期（后端硬门控，前端无法绕过）；
-    /// - 前台检查失败时 `enabled=true` 直接返回 Ok 且不刷新心跳；若此前处于激活态则立即强制关闭；
+    /// - 只有主窗口可见、未最小化且系统前台属于主窗口窗口树时才允许启用/续期（后端硬门控，前端无法绕过）；
+    /// - 前台检查失败时 `enabled=true` 返回 `IDENT_FOREGROUND_NOT_ACTIVE` 错误且不刷新心跳；若此前处于激活态则立即强制关闭；
     /// - 开启后右键/中键/X1/X2 只高亮识别，屏蔽系统默认行为；Down 不投引擎，物理 Up 仍送引擎 release 通道做清理；
     /// - 左键永不屏蔽；绝不阻塞等待引擎线程。
     pub fn set_mouse_identification_mode(&self, enabled: bool) -> Result<(), ApiError> {
@@ -3828,13 +3828,16 @@ impl AppService {
             return Ok(());
         }
 
-        // 权威前台门控：主窗口不可见/最小化/未聚焦时禁止启用与心跳续期，避免后台全局吞右键/侧键。
+        // 权威前台门控：主窗口不可见/最小化/不在系统前台时禁止启用与心跳续期，避免后台全局吞右键/侧键。
         if !(self.main_window_foreground_check)() {
             self.ident_foreground_gate.set_allowed(false);
             if self.mouse_identification_active() {
                 self.force_disable_mouse_identification("主窗口失去前台");
             }
-            return Ok(());
+            return Err(ApiError::new(
+                codes::IDENT_FOREGROUND_NOT_ACTIVE,
+                "主窗口未处于系统前台，已保持默认鼠标行为",
+            ));
         }
 
         self.ident_foreground_gate.set_allowed(true);
@@ -3857,7 +3860,7 @@ impl AppService {
         Ok(())
     }
 
-    /// 壳层窗口事件（`Focused(false)` / 最小化 / 隐藏到托盘 / `CloseRequested`）与前台观察线程共用的
+    /// 壳层窗口事件（`Focused(false)` 延迟复核确认 / 最小化 / 隐藏到托盘 / `CloseRequested`）与前台观察线程共用的
     /// 立即强制关闭入口：清前台门控、同步钩子开关、清吞键/识别掩码，并写“主窗口失去前台”自动关闭日志。
     pub fn notify_main_window_foreground_lost(&self) {
         self.ident_foreground_gate.set_allowed(false);

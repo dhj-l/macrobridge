@@ -1519,15 +1519,18 @@ fn identification_requires_foreground_hard_gate_and_auto_disables_on_foreground_
     let hb_initial = s.mouse_identification_heartbeat();
     h.foreground.store(false, Ordering::SeqCst);
 
-    // 非前台调用 enable：不置位、不刷新心跳，也不返回错误（避免失焦竞态弹 toast）。
-    s.set_mouse_identification_mode(true).unwrap();
+    // 非前台调用 enable：不置位、不刷新心跳，并返回明确错误码 IDENT_FOREGROUND_NOT_ACTIVE（消除假开启）。
+    let err = s.set_mouse_identification_mode(true).unwrap_err();
+    assert_eq!(err.code, codes::IDENT_FOREGROUND_NOT_ACTIVE);
+    assert_eq!(err.message, "主窗口未处于系统前台，已保持默认鼠标行为");
     assert!(!s.mouse_identification_active());
     assert_eq!(
         s.mouse_identification_heartbeat(),
         hb_initial,
         "后台调用不得把心跳刷新到未来"
     );
-    s.set_mouse_identification_mode(true).unwrap();
+    let err = s.set_mouse_identification_mode(true).unwrap_err();
+    assert_eq!(err.code, codes::IDENT_FOREGROUND_NOT_ACTIVE);
     assert!(!s.mouse_identification_active());
 
     // 前台：启用生效且每次 enabled=true 刷新心跳。
@@ -1556,7 +1559,8 @@ fn identification_requires_foreground_hard_gate_and_auto_disables_on_foreground_
         "应写主窗口失去前台的自动关闭日志"
     );
     let hb_after_loss = s.mouse_identification_heartbeat();
-    s.set_mouse_identification_mode(true).unwrap();
+    let err = s.set_mouse_identification_mode(true).unwrap_err();
+    assert_eq!(err.code, codes::IDENT_FOREGROUND_NOT_ACTIVE);
     assert!(!s.mouse_identification_active());
     assert_eq!(
         s.mouse_identification_heartbeat(),
@@ -1571,6 +1575,36 @@ fn identification_requires_foreground_hard_gate_and_auto_disables_on_foreground_
     s.notify_main_window_foreground_lost();
     assert!(!s.mouse_identification_active());
     s.notify_main_window_foreground_lost();
+    assert!(!s.mouse_identification_active());
+}
+
+#[test]
+fn identification_heartbeat_foreground_failure_returns_code_and_force_disables() {
+    let h = new_harness();
+    let s = &h.service;
+
+    // 先在前台正常开启识别。
+    h.foreground.store(true, Ordering::SeqCst);
+    s.set_mouse_identification_mode(true).unwrap();
+    assert!(s.mouse_identification_active());
+    let hb_before = s.mouse_identification_heartbeat();
+
+    // 模拟心跳到达时系统前台检查已失败：即使 50ms 观察线程尚未跑到，本次调用也必须立即关闭并返回错误码。
+    h.foreground.store(false, Ordering::SeqCst);
+    let err = s.set_mouse_identification_mode(true).unwrap_err();
+    assert_eq!(err.code, codes::IDENT_FOREGROUND_NOT_ACTIVE);
+    assert!(
+        !s.mouse_identification_active(),
+        "心跳前台失败必须强制关闭后端识别"
+    );
+    assert_eq!(
+        s.mouse_identification_heartbeat(),
+        hb_before,
+        "失败心跳不得续期"
+    );
+
+    // enabled=false 不受前台门控影响，后台显式关闭仍幂等成功。
+    s.set_mouse_identification_mode(false).unwrap();
     assert!(!s.mouse_identification_active());
 }
 

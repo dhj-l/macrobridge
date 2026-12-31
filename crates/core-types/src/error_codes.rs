@@ -114,3 +114,5 @@ pub const HOOK_INSTALL_FAILED: &str = "HOOK_INSTALL_FAILED";
 pub const SINGLE_INSTANCE_RUNNING: &str = "SINGLE_INSTANCE_RUNNING";
 pub const ELEVATION_FAILED: &str = "ELEVATION_FAILED";
 pub const UAC_CANCELLED: &str = "UAC_CANCELLED";
+/// 按键识别模式开启/续期时主窗口不在系统前台：拒绝静默成功，要求前端关闭开关并提示。
+pub const IDENT_FOREGROUND_NOT_ACTIVE: &str = "IDENT_FOREGROUND_NOT_ACTIVE";
