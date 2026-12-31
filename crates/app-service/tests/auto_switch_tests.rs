@@ -1,4 +1,4 @@
-﻿//! 阶段 1 按应用自动切换方案集成测试：Mock 前台源 + MockInputSink，绝不真读桌面。
+//! 阶段 1 按应用自动切换方案集成测试：Mock 前台源 + MockInputSink，绝不真读桌面。
 
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -291,6 +291,86 @@ fn manual_lock_expires_and_resumes_auto_switch() {
     let auto = h.service.get_auto_switch_status().unwrap();
     assert!(!auto.locked);
     assert!(auto.lock_remaining_sec.is_none());
+}
+
+#[test]
+fn hotkey_switch_holds_eval_lock_and_is_not_overridden_by_auto_evaluation() {
+    let h = new_harness(None);
+    let p_default = h.service.list_profiles().unwrap().active_profile_id;
+    let p_game = h
+        .service
+        .create_profile("游戏".to_string(), None)
+        .unwrap()
+        .id;
+    let p_office = h
+        .service
+        .create_profile("办公".to_string(), None)
+        .unwrap()
+        .id;
+    add_rule(&h.service, &p_game, &["yuanshen.exe"], &[]);
+    configure_fast_auto_switch(&h.service, &p_default, true);
+    set_fg(&h, "yuanshen.exe", "C:\\Games\\yuanshen.exe");
+    wait_until("自动切换到游戏方案", 2_000, || {
+        active_profile_id(&h.service) == p_game
+    });
+
+    // 前台仍命中 p_game 时，用热键直达切换到 p_office：切换与手动锁定必须原子生效，自动评估不得切回。
+    use win_platform::hotkey::HotkeyAction;
+    h.service
+        .dispatch_hotkey_action(HotkeyAction::DirectProfile(2))
+        .unwrap();
+    wait_until("热键直达办公方案并设置手动锁定", 2_000, || {
+        active_profile_id(&h.service) == p_office
+            && h.service.get_auto_switch_status().unwrap().locked
+    });
+    let auto = h.service.get_auto_switch_status().unwrap();
+    assert!(auto.locked, "热键切换属于手动切换，必须设置手动锁定");
+    std::thread::sleep(Duration::from_millis(350));
+    assert_eq!(
+        active_profile_id(&h.service),
+        p_office,
+        "自动评估线程不得覆盖刚发生的热键切换"
+    );
+    assert!(
+        h.service.get_auto_switch_status().unwrap().locked,
+        "手动锁定必须保持生效"
+    );
+
+    // 快速连按两次 NextProfile：由单一串行工作线程按 FIFO 依次生效（p_office → p_default → p_game）。
+    h.service
+        .dispatch_hotkey_action(HotkeyAction::NextProfile)
+        .unwrap();
+    h.service
+        .dispatch_hotkey_action(HotkeyAction::NextProfile)
+        .unwrap();
+    wait_until("快速连按两次 NextProfile 依次生效", 2_000, || {
+        active_profile_id(&h.service) == p_game
+    });
+    assert!(h.service.get_auto_switch_status().unwrap().locked);
+}
+
+#[test]
+fn disabled_auto_switch_skips_foreground_os_probes() {
+    let h = new_harness(None);
+    let p_default = h.service.list_profiles().unwrap().active_profile_id;
+    configure_fast_auto_switch(&h.service, &p_default, false);
+    // 等待关闭配置生效（最多一次进行中的评估完成）
+    std::thread::sleep(Duration::from_millis(200));
+    let calls_before = h.fg_calls.load(Ordering::Relaxed);
+    std::thread::sleep(Duration::from_millis(400));
+    let calls_after = h.fg_calls.load(Ordering::Relaxed);
+    assert_eq!(
+        calls_after, calls_before,
+        "自动切换关闭时不得周期探测前台窗口（calls_before={calls_before}, calls_after={calls_after}）"
+    );
+
+    // 重新开启后恢复探测
+    configure_fast_auto_switch(&h.service, &p_default, true);
+    wait_until(
+        "重新开启自动切换后恢复前台探测",
+        2_000,
+        || h.fg_calls.load(Ordering::Relaxed) > calls_before,
+    );
 }
 
 #[test]

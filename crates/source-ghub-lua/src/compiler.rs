@@ -63,27 +63,8 @@ impl MacroSourceAdapter for GhubLuaAdapter {
 }
 
 /// 已知但 MVP 沙箱运行时白名单之外的 G HUB API（仅用于导入提示，不阻止运行时候选）。
-const RUNTIME_UNSUPPORTED_API_HINTS: &[&str] = &[
-    "PlayMacro",
-    "PressMacro",
-    "ReleaseMacro",
-    "AbortMacro",
-    "SetBacklightColor",
-    "OutputLCDMessage",
-    "SetMouseDPITable",
-    "SetMouseDPITableIndex",
-    "MoveMouseRelative",
-    "MoveMouseTo",
-    "MoveMouseToVirtual",
-    "MoveMouseWheel",
-    "GetDate",
-    "GetMousePosition",
-    "GetMKeyState",
-    "SetMKeyState",
-    "IsModifierPressed",
-    "IsKeyLockOn",
-    "ClearLog",
-];
+/// 与 `ghub-lua-runtime` 的报错桩共用 `core_types::GHUB_RUNTIME_UNSUPPORTED_APIS` 单一事实源，避免两处名单偏差。
+const RUNTIME_UNSUPPORTED_API_HINTS: &[&str] = core_types::GHUB_RUNTIME_UNSUPPORTED_APIS;
 
 /// 判断静态编译失败是否应降级为「G HUB Lua 沙箱运行时候选」（ADR 0009）。
 ///

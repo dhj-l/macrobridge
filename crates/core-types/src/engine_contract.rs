@@ -413,25 +413,29 @@ fn build_runtime_route(
         );
         return None;
     }
-    let runtime_macro_id = binding
+    // 运行时宏按「侧」识别：同一绑定混用运行时与静态宏时，仅置空运行时那一侧的 program，
+    // 保留另一侧静态 program（避免静态宏被静默吞掉）。
+    let main_runtime = binding
         .macro_id
         .as_ref()
-        .filter(|id| runtime_macro_ids.contains(*id))
-        .cloned()
-        .or_else(|| {
-            binding
-                .on_press_macro_id
-                .as_ref()
-                .filter(|id| runtime_macro_ids.contains(*id))
-                .cloned()
-        })
-        .or_else(|| {
-            binding
-                .on_release_macro_id
-                .as_ref()
-                .filter(|id| runtime_macro_ids.contains(*id))
-                .cloned()
-        });
+        .is_some_and(|id| runtime_macro_ids.contains(id));
+    let press_runtime = binding
+        .on_press_macro_id
+        .as_ref()
+        .is_some_and(|id| runtime_macro_ids.contains(id));
+    let release_runtime = binding
+        .on_release_macro_id
+        .as_ref()
+        .is_some_and(|id| runtime_macro_ids.contains(id));
+    let runtime_macro_id = if main_runtime {
+        binding.macro_id.clone()
+    } else if press_runtime {
+        binding.on_press_macro_id.clone()
+    } else if release_runtime {
+        binding.on_release_macro_id.clone()
+    } else {
+        None
+    };
     let main_program = binding
         .macro_id
         .as_ref()
@@ -456,17 +460,13 @@ fn build_runtime_route(
     Some(RuntimeRoute {
         binding: binding.clone(),
         macro_name: main_name,
-        program: if runtime_macro_id.is_some() {
-            None
-        } else {
-            main_program
-        },
-        on_press_program: if runtime_macro_id.is_some() {
+        program: if main_runtime { None } else { main_program },
+        on_press_program: if press_runtime {
             None
         } else {
             on_press_program
         },
-        on_release_program: if runtime_macro_id.is_some() {
+        on_release_program: if release_runtime {
             None
         } else {
             on_release_program
@@ -678,6 +678,12 @@ pub enum EngineNotification {
         macro_id: String,
         event: String,
         arg: i64,
+    },
+    /// 沙箱运行时会话被引擎拒绝（例如并发任务已满）：宿主据此立即停止对应脚本线程，
+    /// 绝不让脚本继续运行后静默丢弃动作。
+    RuntimeSessionRejected {
+        session_id: String,
+        message: String,
     },
 }
 

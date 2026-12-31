@@ -152,6 +152,8 @@ pub struct EngineCore {
     tokens: f64,
     last_refill_micros: u64,
     last_max_tasks_warn_micros: Option<u64>,
+    /// 运行时迟到动作告警节流时间戳（500ms）。
+    last_runtime_missing_warn_micros: Option<u64>,
     backend_failure_times: VecDeque<u64>,
     today_trigger_count: u64,
     rate_limited_count: u64,
@@ -201,6 +203,7 @@ impl EngineCore {
             tokens: cap,
             last_refill_micros: now,
             last_max_tasks_warn_micros: None,
+            last_runtime_missing_warn_micros: None,
             backend_failure_times: VecDeque::new(),
             today_trigger_count: 0,
             rate_limited_count: 0,
@@ -908,6 +911,72 @@ impl EngineCore {
         true
     }
 
+    /// 混用绑定的静态侧处理：`PressReleasePair` 绑定一侧是运行时宏、另一侧仍有静态 program 时，
+    /// 为静态侧建立成对任务（按下静态宏立即运行；松开静态宏在物理松开时运行），避免静态宏被静默吞掉。
+    fn spawn_static_pair_side_if_any(
+        &mut self,
+        event: &HookEvent,
+        out: &mut Vec<EngineNotification>,
+    ) {
+        let Some(route) = self.lookup_route(event) else {
+            return;
+        };
+        if route.binding.mode != PlaybackMode::PressReleasePair || route.runtime_macro_id.is_none()
+        {
+            return;
+        }
+        let press_program = route.on_press_program.clone();
+        let release_program = route.on_release_program.clone();
+        if press_program.is_none() && release_program.is_none() {
+            return;
+        }
+        let equiv = route.binding.trigger.equivalence_key();
+        let old: HashSet<u64> = self
+            .tasks
+            .values()
+            .filter(|t| {
+                t.mode == PlaybackMode::PressReleasePair
+                    && t.layer_id == route.layer_id
+                    && t.trigger.as_ref().and_then(TriggerSpec::equivalence_key) == equiv
+            })
+            .map(|t| t.handle)
+            .collect();
+        if !old.is_empty() {
+            self.cancel_matching_tasks(
+                |t| old.contains(&t.handle),
+                RunOutcome::CancelledByRelease,
+                Vec::new(),
+                out,
+            );
+        }
+        if !self.concurrency_available(out) {
+            self.push_dirty(out);
+            return;
+        }
+        let now = self.clock.now_micros();
+        self.today_trigger_count = self.today_trigger_count.saturating_add(1);
+        let phase = Phase::PairPressed {
+            press_running: press_program.is_some(),
+        };
+        let task_id = route.binding.id.clone();
+        let macro_id = route
+            .binding
+            .on_press_macro_id
+            .clone()
+            .or_else(|| route.binding.on_release_macro_id.clone());
+        self.spawn_binding_task(
+            &route,
+            task_id,
+            macro_id,
+            PlaybackMode::PressReleasePair,
+            press_program,
+            release_program,
+            phase,
+            now,
+        );
+        self.push_dirty(out);
+    }
+
     fn spawn_runtime_session(
         &mut self,
         session_id: String,
@@ -923,6 +992,21 @@ impl EngineCore {
             return;
         }
         if !self.concurrency_available(out) {
+            // 并发已满：在宿主启动脚本线程前就拒绝会话并明确通知宿主结束它，
+            // 绝不允许脚本继续运行后把动作静默丢弃。
+            let message = format!(
+                "并发宏任务/会话数已达上限，拒绝启动沙箱运行时会话（宏「{macro_name}」）：不会运行脚本或静默丢弃动作"
+            );
+            Self::push_log(
+                out,
+                LogLevel::Warning,
+                Some("LUA_RUNTIME_CONCURRENCY_FULL"),
+                message.clone(),
+            );
+            out.push(EngineNotification::RuntimeSessionRejected {
+                session_id,
+                message,
+            });
             return;
         }
         let now = self.clock.now_micros();
@@ -969,7 +1053,26 @@ impl EngineCore {
             .find(|(_, t)| t.phase == Phase::Runtime && t.task_id == session_id)
             .map(|(h, _)| *h)
         else {
-            // 会话已被取消/切换方案/急停：静默丢弃迟到动作。
+            // 会话已被取消/切换方案/急停/拒绝启动：迟到动作不静默丢弃，节流记录 Warning 供排查。
+            if !actions.is_empty() {
+                let now = self.clock.now_micros();
+                let should_warn = self
+                    .last_runtime_missing_warn_micros
+                    .map(|last| now.saturating_sub(last) >= 500_000)
+                    .unwrap_or(true);
+                if should_warn {
+                    self.last_runtime_missing_warn_micros = Some(now);
+                    Self::push_log(
+                        out,
+                        LogLevel::Warning,
+                        Some("LUA_RUNTIME_SESSION_MISSING"),
+                        format!(
+                            "运行时会话 `{session_id}` 已结束或未启动，丢弃 {} 个迟到动作（宿主账本已兜底释放）",
+                            actions.len()
+                        ),
+                    );
+                }
+            }
             return;
         };
         if actions.is_empty() {
@@ -1025,6 +1128,8 @@ impl EngineCore {
     ) {
         // 沙箱运行时宏：仅转发事件给宿主，绝不生成静态 IR 任务（也不当作空宏重复执行）。
         if self.forward_runtime_event_if_any(event, out) {
+            // 混用绑定（同一成对绑定一侧运行时、另一侧静态）：运行时侧已转发事件，仍需为静态侧建立成对任务。
+            self.spawn_static_pair_side_if_any(event, out);
             return;
         }
         let Some(route) = self.lookup_route(event) else {
@@ -1408,6 +1513,8 @@ impl EngineCore {
         self.settings = settings;
         Arc::make_mut(&mut self.routing).ignore_third_party_injected_triggers =
             self.settings.ignore_third_party_injected_triggers;
+        // 设置变更后 service 会清空钩子吞键状态：引擎侧同步清空临时层状态，避免“钩子按基础路由、引擎仍走层路由”错位。
+        self.active_layer = None;
         // 若新并发上限调小，不强杀正在运行的超额任务，只拒绝后续新触发直到活跃数低于上限。
         out.push(EngineNotification::StatusDirty);
     }

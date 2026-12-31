@@ -1,4 +1,4 @@
-//! Tauri Command 薄封装（42 个冻结命令 + 阶段 2 增补 `set_key_flash_enabled`、`set_mouse_identification_mode`；名称、参数 camelCase 映射与返回类型严格对齐 `api.ts`）。
+//! Tauri Command 薄封装（共 56 个命令：42 个阶段 0 冻结命令 + 阶段 2～4 增补命令；名称、参数 camelCase 映射与返回类型严格对齐 `api.ts`）。
 //!
 //! 全部声明为 `async fn`；解析、文件 IO、引擎 request-reply 等待一律转入 `spawn_blocking`，
 //! 绝不在 Tauri 主线程或 WebView 回调线程执行长耗时操作。

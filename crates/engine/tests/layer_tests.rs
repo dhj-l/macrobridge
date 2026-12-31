@@ -478,3 +478,60 @@ fn reload_routing_after_layer_deleted_clears_layer_and_cancels_layer_tasks() {
     h.mouse(PhysicalMouseButton::X1, false);
     h.sink.assert_no_stuck_inputs();
 }
+
+#[test]
+fn update_settings_clears_active_layer_state_to_stay_consistent_with_hook() {
+    let base_x2 = mouse_binding(
+        "b-base-x2",
+        PhysicalMouseButton::X2,
+        PlaybackMode::OnPress,
+        "m-base",
+    );
+    let layer_x2 = mouse_binding(
+        "b-layer-x2",
+        PhysicalMouseButton::X2,
+        PlaybackMode::OnPress,
+        "m-layer",
+    );
+    let p = profile_with_layers(
+        "p1",
+        vec![base_x2],
+        vec![layer(
+            "l1",
+            "Fn 层",
+            PhysicalMouseButton::X1,
+            vec![layer_x2],
+        )],
+    );
+    let mut h = Harness::new(
+        vec![("m-base", tap("A")), ("m-layer", tap("C"))],
+        vec![p],
+        "p1",
+        AppSettings::default(),
+        true,
+        42,
+    );
+    h.mouse(PhysicalMouseButton::X1, true);
+    assert_eq!(
+        h.engine.runtime_stats().active_layer_id.as_deref(),
+        Some("l1")
+    );
+
+    // 用户按住层触发键时修改设置：service 会清空钩子吞键状态，引擎必须同步清空层状态避免错位。
+    let settings = AppSettings {
+        click_hold_ms: 20,
+        ..AppSettings::default()
+    };
+    h.control(EngineControlCommand::UpdateSettings { settings });
+    let stats = h.engine.runtime_stats();
+    assert_eq!(stats.active_layer_id, None);
+    assert_eq!(stats.active_layer_name, None);
+
+    // 层状态已清空：X2 立即回退基础绑定 A（不再走层内 C），与钩子侧清空掩码后的路由一致。
+    h.mouse(PhysicalMouseButton::X2, true);
+    h.mouse(PhysicalMouseButton::X2, false);
+    assert_eq!(key_down_count(&h, "A"), 1);
+    assert_eq!(key_down_count(&h, "C"), 0);
+    h.mouse(PhysicalMouseButton::X1, false);
+    h.sink.assert_no_stuck_inputs();
+}

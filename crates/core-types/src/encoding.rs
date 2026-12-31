@@ -46,7 +46,29 @@ pub fn decode_source_bytes(
     ansi_fallback: Option<&'static Encoding>,
 ) -> Result<DecodedSource, Diagnostic> {
     check_source_bytes_size(bytes.len())?;
+    decode_source_bytes_inner(bytes, ansi_fallback)
+}
 
+/// 与 `decode_source_bytes` 相同，但允许调用方指定独立字节上限（如 XMBC 配置导入 10 MiB，
+/// 与源码 2 MiB 上限分开）。超过 `max_bytes` 时返回 `INPUT_TOO_LARGE` 诊断，由调用方转换为专用错误码。
+pub fn decode_source_bytes_with_limit(
+    bytes: &[u8],
+    ansi_fallback: Option<&'static Encoding>,
+    max_bytes: usize,
+) -> Result<DecodedSource, Diagnostic> {
+    if bytes.len() > max_bytes {
+        return Err(Diagnostic::error(
+            codes::INPUT_TOO_LARGE,
+            format!("文件大小 {} 字节超过上限 {max_bytes} 字节", bytes.len()),
+        ));
+    }
+    decode_source_bytes_inner(bytes, ansi_fallback)
+}
+
+fn decode_source_bytes_inner(
+    bytes: &[u8],
+    ansi_fallback: Option<&'static Encoding>,
+) -> Result<DecodedSource, Diagnostic> {
     if let Some(rest) = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]) {
         return match std::str::from_utf8(rest) {
             Ok(s) => Ok(DecodedSource {

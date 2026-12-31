@@ -97,6 +97,11 @@ impl SuppressionState {
         self.ident_suppressed_mouse_mask
     }
 
+    /// 清空临时层触发键状态（开启/处于按键识别模式时调用，避免识别消费分支吞掉 Up 导致层状态残留）。
+    pub fn clear_layer_trigger(&mut self) {
+        self.active_layer_trigger = None;
+    }
+
     /// 仅清空「按键识别模式」独立吞键位掩码（前台门控丢失/退出识别时调用），不影响正常 `blockOriginal` 掩码。
     pub fn clear_ident_suppression(&mut self) {
         self.ident_suppressed_mouse_mask = 0;
@@ -151,6 +156,17 @@ impl SuppressionState {
             alt: (self.modifier_bits & ALT_MASK) != 0,
             shift: (self.modifier_bits & SHIFT_MASK) != 0,
             win: (self.modifier_bits & WIN_MASK) != 0,
+        }
+    }
+
+    /// 录制门控期间只更新物理修饰键状态（不吞键、不写吞键掩码），保证录制结束后热键匹配仍准确。
+    pub fn track_modifier_only(&mut self, vk: u16, is_down: bool) {
+        if let Some(mod_bit) = modifier_bit_for_vk(vk) {
+            if is_down {
+                self.modifier_bits |= mod_bit;
+            } else {
+                self.modifier_bits &= !mod_bit;
+            }
         }
     }
 

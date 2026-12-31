@@ -1689,7 +1689,9 @@ fn hotkey_profile_switch_with_identification_active_clears_barrier_and_first_pre
         .unwrap();
     wait_until("热键切方案完成并取消旧任务", 2_000, || {
         let st = s.get_engine_status().unwrap();
-        st.active_profile_id == p2 && s.list_running_tasks().unwrap().is_empty()
+        st.active_profile_id == p2
+            && s.list_running_tasks().unwrap().is_empty()
+            && !s.mouse_identification_active()
     });
     assert!(
         !s.mouse_identification_active(),

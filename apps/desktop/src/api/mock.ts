@@ -36,6 +36,7 @@ import type {
   ParsedMacroCandidate,
   Profile,
   ProfileLayer,
+  RecordingPhaseDto,
   RecordingStateDto,
   RecordingSummaryDto,
   RunningTaskDto,
@@ -98,8 +99,9 @@ interface MockStore {
   autoSwitchLastAt?: string;
   xmbcPreviews: Map<string, XmbcConfigPreviewDto>;
   recorder: {
-    recording: boolean;
+    phase: RecordingPhaseDto;
     startedAt: number;
+    countdownEndsAt: number;
     hasRecording: boolean;
     options: { mergeGapMs: number; maxDurationMs: number; maxActions: number; ignoredKeys: string[] };
     summary?: RecordingSummaryDto;
@@ -409,8 +411,9 @@ function seedStore(): MockStore {
     autoSwitchLocked: false,
     xmbcPreviews: new Map(),
     recorder: {
-      recording: false,
+      phase: "idle",
       startedAt: 0,
+      countdownEndsAt: 0,
       hasRecording: false,
       options: { mergeGapMs: 30, maxDurationMs: 600_000, maxActions: 5_000, ignoredKeys: [] },
     },
@@ -720,21 +723,44 @@ export function createMockTransport(): IpcTransport {
     return out;
   }
 
+  /** 推进 Mock 录制阶段：倒计时到点自动进入录制（与后端 3 秒倒计时一致）。 */
+  function recorderPhaseNow(): RecordingPhaseDto {
+    const rec = state.recorder;
+    const now = Date.now();
+    if (rec.phase === "countingDown" && now >= rec.countdownEndsAt) {
+      rec.phase = "recording";
+      rec.startedAt = rec.countdownEndsAt;
+    }
+    return rec.phase;
+  }
+
   function recordingStateDto(): RecordingStateDto {
     const rec = state.recorder;
-    const recording = rec.recording;
+    const phase = recorderPhaseNow();
+    const recording = phase === "recording";
+    const countingDown = phase === "countingDown";
+    const live = recording || countingDown;
     const summary = rec.summary;
     return {
+      phase,
       recording,
+      countdownRemainingMs: countingDown
+        ? Math.max(0, rec.countdownEndsAt - Date.now())
+        : 0,
+      stopHotkey: "Ctrl+Alt+Shift+F11",
       hasRecording: rec.hasRecording,
-      elapsedMs: recording ? Math.max(0, Date.now() - rec.startedAt) : summary?.durationMs ?? 0,
-      actionCount: recording ? 0 : summary?.actionCount ?? 0,
-      ignoredCount: recording ? 0 : summary?.ignoredCount ?? 0,
-      ignoredBreakdown: recording ? {} : summary?.ignoredBreakdown ?? {},
-      ignoredKeys: recording ? [] : summary?.ignoredKeys ?? [],
-      ignoredMouseButtons: recording ? [] : summary?.ignoredMouseButtons ?? [],
-      warnings: recording ? [] : summary?.warnings ?? [],
-      truncated: recording ? false : summary?.truncated ?? false,
+      elapsedMs: recording
+        ? Math.max(0, Date.now() - rec.startedAt)
+        : countingDown
+          ? 0
+          : summary?.durationMs ?? 0,
+      actionCount: live ? 0 : summary?.actionCount ?? 0,
+      ignoredCount: live ? 0 : summary?.ignoredCount ?? 0,
+      ignoredBreakdown: live ? {} : summary?.ignoredBreakdown ?? {},
+      ignoredKeys: live ? [] : summary?.ignoredKeys ?? [],
+      ignoredMouseButtons: live ? [] : summary?.ignoredMouseButtons ?? [],
+      warnings: live ? [] : summary?.warnings ?? [],
+      truncated: live ? false : summary?.truncated ?? false,
       mergeGapMs: rec.options.mergeGapMs,
       maxDurationMs: rec.options.maxDurationMs,
       maxActions: rec.options.maxActions,
@@ -2614,6 +2640,7 @@ export function createMockTransport(): IpcTransport {
                   macroName: "冰神",
                   importable: true,
                   disabledInXmbc: true,
+                  defaultSelected: false,
                   diagnostics: [disabledDiag],
                 },
                 {
@@ -2628,6 +2655,7 @@ export function createMockTransport(): IpcTransport {
                   macroName: "火神",
                   importable: true,
                   disabledInXmbc: true,
+                  defaultSelected: false,
                   diagnostics: [disabledDiag],
                 },
               ],
@@ -2654,6 +2682,7 @@ export function createMockTransport(): IpcTransport {
                   macroName: "火神 (2)",
                   importable: true,
                   disabledInXmbc: true,
+                  defaultSelected: false,
                   diagnostics: [disabledDiag],
                 },
               ],
@@ -2662,7 +2691,7 @@ export function createMockTransport(): IpcTransport {
               diagnostics: [],
             },
           ],
-          summary: { profiles: 3, bindings: 3, macros: 3, blocked: 0, unsupported: 3 },
+          summary: { profiles: 3, bindings: 3, macros: 3, blocked: 0, unsupported: 2 },
           unsupported: [
             {
               profileName: "原神（XMBC）",
@@ -2683,16 +2712,6 @@ export function createMockTransport(): IpcTransport {
               keysSource: "",
               category: "nativeAction",
               reason: "原生动作码 action=74 无法映射为模拟按键，未导入",
-            },
-            {
-              profileName: "原神（XMBC）",
-              sourceLayer: 0,
-              button: "XLeft",
-              actionCode: 0,
-              desc: "",
-              keysSource: "",
-              category: "mts",
-              reason: "mts 鼠标移动/滚轮增强元素不在 MVP 映射范围，未导入",
             },
           ],
           diagnostics: [
@@ -2744,10 +2763,18 @@ export function createMockTransport(): IpcTransport {
           }
         }
         const chosen = allBindings.filter((x) =>
-          selected ? selected.has(x.binding.key) : x.binding.importable,
+          selected
+            ? selected.has(x.binding.key)
+            : x.binding.importable && !x.binding.disabledInXmbc && x.binding.defaultSelected !== false,
         );
         if (chosen.length === 0) {
-          throw new ApiRequestError("CONFIG_SCHEMA_INVALID", "没有选中任何可导入的 XMBC 绑定");
+          const hasDisabled = allBindings.some((x) => x.binding.importable && x.binding.disabledInXmbc);
+          throw new ApiRequestError(
+            "CONFIG_SCHEMA_INVALID",
+            hasDisabled
+              ? "没有选中任何可导入的 XMBC 绑定（active=\"false\" 的按钮默认不勾选，请手动勾选后再导入）"
+              : "没有选中任何可导入的 XMBC 绑定",
+          );
         }
         const skippedBindings = allBindings
           .filter((x) => !chosen.includes(x))
@@ -2882,21 +2909,50 @@ export function createMockTransport(): IpcTransport {
         if (maxActions < 1 || maxActions > 20_000) {
           throw new ApiRequestError("CONFIG_SCHEMA_INVALID", "最大动作数 maxActions 必须在 1..=20000 范围内");
         }
-        if (state.recorder.recording) {
-          throw new ApiRequestError("CONFIG_SCHEMA_INVALID", "已在录制中，请先停止当前录制");
+        const phase = recorderPhaseNow();
+        if (phase === "countingDown" || phase === "recording") {
+          throw new ApiRequestError("CONFIG_SCHEMA_INVALID", "已在录制或倒计时中，请先停止当前录制");
         }
+        const now = Date.now();
         state.recorder = {
-          recording: true,
-          startedAt: Date.now(),
+          phase: "countingDown",
+          startedAt: 0,
+          countdownEndsAt: now + 3_000,
           hasRecording: false,
           options: { mergeGapMs, maxDurationMs, maxActions, ignoredKeys },
         };
-        pushLog("info", "已开始按键录制（Mock：停止时返回演示动作，不采集真实键鼠）");
+        pushLog(
+          "info",
+          "已开始按键录制倒计时（3000 ms 后自动开始；全局停止热键 Ctrl+Alt+Shift+F11；Mock：停止时返回演示动作，不采集真实键鼠）",
+        );
         return recordingStateDto();
       }
       case "stop_recording": {
         const rec = state.recorder;
-        if (!rec.recording) {
+        const phase = recorderPhaseNow();
+        if (phase === "countingDown") {
+          // 倒计时中停止视为取消倒计时：不产生可保存结果
+          const empty: RecordingSummaryDto = {
+            durationMs: 0,
+            actionCount: 0,
+            ignoredCount: 0,
+            ignoredBreakdown: {},
+            ignoredKeys: [],
+            ignoredMouseButtons: [],
+            warnings: [],
+            truncated: false,
+            mergeGapMs: rec.options.mergeGapMs,
+            maxDurationMs: rec.options.maxDurationMs,
+            maxActions: rec.options.maxActions,
+          };
+          rec.phase = "stopped";
+          rec.countdownEndsAt = 0;
+          rec.hasRecording = false;
+          rec.summary = empty;
+          pushLog("info", "已取消录制倒计时（未产生录制结果）");
+          return structuredClone(empty);
+        }
+        if (phase !== "recording") {
           if (rec.hasRecording && rec.summary) return structuredClone(rec.summary);
           throw new ApiRequestError("CONFIG_SCHEMA_INVALID", "当前没有进行中的按键录制");
         }
@@ -2905,7 +2961,7 @@ export function createMockTransport(): IpcTransport {
           durationMs,
           actionCount: 3,
           ignoredCount: 2,
-          ignoredBreakdown: { injected: 1, wheel: 1 },
+          ignoredBreakdown: { injected: 1, alt_combo: 1 },
           ignoredKeys: [],
           ignoredMouseButtons: [],
           warnings: [],
@@ -2914,7 +2970,7 @@ export function createMockTransport(): IpcTransport {
           maxDurationMs: rec.options.maxDurationMs,
           maxActions: rec.options.maxActions,
         };
-        rec.recording = false;
+        rec.phase = "stopped";
         rec.hasRecording = true;
         rec.summary = summary;
         pushLog("info", `已停止按键录制：${summary.actionCount} 个动作 / ${summary.durationMs} ms（Mock 演示数据）`);
@@ -2929,7 +2985,8 @@ export function createMockTransport(): IpcTransport {
           throw new ApiRequestError("CONFIG_SCHEMA_INVALID", "录制宏名称不能为空");
         }
         const rec = state.recorder;
-        if (rec.recording) {
+        const phase = recorderPhaseNow();
+        if (phase === "countingDown" || phase === "recording") {
           throw new ApiRequestError("CONFIG_SCHEMA_INVALID", "请先停止录制后再保存为宏");
         }
         if (!rec.hasRecording || !rec.summary) {
@@ -2979,6 +3036,7 @@ export function createMockTransport(): IpcTransport {
           recording: summary,
         };
         state.config.macros[macroId] = macro;
+        rec.phase = "idle";
         rec.hasRecording = false;
         rec.summary = undefined;
         pushLog("info", `已保存录制宏 \`${macroName}\`：${summary.actionCount} 个动作 / ${summary.durationMs} ms`);

@@ -7,7 +7,9 @@
 //! - 提供 G HUB API 白名单兼容层（未列出的 API 产生明确 Lua 错误并记录致命错误）；
 //! - 所有键鼠动作与延时通过注入的 [`RuntimeHost`] 完成（生产环境由 `app-service` 转发到引擎
 //!   输入账本/限流/`InputSink`），本 crate 不直接调用任何系统 API、不 `unsafe`；
-//! - 指令计数 hook 检查取消标志与单次 `OnEvent` 截止时间，确保 `while true do end` 可在毫秒级打断；
+//! - 指令计数 hook **在顶层加载前安装**，顶层代码与 `OnEvent` 共用同一套取消/超时/内存上限保护；
+//! - 全局 `pcall`/`xpcall` 被替换为宿主安全包装：脚本内捕获到宿主取消/超时/内存上限/致命错误信号时
+//!   必须重新抛出（`error(reason, 0)`）穿透到宿主 dispatch 层，脚本无法用 `pcall` 循环吞掉终止信号；
 //! - 本类型 `!Send`，必须在专用 OS 线程内创建、运行与销毁（由 `app-service` 保证）。
 
 #![forbid(unsafe_code)]
@@ -23,7 +25,8 @@ use std::time::{Duration, Instant};
 use core_types::keys::{resolve_ghub_key_name, resolve_ghub_scancode};
 use core_types::{
     map_ghub_action_button_with_map, map_ghub_event_arg_to_trigger_mouse, Diagnostic, KeyRef,
-    MacroMouseButton, PhysicalMouseButton, LUA_MAX_LINE_BYTES, MAX_SOURCE_BYTES,
+    MacroMouseButton, PhysicalMouseButton, GHUB_RUNTIME_UNSUPPORTED_APIS, LUA_MAX_LINE_BYTES,
+    MAX_SOURCE_BYTES,
 };
 use mlua::{Debug, Function, HookTriggers, Lua, LuaOptions, StdLib, Value, Variadic, VmState};
 
@@ -98,7 +101,8 @@ pub trait RuntimeHost {
     /// 单调毫秒时间（`GetRunningTime`）。
     fn now_ms(&mut self) -> u64;
     fn output_log(&mut self, message: &str);
-    fn cancel_default_event(&mut self);
+    /// 引擎在每次加载/派发前同步当前截止时间：`sleep_ms` 必须不晚于该时刻返回（到达后由 hook 判定超时）。
+    fn update_deadline(&mut self, _deadline: Instant) {}
     /// 调用了不在白名单内的已知 G HUB API：记录致命错误并返回错误。
     fn unsupported_api(&mut self, name: &str) -> Result<(), RuntimeAbort>;
     /// 是否应立即中断 Lua 执行（急停/切方案/关闭/致命错误/超时由 hook 单独判断）。
@@ -131,29 +135,10 @@ impl RuntimeError {
     }
 }
 
-/// 已知但 MVP 不支持/不在白名单的 G HUB API 名称：安装为显式报错桩，避免只得到晦涩的 nil 调用错误。
-const UNSUPPORTED_API_STUBS: &[&str] = &[
-    "PlayMacro",
-    "PressMacro",
-    "ReleaseMacro",
-    "AbortMacro",
-    "SetBacklightColor",
-    "OutputLCDMessage",
-    "SetMouseDPITable",
-    "SetMouseDPITableIndex",
-    "MoveMouseRelative",
-    "MoveMouseTo",
-    "MoveMouseToVirtual",
-    "MoveMouseWheel",
-    "GetDate",
-    "GetMousePosition",
-    "GetMKeyState",
-    "SetMKeyState",
-    "IsModifierPressed",
-    "IsKeyLockOn",
-    "ClearLog",
-    "EnablePrimaryMouseButtonEvents",
-];
+/// 宿主终止信号哨兵前缀（hook / 安全 pcall 包装 / dispatch 共用同一组文本标记）。
+const SIG_CANCELLED: &str = "RUNTIME_CANCELLED";
+const SIG_TIME_LIMIT: &str = "RUNTIME_TIME_LIMIT";
+const SIG_MEMORY_LIMIT: &str = "RUNTIME_MEMORY_LIMIT";
 
 /// 沙箱危险全局名（加载基础库后显式置 nil 并测试）。
 const FORBIDDEN_GLOBALS: &[&str] = &[
@@ -244,6 +229,9 @@ pub struct RuntimeEngine {
 
 impl RuntimeEngine {
     /// 加载并校验脚本：仅接受合法 Lua 5.1 且定义了全局 `OnEvent` 的脚本。
+    ///
+    /// 关键安全顺序：**先**安装指令计数 hook 与 pcall/xpcall 安全包装，**再**执行顶层代码；
+    /// 顶层死循环与 `OnEvent` 一样受取消标志、单次截止时间与内存上限约束，可被毫秒级打断。
     pub fn load(
         source: &str,
         config: RuntimeConfig,
@@ -282,13 +270,13 @@ impl RuntimeEngine {
                 format!("创建 Lua 沙箱失败：{e}"),
             )
         })?;
-        lua.set_memory_limit(config.memory_limit_bytes.max(1024 * 1024))
-            .map_err(|e| {
-                RuntimeError::new(
-                    RuntimeErrorKind::LoadError,
-                    format!("设置 Lua 内存上限失败：{e}"),
-                )
-            })?;
+        let memory_limit = config.memory_limit_bytes.max(1024 * 1024);
+        lua.set_memory_limit(memory_limit).map_err(|e| {
+            RuntimeError::new(
+                RuntimeErrorKind::LoadError,
+                format!("设置 Lua 内存上限失败：{e}"),
+            )
+        })?;
 
         {
             let globals = lua.globals();
@@ -307,16 +295,27 @@ impl RuntimeEngine {
             Instant::now() + Duration::from_millis(config.max_event_duration_ms),
         ));
         install_ghub_api(&lua, &host_rc, &config)?;
+        install_safe_pcall(&lua, &host_rc, &deadline, memory_limit)?;
+        install_execution_hook(
+            &lua,
+            &host_rc,
+            &deadline,
+            config.instruction_hook_every.max(1),
+        )?;
 
-        lua.load(source)
-            .set_name("=ghub_lua_runtime")
-            .exec()
-            .map_err(|e| {
-                RuntimeError::new(
+        // 顶层代码与 OnEvent 共用已安装的 hook / 取消 / 超时保护（绝不在无 hook 状态下执行用户代码）。
+        host_rc.borrow_mut().update_deadline(deadline.get());
+        let exec_result = lua.load(source).set_name("=ghub_lua_runtime").exec();
+        match classify_execution_result(exec_result, &host_rc, &deadline) {
+            Ok(()) => {}
+            Err(e) if e.kind == RuntimeErrorKind::LuaError => {
+                return Err(RuntimeError::new(
                     RuntimeErrorKind::LoadError,
-                    format!("Lua 脚本加载/执行顶层代码失败：{e}"),
-                )
-            })?;
+                    format!("Lua 脚本加载/执行顶层代码失败：{}", e.message),
+                ))
+            }
+            Err(e) => return Err(e),
+        }
 
         let on_event_ok = matches!(
             lua.globals().get::<Value>("OnEvent"),
@@ -328,34 +327,6 @@ impl RuntimeEngine {
                 "脚本未定义全局函数 OnEvent(event, arg)",
             ));
         }
-
-        // 指令计数 hook：每 N 条指令检查取消标志与当前事件截止时间，毫秒级打断死循环。
-        let hook_host = Rc::clone(&host_rc);
-        let hook_deadline = Rc::clone(&deadline);
-        lua.set_hook(
-            HookTriggers::new().every_nth_instruction(config.instruction_hook_every.max(1)),
-            move |_lua: &Lua, _debug: &Debug| {
-                let cancelled = hook_host
-                    .try_borrow()
-                    .map(|h| h.is_cancelled())
-                    .unwrap_or(false);
-                if cancelled {
-                    return Err(lua_err("RUNTIME_CANCELLED: 脚本已被取消"));
-                }
-                if Instant::now() > hook_deadline.get() {
-                    return Err(lua_err(
-                        "RUNTIME_TIME_LIMIT: 脚本运行超过单次事件最大时长上限",
-                    ));
-                }
-                Ok(VmState::Continue)
-            },
-        )
-        .map_err(|e| {
-            RuntimeError::new(
-                RuntimeErrorKind::LoadError,
-                format!("设置指令计数 hook 失败：{e}"),
-            )
-        })?;
 
         Ok(Self {
             lua,
@@ -372,8 +343,19 @@ impl RuntimeEngine {
 
     /// 向脚本 `OnEvent(event, arg)` 派发一个事件（同步执行，直到脚本返回或出错/被取消）。
     pub fn dispatch_event(&mut self, event: &str, arg: i64) -> Result<(), RuntimeError> {
-        self.deadline
-            .set(Instant::now() + Duration::from_millis(self.max_event_duration_ms));
+        self.dispatch_event_with_limit(event, arg, self.max_event_duration_ms)
+    }
+
+    /// 与 `dispatch_event` 相同，但可指定本次派发独立的时长上限（如 `PROFILE_DEACTIVATED` 使用较短上限）。
+    pub fn dispatch_event_with_limit(
+        &mut self,
+        event: &str,
+        arg: i64,
+        max_duration_ms: u64,
+    ) -> Result<(), RuntimeError> {
+        let deadline = Instant::now() + Duration::from_millis(max_duration_ms);
+        self.deadline.set(deadline);
+        self.host.borrow_mut().update_deadline(deadline);
         let handler: Function = match self.lua.globals().get::<Value>("OnEvent") {
             Ok(Value::Function(f)) => f,
             _ => {
@@ -384,58 +366,226 @@ impl RuntimeEngine {
             }
         };
         let call_result = handler.call::<()>((event.to_string(), arg));
+        classify_execution_result(call_result, &self.host, &self.deadline)
+    }
+}
 
-        if let Some(fatal) = self.host.try_borrow().ok().and_then(|h| h.fatal_error()) {
-            return Err(RuntimeError::new(RuntimeErrorKind::LuaError, fatal));
+/// 把一次 Lua 执行结果归类为运行时错误：取消/超时/内存上限/致命错误优先于普通 Lua 错误。
+fn classify_execution_result(
+    result: Result<(), mlua::Error>,
+    host: &Rc<RefCell<Box<dyn RuntimeHost>>>,
+    deadline: &Rc<Cell<Instant>>,
+) -> Result<(), RuntimeError> {
+    if let Some(fatal) = host.try_borrow().ok().and_then(|h| h.fatal_error()) {
+        return Err(RuntimeError::new(RuntimeErrorKind::LuaError, fatal));
+    }
+    let cancelled = host.try_borrow().map(|h| h.is_cancelled()).unwrap_or(false);
+    let expired = Instant::now() > deadline.get();
+    match result {
+        Ok(()) => {
+            if cancelled {
+                return Err(RuntimeError::new(
+                    RuntimeErrorKind::Cancelled,
+                    "脚本执行被取消",
+                ));
+            }
+            if expired {
+                return Err(RuntimeError::new(
+                    RuntimeErrorKind::TimeLimit,
+                    "脚本运行超过单次事件最大时长上限",
+                ));
+            }
+            Ok(())
         }
-        let cancelled = self
-            .host
-            .try_borrow()
-            .map(|h| h.is_cancelled())
-            .unwrap_or(false);
-
-        match call_result {
-            Ok(()) => {
-                if cancelled {
-                    return Err(RuntimeError::new(
-                        RuntimeErrorKind::Cancelled,
-                        "脚本执行被取消",
-                    ));
-                }
-                if Instant::now() > self.deadline.get() {
-                    return Err(RuntimeError::new(
-                        RuntimeErrorKind::TimeLimit,
-                        "脚本运行超过单次事件最大时长上限",
-                    ));
-                }
-                Ok(())
+        Err(err) => {
+            let message = err.to_string();
+            if message.contains(SIG_CANCELLED) || cancelled {
+                return Err(RuntimeError::new(
+                    RuntimeErrorKind::Cancelled,
+                    "脚本执行被取消",
+                ));
             }
-            Err(err) => {
-                let message = err.to_string();
-                if message.contains("RUNTIME_CANCELLED") || cancelled {
-                    return Err(RuntimeError::new(
-                        RuntimeErrorKind::Cancelled,
-                        "脚本执行被取消",
-                    ));
-                }
-                if message.contains("RUNTIME_TIME_LIMIT") {
-                    return Err(RuntimeError::new(
-                        RuntimeErrorKind::TimeLimit,
-                        "脚本运行超过单次事件最大时长上限",
-                    ));
-                }
-                if message.to_ascii_lowercase().contains("not enough memory")
-                    || message.to_ascii_lowercase().contains("memory allocation")
-                {
-                    return Err(RuntimeError::new(
-                        RuntimeErrorKind::MemoryLimit,
-                        format!("脚本触发 Lua 内存上限：{message}"),
-                    ));
-                }
-                Err(RuntimeError::new(RuntimeErrorKind::LuaError, message))
+            if message.contains(SIG_TIME_LIMIT) {
+                return Err(RuntimeError::new(
+                    RuntimeErrorKind::TimeLimit,
+                    "脚本运行超过单次事件最大时长上限",
+                ));
             }
+            let lower = message.to_ascii_lowercase();
+            if message.contains(SIG_MEMORY_LIMIT)
+                || matches!(err, mlua::Error::MemoryError(_))
+                || lower.contains("not enough memory")
+                || lower.contains("memory allocation")
+            {
+                return Err(RuntimeError::new(
+                    RuntimeErrorKind::MemoryLimit,
+                    format!("脚本触发 Lua 内存上限：{message}"),
+                ));
+            }
+            Err(RuntimeError::new(RuntimeErrorKind::LuaError, message))
         }
     }
+}
+
+/// 安装指令计数 hook：每 N 条指令检查取消标志与当前截止时间（顶层加载与 OnEvent 共用）。
+fn install_execution_hook(
+    lua: &Lua,
+    host: &Rc<RefCell<Box<dyn RuntimeHost>>>,
+    deadline: &Rc<Cell<Instant>>,
+    every_nth: u32,
+) -> Result<(), RuntimeError> {
+    let hook_host = Rc::clone(host);
+    let hook_deadline = Rc::clone(deadline);
+    lua.set_hook(
+        HookTriggers::new().every_nth_instruction(every_nth),
+        move |_lua: &Lua, _debug: &Debug| {
+            let cancelled = hook_host
+                .try_borrow()
+                .map(|h| h.is_cancelled())
+                .unwrap_or(false);
+            if cancelled {
+                return Err(lua_err(format!("{SIG_CANCELLED}: 脚本已被取消")));
+            }
+            if Instant::now() > hook_deadline.get() {
+                return Err(lua_err(format!(
+                    "{SIG_TIME_LIMIT}: 脚本运行超过单次事件最大时长上限"
+                )));
+            }
+            Ok(VmState::Continue)
+        },
+    )
+    .map_err(|e| {
+        RuntimeError::new(
+            RuntimeErrorKind::LoadError,
+            format!("设置指令计数 hook 失败：{e}"),
+        )
+    })
+}
+
+/// 宿主安全 `pcall`/`xpcall` 包装源码。
+///
+/// 包装只调用一次原版 `_pcall`/`_xpcall`；捕获到失败后调用宿主函数 `__mb_host_abort()`，
+/// 若宿主已处于取消/超时/内存上限/致命错误状态（或错误文本属于宿主终止哨兵），用 `error(reason, 0)`
+/// 重新抛出使错误穿透到宿主 dispatch 层——脚本无法用 `while true do pcall(...) end` 吞掉终止信号。
+/// 普通脚本错误（`error("x")`、多返回值、`xpcall` 处理器）语义与标准 Lua 完全一致。
+const SAFE_PCALL_WRAPPER_SOURCE: &str = r#"
+local _pcall, _xpcall = pcall, xpcall
+local _unpack, _select, _error, _type = unpack, select, error, type
+local _find = string.find
+local _host_abort = __mb_host_abort
+__mb_host_abort = nil
+
+local function _collect(...)
+  return { n = _select('#', ...), ... }
+end
+
+-- 宿主终止哨兵 / Lua 内存上限文本：任何一层 pcall/xpcall 捕获到都必须重新抛出。
+local function _rethrow_host_signal(s)
+  if _type(s) ~= "string" then
+    return false
+  end
+  if _find(s, "RUNTIME_CANCELLED", 1, true)
+    or _find(s, "RUNTIME_TIME_LIMIT", 1, true) then
+    _error(s, 0)
+  end
+  if _find(s, "RUNTIME_MEMORY_LIMIT", 1, true)
+    or _find(s, "not enough memory", 1, true)
+    or _find(s, "memory allocation", 1, true) then
+    _error("RUNTIME_MEMORY_LIMIT: 脚本触发 Lua 内存上限", 0)
+  end
+  return false
+end
+
+local function _check_failure(r, captured)
+  if r[1] then
+    return
+  end
+  local reason = _host_abort()
+  if reason then
+    _error(reason, 0)
+  end
+  _rethrow_host_signal(r[2])
+  _rethrow_host_signal(captured)
+end
+
+local function _safe_pcall(f, ...)
+  local r = _collect(_pcall(f, ...))
+  _check_failure(r, nil)
+  return _unpack(r, 1, r.n)
+end
+
+local function _safe_xpcall(f, handler, ...)
+  -- 记录处理器拿到的原始错误：即使处理器返回 "caught" 吞掉错误文本，仍能识别内存上限信号。
+  local captured = nil
+  local wrapped = function(err)
+    captured = err
+    return handler(err)
+  end
+  local r = _collect(_xpcall(f, wrapped, ...))
+  _check_failure(r, captured)
+  return _unpack(r, 1, r.n)
+end
+
+pcall = _safe_pcall
+xpcall = _safe_xpcall
+"#;
+
+/// 安装不可捕获的宿主终止保护：替换全局 `pcall`/`xpcall` 为安全包装，并注入 `__mb_host_abort` 检查函数。
+fn install_safe_pcall(
+    lua: &Lua,
+    host: &Rc<RefCell<Box<dyn RuntimeHost>>>,
+    deadline: &Rc<Cell<Instant>>,
+    memory_limit_bytes: usize,
+) -> Result<(), RuntimeError> {
+    let abort_host = Rc::clone(host);
+    let abort_deadline = Rc::clone(deadline);
+    // 内存使用达到上限 90% 即视为内存超限（覆盖 xpcall 处理器吞掉原始内存错误文本的场景）。
+    let memory_threshold = memory_limit_bytes.saturating_mul(9) / 10;
+    let host_abort = lua
+        .create_function(move |lua: &Lua, ()| -> mlua::Result<Option<String>> {
+            let cancelled = abort_host
+                .try_borrow()
+                .map(|h| h.is_cancelled())
+                .unwrap_or(false);
+            if cancelled {
+                return Ok(Some(format!("{SIG_CANCELLED}: 脚本已被取消")));
+            }
+            if let Some(fatal) = abort_host.try_borrow().ok().and_then(|h| h.fatal_error()) {
+                return Ok(Some(format!("{SIG_CANCELLED}: {fatal}")));
+            }
+            if Instant::now() > abort_deadline.get() {
+                return Ok(Some(format!(
+                    "{SIG_TIME_LIMIT}: 脚本运行超过单次事件最大时长上限"
+                )));
+            }
+            if lua.used_memory() >= memory_threshold {
+                return Ok(Some(format!("{SIG_MEMORY_LIMIT}: 脚本触发 Lua 内存上限")));
+            }
+            Ok(None)
+        })
+        .map_err(|e| {
+            RuntimeError::new(
+                RuntimeErrorKind::LoadError,
+                format!("创建沙箱 pcall 保护函数失败：{e}"),
+            )
+        })?;
+    lua.globals()
+        .set("__mb_host_abort", host_abort)
+        .map_err(|e| {
+            RuntimeError::new(
+                RuntimeErrorKind::LoadError,
+                format!("注入沙箱 pcall 保护函数失败：{e}"),
+            )
+        })?;
+    lua.load(SAFE_PCALL_WRAPPER_SOURCE)
+        .set_name("=sandbox_pcall_wrapper")
+        .exec()
+        .map_err(|e| {
+            RuntimeError::new(
+                RuntimeErrorKind::LoadError,
+                format!("安装沙箱 pcall/xpcall 保护包装失败：{e}"),
+            )
+        })
 }
 
 fn install_ghub_api(
@@ -572,18 +722,6 @@ fn install_ghub_api(
     {
         let h = Rc::clone(host);
         let f = lua
-            .create_function(move |_lua, ()| -> mlua::Result<()> {
-                h.borrow_mut().cancel_default_event();
-                Ok(())
-            })
-            .map_err(|e| RuntimeError::new(RuntimeErrorKind::LoadError, e.to_string()))?;
-        globals
-            .set("CancelDefaultEvent", f)
-            .map_err(|e| RuntimeError::new(RuntimeErrorKind::LoadError, e.to_string()))?;
-    }
-    {
-        let h = Rc::clone(host);
-        let f = lua
             .create_function(move |lua, args: Variadic<Value>| -> mlua::Result<()> {
                 let text = format_log_args(lua, &args);
                 h.borrow_mut().output_log(&text);
@@ -594,7 +732,8 @@ fn install_ghub_api(
             .set("OutputLogMessage", f)
             .map_err(|e| RuntimeError::new(RuntimeErrorKind::LoadError, e.to_string()))?;
     }
-    for name in UNSUPPORTED_API_STUBS {
+    // 已知但白名单之外的 G HUB API：安装显式报错桩（名单与导入提示共用 core-types 单一事实源）。
+    for name in GHUB_RUNTIME_UNSUPPORTED_APIS {
         let h = Rc::clone(host);
         let api_name = (*name).to_string();
         let f = lua
@@ -673,7 +812,7 @@ fn format_log_args(lua: &Lua, args: &Variadic<Value>) -> String {
 /// 供导入阶段扫描：脚本中出现的已知不支持 API 名称（仅提示用，不阻止导入）。
 pub fn scan_unsupported_api_mentions(source: &str) -> Vec<&'static str> {
     let mut found = Vec::new();
-    for name in UNSUPPORTED_API_STUBS {
+    for name in GHUB_RUNTIME_UNSUPPORTED_APIS {
         if source.contains(name) && !found.contains(name) {
             found.push(name);
         }

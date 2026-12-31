@@ -32,6 +32,8 @@ const MAX_LOG_LINES_PER_SESSION: u32 = 400;
 const MAX_LOG_LINE_CHARS: usize = 500;
 const SHUTDOWN_WAIT_TIMEOUT: Duration = Duration::from_millis(1_500);
 const DEACTIVATE_WAIT_TIMEOUT: Duration = Duration::from_millis(800);
+/// `PROFILE_DEACTIVATED` 独立执行时限：普通停止仍允许脚本释放自身输入，但绝不能长期阻塞会话回收。
+pub const DEACTIVATE_MAX_DURATION_MS: u64 = 500;
 
 /// 测试注入选项：虚拟时钟让 15 秒脚本在毫秒级完成；生产使用默认值（真实等待）。
 #[derive(Clone, Default)]
@@ -51,6 +53,11 @@ pub struct RuntimeManager {
     shutdown: Arc<AtomicBool>,
     test_options: RuntimeTestOptions,
     sessions: Arc<Mutex<HashMap<String, Arc<SessionEntry>>>>,
+    /// 已从 `sessions` 移除但脚本线程尚未退出的会话（例如正在执行 `PROFILE_DEACTIVATED`），
+    /// 供急停 `hard_stop_all` 置位 `hard_cancel` 立即中断并回收线程。
+    deactivating: Arc<Mutex<Vec<Arc<SessionEntry>>>>,
+    /// 串行化 `sync_active_profile` / `on_profile_switched` / `restart_all`，避免并发同步重复启动或互相覆盖。
+    sync_lock: Mutex<()>,
 }
 
 struct SessionEntry {
@@ -58,6 +65,8 @@ struct SessionEntry {
     macro_name: String,
     fingerprint: u64,
     abort: Arc<AtomicBool>,
+    /// 急停/强制停止标志：置位后跳过 `PROFILE_DEACTIVATED`、立即中断 `Sleep` 与死循环。
+    hard_cancel: Arc<AtomicBool>,
     wake: Arc<WakeSignal>,
     stop_tx: Sender<()>,
     event_tx: Sender<(String, i64)>,
@@ -146,6 +155,8 @@ impl RuntimeManager {
             shutdown,
             test_options,
             sessions: Arc::new(Mutex::new(HashMap::new())),
+            deactivating: Arc::new(Mutex::new(Vec::new())),
+            sync_lock: Mutex::new(()),
         }
     }
 
@@ -181,12 +192,18 @@ impl RuntimeManager {
 
     /// 当前激活方案切换后调用：停掉旧实例（发送 PROFILE_DEACTIVATED）并为新方案启动实例。
     pub fn on_profile_switched(&self) {
+        let _sync_guard = lock_or_recover(&self.sync_lock);
         self.deactivate_all("切换方案");
-        self.sync_active_profile();
+        self.sync_active_profile_locked();
     }
 
     /// 按当前配置/激活方案对齐运行时会话：多余的停止、指纹变化的重启、缺失的启动。
     pub fn sync_active_profile(&self) {
+        let _sync_guard = lock_or_recover(&self.sync_lock);
+        self.sync_active_profile_locked();
+    }
+
+    fn sync_active_profile_locked(&self) {
         let specs = self.desired_specs();
         let to_stop: Vec<Arc<SessionEntry>> = {
             let mut map = lock_or_recover(&self.sessions);
@@ -216,8 +233,29 @@ impl RuntimeManager {
 
     /// 重启全部运行时会话（设置中的点击保持时长/动作按钮映射变更后生效）。
     pub fn restart_all(&self) {
+        let _sync_guard = lock_or_recover(&self.sync_lock);
         self.deactivate_all("全局设置变更");
-        self.sync_active_profile();
+        self.sync_active_profile_locked();
+    }
+
+    /// 急停/强制停止：立即置位 `hard_cancel` 并唤醒所有会话（含正在执行 `PROFILE_DEACTIVATED` 的会话），
+    /// 跳过停用回调、打断 `Sleep` 与死循环。返回被强制停止的会话数。
+    pub fn hard_stop_all(&self, reason: &str) -> usize {
+        let entries: Vec<Arc<SessionEntry>> = {
+            let mut map = lock_or_recover(&self.sessions);
+            let keys: Vec<String> = map.keys().cloned().collect();
+            keys.into_iter().filter_map(|k| map.remove(&k)).collect()
+        };
+        let deactivating: Vec<Arc<SessionEntry>> = {
+            let mut list = lock_or_recover(&self.deactivating);
+            std::mem::take(&mut *list)
+        };
+        let mut count = 0;
+        for entry in entries.iter().chain(deactivating.iter()) {
+            self.signal_hard_stop(entry, reason);
+            count += 1;
+        }
+        count
     }
 
     /// 停止指定会话 ID（供 `stop_task` 使用）。
@@ -232,6 +270,21 @@ impl RuntimeManager {
         };
         if let Some(entry) = entry {
             self.signal_stop(&entry, "用户停止任务");
+        }
+    }
+
+    /// 引擎拒绝启动会话（如并发已满）：立即停止并移除对应脚本线程，避免脚本空跑后动作被丢弃。
+    pub fn reject_session(&self, session_id: &str, reason: &str) {
+        let entry = {
+            let mut map = lock_or_recover(&self.sessions);
+            let key = map
+                .iter()
+                .find(|(_, e)| e.session_id == session_id)
+                .map(|(k, _)| k.clone());
+            key.and_then(|k| map.remove(&k))
+        };
+        if let Some(entry) = entry {
+            self.signal_stop(&entry, reason);
         }
     }
 
@@ -264,6 +317,7 @@ impl RuntimeManager {
     }
 
     /// 停止全部会话（发送 PROFILE_DEACTIVATED 并等待脚本线程尽量退出）。
+    /// 超过等待时限仍未退出的会话（例如 `PROFILE_DEACTIVATED` 中卡住）会被置位 `hard_cancel` 强制中断。
     fn deactivate_all(&self, reason: &str) -> Vec<Arc<SessionEntry>> {
         let entries: Vec<Arc<SessionEntry>> = {
             let mut map = lock_or_recover(&self.sessions);
@@ -283,6 +337,11 @@ impl RuntimeManager {
             }
             std::thread::sleep(Duration::from_millis(2));
         }
+        for entry in &entries {
+            if !entry.finished.load(Ordering::SeqCst) {
+                self.signal_hard_stop(entry, reason);
+            }
+        }
         entries
     }
 
@@ -290,17 +349,39 @@ impl RuntimeManager {
         lock_or_recover(&self.sessions).len()
     }
 
+    /// 已从活动会话表移除但脚本线程尚未退出的会话数（正在执行 `PROFILE_DEACTIVATED` 或收尾）。
+    pub fn deactivating_session_count(&self) -> usize {
+        lock_or_recover(&self.deactivating).len()
+    }
+
     /// 当前物理鼠标按键位掩码（测试/诊断用）。
     pub fn physical_mouse_mask(&self) -> u8 {
         self.physical_mouse.load(Ordering::SeqCst)
     }
 
-    fn signal_stop(&self, entry: &SessionEntry, reason: &str) {
+    fn signal_stop(&self, entry: &Arc<SessionEntry>, reason: &str) {
+        entry.abort.store(true, Ordering::SeqCst);
+        let _ = entry.stop_tx.try_send(());
+        entry.wake.notify_all();
+        // 记录到停用中列表：线程尚未退出前若发生急停，hard_stop_all 仍能置位 hard_cancel 立即中断。
+        let mut list = lock_or_recover(&self.deactivating);
+        if !list.iter().any(|e| e.session_id == entry.session_id) {
+            list.push(Arc::clone(entry));
+        }
+        drop(list);
+        self.log_hub.info(format!(
+            "正在停用沙箱运行时脚本「{}」（{reason}）",
+            entry.macro_name
+        ));
+    }
+
+    fn signal_hard_stop(&self, entry: &Arc<SessionEntry>, reason: &str) {
+        entry.hard_cancel.store(true, Ordering::SeqCst);
         entry.abort.store(true, Ordering::SeqCst);
         let _ = entry.stop_tx.try_send(());
         entry.wake.notify_all();
         self.log_hub.info(format!(
-            "正在停用沙箱运行时脚本「{}」（{reason}）",
+            "正在强制停止沙箱运行时脚本「{}」（{reason}：跳过停用回调并立即中断）",
             entry.macro_name
         ));
     }
@@ -364,7 +445,6 @@ impl RuntimeManager {
         let hard_cancel = Arc::new(AtomicBool::new(false));
         let in_deactivate = Arc::new(AtomicBool::new(false));
         let fatal: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
-        let cancel_default = Arc::new(AtomicBool::new(false));
         let wake = Arc::new(WakeSignal::new());
         let finished = Arc::new(AtomicBool::new(false));
 
@@ -373,6 +453,7 @@ impl RuntimeManager {
             macro_name: spec.macro_name.clone(),
             fingerprint: spec.fingerprint,
             abort: abort.clone(),
+            hard_cancel: hard_cancel.clone(),
             wake: wake.clone(),
             stop_tx,
             event_tx,
@@ -407,8 +488,8 @@ impl RuntimeManager {
             hard_cancel: hard_cancel.clone(),
             in_deactivate: in_deactivate.clone(),
             fatal,
-            cancel_default,
             wake: wake.clone(),
+            deadline: Instant::now() + Duration::from_secs(600),
             virtual_time: self.test_options.virtual_time,
             on_virtual_sleep: self.test_options.on_virtual_sleep.clone(),
             now_ms: 0,
@@ -435,6 +516,7 @@ impl RuntimeManager {
             wake,
             finished: finished.clone(),
             sessions: self.sessions.clone(),
+            deactivating: self.deactivating.clone(),
             log_hub: self.log_hub.clone(),
             runtime_tx: self.runtime_tx.clone(),
             timer: self.timer.clone(),
@@ -477,6 +559,7 @@ struct SessionThreadArgs {
     wake: Arc<WakeSignal>,
     finished: Arc<AtomicBool>,
     sessions: Arc<Mutex<HashMap<String, Arc<SessionEntry>>>>,
+    deactivating: Arc<Mutex<Vec<Arc<SessionEntry>>>>,
     log_hub: Arc<LogHub>,
     runtime_tx: Sender<EngineControlCommand>,
     timer: Arc<HighResWaitTimer>,
@@ -485,6 +568,7 @@ struct SessionThreadArgs {
 
 fn remove_session_entry(
     sessions: &Arc<Mutex<HashMap<String, Arc<SessionEntry>>>>,
+    deactivating: &Arc<Mutex<Vec<Arc<SessionEntry>>>>,
     macro_id: &str,
     session_id: &str,
 ) {
@@ -496,6 +580,8 @@ fn remove_session_entry(
     {
         map.remove(macro_id);
     }
+    drop(map);
+    lock_or_recover(deactivating).retain(|e| e.session_id != session_id);
 }
 
 fn run_session_thread(args: SessionThreadArgs) {
@@ -514,6 +600,7 @@ fn run_session_thread(args: SessionThreadArgs) {
         wake,
         finished,
         sessions,
+        deactivating,
         log_hub,
         runtime_tx,
         timer,
@@ -523,20 +610,42 @@ fn run_session_thread(args: SessionThreadArgs) {
     let mut engine = match RuntimeEngine::load(&source, runtime_config, Box::new(host)) {
         Ok(e) => e,
         Err(err) => {
-            log_hub.error(
-                Some("LUA_RUNTIME_LOAD_FAILED"),
-                format!(
-                    "沙箱运行时脚本「{macro_name}」加载失败（不会运行任何动作）：{}",
+            // 顶层加载阶段与 OnEvent 共用 hook/取消/超时/内存上限保护：取消/超时/内存超限给出明确原因并结束会话。
+            match err.kind {
+                RuntimeErrorKind::Cancelled => log_hub.info(format!(
+                    "沙箱运行时脚本「{macro_name}」在加载阶段被取消，会话已结束：{}",
                     err.message
+                )),
+                RuntimeErrorKind::TimeLimit => log_hub.error(
+                    Some("LUA_RUNTIME_TIME_LIMIT"),
+                    format!(
+                        "沙箱运行时脚本「{macro_name}」顶层代码执行超过时长上限，已强制终止：{}",
+                        err.message
+                    ),
                 ),
-            );
+                RuntimeErrorKind::MemoryLimit => log_hub.error(
+                    Some("LUA_RUNTIME_MEMORY_LIMIT"),
+                    format!(
+                        "沙箱运行时脚本「{macro_name}」顶层代码触发内存上限，已安全终止：{}",
+                        err.message
+                    ),
+                ),
+                RuntimeErrorKind::LoadError | RuntimeErrorKind::LuaError => log_hub.error(
+                    Some("LUA_RUNTIME_LOAD_FAILED"),
+                    format!(
+                        "沙箱运行时脚本「{macro_name}」加载失败（不会运行任何动作）：{}",
+                        err.message
+                    ),
+                ),
+            }
             let _ = runtime_tx.send(EngineControlCommand::EndRuntimeSession {
                 session_id: session_id.clone(),
                 outcome: RunOutcome::InputSendFailed,
             });
             timer.wake();
             finished.store(true, Ordering::SeqCst);
-            remove_session_entry(&sessions, &macro_id, &session_id);
+            wake.notify_all();
+            remove_session_entry(&sessions, &deactivating, &macro_id, &session_id);
             return;
         }
     };
@@ -621,10 +730,16 @@ fn run_session_thread(args: SessionThreadArgs) {
     }
 
     // 停用/切换/关闭时尝试让脚本执行 PROFILE_DEACTIVATED（releaseHeldInputs）；急停硬取消时跳过。
+    // 普通停止仍允许执行，但有独立短时限（DEACTIVATE_MAX_DURATION_MS）且可被 hard_cancel 立即中断。
     if !hard_cancel.load(Ordering::SeqCst) {
         in_deactivate.store(true, Ordering::SeqCst);
-        if let Err(err) = engine.dispatch_event("PROFILE_DEACTIVATED", 0) {
-            if err.kind != RuntimeErrorKind::Cancelled {
+        if let Err(err) =
+            engine.dispatch_event_with_limit("PROFILE_DEACTIVATED", 0, DEACTIVATE_MAX_DURATION_MS)
+        {
+            if !matches!(
+                err.kind,
+                RuntimeErrorKind::Cancelled | RuntimeErrorKind::TimeLimit
+            ) {
                 log_hub.warn(
                     Some("LUA_RUNTIME_DEACTIVATE_ERROR"),
                     format!(
@@ -645,7 +760,7 @@ fn run_session_thread(args: SessionThreadArgs) {
     log_hub.info(format!("沙箱运行时脚本「{macro_name}」已停止"));
     finished.store(true, Ordering::SeqCst);
     wake.notify_all();
-    remove_session_entry(&sessions, &macro_id, &session_id);
+    remove_session_entry(&sessions, &deactivating, &macro_id, &session_id);
 }
 
 struct AppRuntimeHost {
@@ -659,8 +774,9 @@ struct AppRuntimeHost {
     hard_cancel: Arc<AtomicBool>,
     in_deactivate: Arc<AtomicBool>,
     fatal: Arc<Mutex<Option<String>>>,
-    cancel_default: Arc<AtomicBool>,
     wake: Arc<WakeSignal>,
+    /// 引擎同步的当前执行截止时间：`sleep_ms` 不得晚于该时刻返回（到达后由 Lua hook 判定超时）。
+    deadline: Instant,
     virtual_time: bool,
     on_virtual_sleep: Option<Arc<dyn Fn(u64) + Send + Sync>>,
     now_ms: u64,
@@ -733,7 +849,12 @@ impl RuntimeHost for AppRuntimeHost {
             }
             return Ok(());
         }
-        let deadline = Instant::now() + Duration::from_millis(u64::from(ms));
+        let sleep_deadline = Instant::now() + Duration::from_millis(u64::from(ms));
+        // 睡眠不得晚于引擎截止时间（到达后返回 Ok，由 Lua hook 在后续指令判定超时）。
+        let deadline = sleep_deadline.min(self.deadline);
+        // 经典 condvar 等待循环：必须在持锁后检查 is_stopped() 再 wait_timeout，
+        // 这样 abort/hard_cancel 之后 notify_all 不可能落在「检查后、等待前」窗口里丢失唤醒。
+        let mut guard = lock_or_recover(&self.wake.mutex);
         loop {
             if self.is_stopped() {
                 return Err(RuntimeAbort::Cancelled);
@@ -742,11 +863,12 @@ impl RuntimeHost for AppRuntimeHost {
             if now >= deadline {
                 return Ok(());
             }
-            let guard = lock_or_recover(&self.wake.mutex);
-            let _ = self
+            let (g, _) = self
                 .wake
                 .cv
-                .wait_timeout(guard, deadline.saturating_duration_since(now));
+                .wait_timeout(guard, deadline.saturating_duration_since(now))
+                .unwrap_or_else(|p| p.into_inner());
+            guard = g;
         }
     }
     fn is_mouse_button_pressed(&mut self, button: MacroMouseButton) -> bool {
@@ -772,14 +894,6 @@ impl RuntimeHost for AppRuntimeHost {
             format!("[G HUB Lua {}] {text}", self.macro_name),
         );
     }
-    fn cancel_default_event(&mut self) {
-        if !self.cancel_default.swap(true, Ordering::SeqCst) {
-            self.log_hub.info(format!(
-                "[G HUB Lua {}] 脚本调用 CancelDefaultEvent（原键是否拦截仍由绑定 blockOriginal 配置决定）",
-                self.macro_name
-            ));
-        }
-    }
     fn unsupported_api(&mut self, name: &str) -> Result<(), RuntimeAbort> {
         let msg = format!("不支持的 G HUB API：{name}（沙箱白名单之外，已停止脚本）");
         if let Ok(mut g) = self.fatal.lock() {
@@ -794,5 +908,131 @@ impl RuntimeHost for AppRuntimeHost {
     }
     fn fatal_error(&self) -> Option<String> {
         self.fatal.lock().ok().and_then(|g| g.clone())
+    }
+    fn update_deadline(&mut self, deadline: Instant) {
+        self.deadline = deadline;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn host_for_sleep(
+        abort: Arc<AtomicBool>,
+        hard_cancel: Arc<AtomicBool>,
+        in_deactivate: Arc<AtomicBool>,
+        wake: Arc<WakeSignal>,
+        deadline: Instant,
+    ) -> AppRuntimeHost {
+        let (runtime_tx, _rx) = crossbeam_channel::bounded(8);
+        AppRuntimeHost {
+            session_id: "sess-test".to_string(),
+            macro_name: "测试脚本".to_string(),
+            runtime_tx,
+            timer: Arc::new(HighResWaitTimer::new()),
+            log_hub: Arc::new(LogHub::new(None)),
+            physical_mouse: Arc::new(AtomicU8::new(0)),
+            abort,
+            hard_cancel,
+            in_deactivate,
+            fatal: Arc::new(Mutex::new(None)),
+            wake,
+            deadline,
+            virtual_time: false,
+            on_virtual_sleep: None,
+            now_ms: 0,
+            real_start: Instant::now(),
+            click_hold_ms: 10,
+            log_count: 0,
+        }
+    }
+
+    #[test]
+    fn real_sleep_is_interrupted_immediately_by_abort_without_lost_wakeup() {
+        // 反复压测：abort + notify_all 与 sleep_ms 进入等待竞争，修复后每次都必须毫秒级返回 Cancelled。
+        for round in 0..40 {
+            let abort = Arc::new(AtomicBool::new(false));
+            let hard_cancel = Arc::new(AtomicBool::new(false));
+            let in_deactivate = Arc::new(AtomicBool::new(false));
+            let wake = Arc::new(WakeSignal::new());
+            let mut host = host_for_sleep(
+                abort.clone(),
+                hard_cancel.clone(),
+                in_deactivate.clone(),
+                wake.clone(),
+                Instant::now() + Duration::from_secs(600),
+            );
+            let abort_setter = abort.clone();
+            let wake_notifier = wake.clone();
+            let setter = std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(3));
+                abort_setter.store(true, Ordering::SeqCst);
+                wake_notifier.notify_all();
+            });
+            let started = Instant::now();
+            let res = host.sleep_ms(600_000);
+            let elapsed = started.elapsed();
+            assert_eq!(res, Err(RuntimeAbort::Cancelled), "round {round}");
+            assert!(
+                elapsed < Duration::from_millis(200),
+                "round {round}: 取消长 Sleep 耗时过长（疑似丢失唤醒）：{elapsed:?}"
+            );
+            setter.join().expect("setter thread");
+        }
+    }
+
+    #[test]
+    fn hard_cancel_interrupts_sleep_during_deactivate_and_deadline_caps_sleep() {
+        // 停用阶段（in_deactivate=true）普通 abort 不打断 Sleep，但 hard_cancel 必须立即打断。
+        let abort = Arc::new(AtomicBool::new(false));
+        let hard_cancel = Arc::new(AtomicBool::new(false));
+        let in_deactivate = Arc::new(AtomicBool::new(true));
+        let wake = Arc::new(WakeSignal::new());
+        let mut host = host_for_sleep(
+            abort.clone(),
+            hard_cancel.clone(),
+            in_deactivate.clone(),
+            wake.clone(),
+            Instant::now() + Duration::from_secs(600),
+        );
+        abort.store(true, Ordering::SeqCst);
+        let hard_setter = hard_cancel.clone();
+        let wake_notifier = wake.clone();
+        let setter = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(10));
+            hard_setter.store(true, Ordering::SeqCst);
+            wake_notifier.notify_all();
+        });
+        let started = Instant::now();
+        let res = host.sleep_ms(600_000);
+        let elapsed = started.elapsed();
+        assert_eq!(res, Err(RuntimeAbort::Cancelled));
+        assert!(
+            elapsed < Duration::from_millis(300),
+            "hard_cancel 未及时打断：{elapsed:?}"
+        );
+        setter.join().expect("setter thread");
+
+        // 普通停用阶段无 hard_cancel 时，Sleep 最晚在引擎截止时间返回（由 Lua hook 判定超时）。
+        let abort = Arc::new(AtomicBool::new(true));
+        let hard_cancel = Arc::new(AtomicBool::new(false));
+        let in_deactivate = Arc::new(AtomicBool::new(true));
+        let wake = Arc::new(WakeSignal::new());
+        let mut host = host_for_sleep(
+            abort,
+            hard_cancel,
+            in_deactivate,
+            wake,
+            Instant::now() + Duration::from_millis(60),
+        );
+        let started = Instant::now();
+        let res = host.sleep_ms(600_000);
+        let elapsed = started.elapsed();
+        assert_eq!(res, Ok(()), "到达截止时间应返回 Ok 交由 hook 判定超时");
+        assert!(
+            elapsed >= Duration::from_millis(40) && elapsed < Duration::from_millis(400),
+            "Sleep 必须被引擎截止时间截断：{elapsed:?}"
+        );
     }
 }

@@ -114,6 +114,7 @@ pub fn build_preview_dto(token: String, cached: &CachedXmbcPreview) -> XmbcConfi
                         macro_name: b.macro_name.clone(),
                         importable,
                         disabled_in_xmbc: b.disabled_in_xmbc,
+                        default_selected: importable && !b.disabled_in_xmbc,
                         diagnostics: b.diagnostics.clone(),
                     }
                 })

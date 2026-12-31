@@ -1,4 +1,4 @@
-﻿//! 阶段 0 沙箱运行时集成测试：真实 G102_Standard_113.lua 导入 → 保存 → 绑定 X1/X2 → 虚拟时钟驱动
+//! 阶段 0 沙箱运行时集成测试：真实 G102_Standard_113.lua 导入 → 保存 → 绑定 X1/X2 → 虚拟时钟驱动
 //! 执行 → 计数/时长/日志/无卡键；松开停止、急停、总开关关闭、切方案、脚本错误全部释放账本。
 //!
 //! 全部使用 `MockInputSink` 与 `enable_os_hooks=false`，绝不触碰真实 OS 键鼠。
@@ -300,8 +300,8 @@ fn g102_x2_e3aq_runs_70_actions_31_left_clicks_no_stuck_inputs() {
     assert!(logs.contains("[113-1200 e3aq] 完成"), "logs={logs}");
 
     inject_mouse(&h.service, PhysicalMouseButton::X2, false);
-    wait_until("physical release processed", 1_000, || {
-        h.service.list_running_tasks().unwrap().is_empty() || true
+    wait_until("physical release clears physical mouse mask", 1_000, || {
+        (h.service.runtime_physical_mouse_mask() & (1 << PhysicalMouseButton::X2.index())) == 0
     });
 }
 
@@ -667,4 +667,245 @@ fn old_static_lua_and_xmbc_still_work_alongside_runtime_mode() {
     assert!(!xmbc.has_global_errors());
     assert_eq!(xmbc.candidates.len(), 1);
     assert_eq!(xmbc.candidates[0].execution_mode, ExecutionMode::StaticIr);
+}
+
+// ===== 阶段 0 验收修复（P0-1 1.3 / 1.4 / 1.1）：真实并发取消、硬取消、总开关恢复、顶层死循环 =====
+
+fn real_harness() -> Harness {
+    let (h, _slot) = start_harness_with(RuntimeTestOptions {
+        virtual_time: false,
+        on_virtual_sleep: None,
+    });
+    h
+}
+
+fn wait_mask_clear(service: &AppService, button: PhysicalMouseButton) {
+    wait_until("physical mouse mask cleared", 1_000, || {
+        (service.runtime_physical_mouse_mask() & (1 << button.index())) == 0
+    });
+}
+
+#[test]
+fn master_reenable_after_disable_and_emergency_stop_restores_runtime_macro() {
+    let h = virtual_harness();
+    let macro_id = import_runtime_macro(
+        &h.service,
+        G102_SOURCE,
+        Some("G102_Standard_113.lua"),
+        "G102 女皇113",
+    );
+    let profile_id = h.service.list_profiles().unwrap().active_profile_id;
+    bind_button(&h.service, &profile_id, PhysicalMouseButton::X2, &macro_id);
+    h.service.set_master_enabled(true).unwrap();
+    wait_until("runtime session started", 2_000, || {
+        h.service.runtime_active_session_count() == 1
+    });
+
+    // 开总开关运行正常
+    inject_mouse(&h.service, PhysicalMouseButton::X2, true);
+    wait_until("首次运行 122 动作", 5_000, || {
+        h.sink.all_actions().len() >= 122
+    });
+    assert_eq!(left_down_count(&h.sink.all_actions()), 31);
+    inject_mouse(&h.service, PhysicalMouseButton::X2, false);
+    wait_mask_clear(&h.service, PhysicalMouseButton::X2);
+    h.sink.assert_no_stuck_inputs();
+
+    // 关总开关：会话停止、无卡键
+    h.service.set_master_enabled(false).unwrap();
+    wait_until("关闭总开关后会话停止", 2_000, || {
+        h.service.runtime_active_session_count() == 0
+            && h.service.runtime_deactivating_session_count() == 0
+    });
+    assert!(!h.service.get_engine_status().unwrap().master_enabled);
+    h.sink.assert_no_stuck_inputs();
+
+    // 再开总开关：运行时宏重新可用并再次完整运行
+    h.service.set_master_enabled(true).unwrap();
+    wait_until("重新开启总开关后会话重建", 2_000, || {
+        h.service.runtime_active_session_count() == 1
+    });
+    h.sink.clear_recorded();
+    inject_mouse(&h.service, PhysicalMouseButton::X2, true);
+    wait_until("重新开启后再次运行 122 动作", 5_000, || {
+        h.sink.all_actions().len() >= 122
+    });
+    assert_eq!(left_down_count(&h.sink.all_actions()), 31);
+    inject_mouse(&h.service, PhysicalMouseButton::X2, false);
+    wait_mask_clear(&h.service, PhysicalMouseButton::X2);
+    h.sink.assert_no_stuck_inputs();
+
+    // 急停后手动再开总开关同样恢复
+    h.service.emergency_stop().unwrap();
+    wait_until("急停停止会话", 2_000, || {
+        h.service.get_engine_status().unwrap().emergency_stopped
+            && h.service.runtime_active_session_count() == 0
+            && h.service.runtime_deactivating_session_count() == 0
+    });
+    h.service.set_master_enabled(true).unwrap();
+    wait_until("急停后手动开启总开关重建会话", 2_000, || {
+        let st = h.service.get_engine_status().unwrap();
+        st.master_enabled && !st.emergency_stopped && h.service.runtime_active_session_count() == 1
+    });
+    h.sink.clear_recorded();
+    inject_mouse(&h.service, PhysicalMouseButton::X2, true);
+    wait_until("急停恢复后再次运行 122 动作", 5_000, || {
+        h.sink.all_actions().len() >= 122
+    });
+    assert_eq!(left_down_count(&h.sink.all_actions()), 31);
+    inject_mouse(&h.service, PhysicalMouseButton::X2, false);
+    wait_mask_clear(&h.service, PhysicalMouseButton::X2);
+    h.sink.assert_no_stuck_inputs();
+}
+
+#[test]
+fn real_sleep_is_interrupted_by_master_disable_and_emergency_stop() {
+    let sleep_script = r#"
+local cfg = { delay = 600000 }
+function OnEvent(event, arg)
+  if event == "MOUSE_BUTTON_PRESSED" and arg == 4 then
+    Sleep(cfg.delay)
+  end
+end
+"#;
+    let h = real_harness();
+    let macro_id = import_runtime_macro(&h.service, sleep_script, Some("sleep.lua"), "长睡眠脚本");
+    let profile_id = h.service.list_profiles().unwrap().active_profile_id;
+    bind_button(&h.service, &profile_id, PhysicalMouseButton::X1, &macro_id);
+    h.service.set_master_enabled(true).unwrap();
+    wait_until("runtime session started", 2_000, || {
+        h.service.runtime_active_session_count() == 1
+    });
+
+    // 普通关闭总开关：真实 Sleep(600000) 必须被立即打断并回收线程（不依赖虚拟时钟）。
+    inject_mouse(&h.service, PhysicalMouseButton::X1, true);
+    std::thread::sleep(Duration::from_millis(80));
+    let started = Instant::now();
+    h.service.set_master_enabled(false).unwrap();
+    wait_until(
+        "真实 Sleep 被总开关关闭打断并回收",
+        1_000,
+        || {
+            h.service.runtime_active_session_count() == 0
+                && h.service.runtime_deactivating_session_count() == 0
+        },
+    );
+    assert!(
+        started.elapsed() < Duration::from_millis(500),
+        "关闭总开关打断 Sleep 耗时过长：{:?}",
+        started.elapsed()
+    );
+    inject_mouse(&h.service, PhysicalMouseButton::X1, false);
+    h.sink.assert_no_stuck_inputs();
+
+    // 急停：同样立即打断 Sleep 并回收线程。
+    h.service.set_master_enabled(true).unwrap();
+    wait_until("runtime session restarted", 2_000, || {
+        h.service.runtime_active_session_count() == 1
+    });
+    inject_mouse(&h.service, PhysicalMouseButton::X1, true);
+    std::thread::sleep(Duration::from_millis(80));
+    let started = Instant::now();
+    h.service.emergency_stop().unwrap();
+    wait_until("急停打断真实 Sleep 并回收", 1_000, || {
+        h.service.runtime_active_session_count() == 0
+            && h.service.runtime_deactivating_session_count() == 0
+    });
+    assert!(
+        started.elapsed() < Duration::from_millis(500),
+        "急停打断 Sleep 耗时过长：{:?}",
+        started.elapsed()
+    );
+    inject_mouse(&h.service, PhysicalMouseButton::X1, false);
+    h.sink.assert_no_stuck_inputs();
+}
+
+#[test]
+fn emergency_stop_during_profile_deactivated_reclaims_thread_quickly() {
+    let deactivate_sleep_script = r#"
+local cfg = { delay = 600000 }
+function OnEvent(event, arg)
+  if event == "PROFILE_DEACTIVATED" then
+    Sleep(cfg.delay)
+  end
+end
+"#;
+    let h = real_harness();
+    let macro_id = import_runtime_macro(
+        &h.service,
+        deactivate_sleep_script,
+        Some("deactivate_sleep.lua"),
+        "停用睡眠脚本",
+    );
+    let profile_id = h.service.list_profiles().unwrap().active_profile_id;
+    bind_button(&h.service, &profile_id, PhysicalMouseButton::X1, &macro_id);
+    h.service.set_master_enabled(true).unwrap();
+    wait_until("runtime session started", 2_000, || {
+        h.service.runtime_active_session_count() == 1
+    });
+
+    // 关闭总开关触发普通停止：脚本进入 PROFILE_DEACTIVATED 并 Sleep(600000)（有 500ms 独立时限）。
+    h.service.set_master_enabled(false).unwrap();
+    wait_until("会话进入 PROFILE_DEACTIVATED 停用中", 500, || {
+        h.service.runtime_active_session_count() == 0
+            && h.service.runtime_deactivating_session_count() == 1
+    });
+    let started = Instant::now();
+    h.service.emergency_stop().unwrap();
+    wait_until(
+        "急停硬取消打断 PROFILE_DEACTIVATED 并回收线程",
+        400,
+        || h.service.runtime_deactivating_session_count() == 0,
+    );
+    assert!(
+        started.elapsed() < Duration::from_millis(300),
+        "急停应跳过/打断 PROFILE_DEACTIVATED 而非等待 500ms 时限：{:?}",
+        started.elapsed()
+    );
+    h.sink.assert_no_stuck_inputs();
+}
+
+#[test]
+fn top_level_infinite_loop_script_cancel_ends_session_without_hang() {
+    let top_loop_script = r#"
+local cfg = { x = 1 }
+while true do end
+function OnEvent(event, arg)
+  if event == "MOUSE_BUTTON_PRESSED" and arg == 4 then
+    Sleep(1)
+  end
+end
+"#;
+    let h = real_harness();
+    let macro_id = import_runtime_macro(
+        &h.service,
+        top_loop_script,
+        Some("top_loop.lua"),
+        "顶层死循环脚本",
+    );
+    let profile_id = h.service.list_profiles().unwrap().active_profile_id;
+    bind_button(&h.service, &profile_id, PhysicalMouseButton::X1, &macro_id);
+    h.service.set_master_enabled(true).unwrap();
+    wait_until("runtime session registered", 2_000, || {
+        h.service.runtime_active_session_count() == 1
+    });
+    // 顶层死循环已被 hook 看管：取消后必须立即结束会话并回收线程，绝不能挂住进程。
+    std::thread::sleep(Duration::from_millis(80));
+    let started = Instant::now();
+    h.service.emergency_stop().unwrap();
+    wait_until("顶层死循环会话被取消并回收", 800, || {
+        h.service.runtime_active_session_count() == 0
+            && h.service.runtime_deactivating_session_count() == 0
+    });
+    assert!(
+        started.elapsed() < Duration::from_millis(400),
+        "顶层死循环取消耗时过长：{:?}",
+        started.elapsed()
+    );
+    let logs = recent_log_text(&h.service);
+    assert!(
+        logs.contains("加载阶段被取消") || logs.contains("LUA_RUNTIME"),
+        "logs={logs}"
+    );
+    h.sink.assert_no_stuck_inputs();
 }

@@ -272,13 +272,13 @@ fn mb_delta(
     before: Option<win_platform::ProcessMemorySnapshot>,
     after: Option<win_platform::ProcessMemorySnapshot>,
 ) -> (f64, f64) {
-    match (before, after) {
-        (Some(a), Some(b)) => (
-            (b.working_set_bytes as i64 - a.working_set_bytes as i64) as f64 / (1024.0 * 1024.0),
-            (b.private_bytes as i64 - a.private_bytes as i64) as f64 / (1024.0 * 1024.0),
-        ),
-        _ => (0.0, 0.0),
-    }
+    // 内存快照采集失败必须显式报错终止，绝不静默上报 0.0 MB 伪造“达标”。
+    let a = before.expect("process_memory_snapshot(before) 采集失败：无法读取进程内存快照");
+    let b = after.expect("process_memory_snapshot(after) 采集失败：无法读取进程内存快照");
+    (
+        (b.working_set_bytes as i64 - a.working_set_bytes as i64) as f64 / (1024.0 * 1024.0),
+        (b.private_bytes as i64 - a.private_bytes as i64) as f64 / (1024.0 * 1024.0),
+    )
 }
 
 fn bench_1000_macros_memory(clock: &QpcClock) {
@@ -607,25 +607,34 @@ fn bench_release_and_estop(
     let mut estop_samples = Vec::new();
     for _ in 0..10 {
         let cursor = sink.len();
-        service.inject_physical_event(HookEvent::mouse_button(
-            PhysicalMouseButton::X2,
-            true,
-            false,
-            false,
-            clock.now_micros(),
-        ));
-        let started = wait_until(Duration::from_secs(2), || {
-            let rec = sink.records.lock().unwrap_or_else(|p| p.into_inner());
-            rec[cursor..].iter().any(|(_, a)| key_down_a(a))
-        });
+        // 洪峰期间普通队列可能短暂满载导致 try_send 丢弃触发事件：重试注入直到任务真正启动，
+        // 保证每轮急停测量都从「任务运行中」开始（不改变洪峰压力）。
+        let mut started = false;
+        for _ in 0..20 {
+            service.inject_physical_event(HookEvent::mouse_button(
+                PhysicalMouseButton::X2,
+                true,
+                false,
+                false,
+                clock.now_micros(),
+            ));
+            started = wait_until(Duration::from_millis(150), || {
+                let rec = sink.records.lock().unwrap_or_else(|p| p.into_inner());
+                rec[cursor..].iter().any(|(_, a)| key_down_a(a))
+            });
+            if started {
+                break;
+            }
+        }
         assert!(started, "estop setup task timeout");
+        // PRD 口径：急停延迟计时覆盖到「所有任务取消并确认释放批次已发出到 InputSink」。
         let t0 = clock.now_micros();
         service.emergency_stop().expect("emergency stop");
-        let t1 = clock.now_micros();
         let released = wait_until(Duration::from_secs(1), || {
             let rec = sink.records.lock().unwrap_or_else(|p| p.into_inner());
             rec[cursor..].iter().any(|(_, a)| key_up_a(a))
         });
+        let t1 = clock.now_micros();
         assert!(released, "estop release timeout");
         estop_samples.push((t1 - t0) as f64 / 1000.0);
         service.inject_physical_event(HookEvent::mouse_button(

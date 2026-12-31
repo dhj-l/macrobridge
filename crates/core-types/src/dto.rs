@@ -427,9 +427,12 @@ pub struct XmbcPreviewBindingDto {
     pub block_original: bool,
     pub macro_name: String,
     pub importable: bool,
-    /// XMBC 中该按钮 `active="false"`（已禁用）：仍解析展示，默认/勾选由用户确认。
+    /// XMBC 中该按钮 `active="false"`（已禁用）：仍解析展示，但默认不勾选，用户可手动勾选导入。
     #[serde(default)]
     pub disabled_in_xmbc: bool,
+    /// 预览弹窗的默认勾选状态：`importable && !disabled_in_xmbc`。
+    #[serde(default)]
+    pub default_selected: bool,
     pub diagnostics: Vec<Diagnostic>,
 }
 
@@ -515,11 +518,28 @@ pub struct RecordingOptionsDto {
     pub ignored_keys: Option<Vec<String>>,
 }
 
+/// 录制器阶段（阶段 3 验收修复：开始前 3 秒倒计时可取消，倒计时期间不录制任何事件）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub enum RecordingPhaseDto {
+    Idle,
+    CountingDown,
+    Recording,
+    Stopped,
+}
+
 /// 录制器实时状态（`get_recording_state`）。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct RecordingStateDto {
+    /// 当前阶段（idle / countingDown / recording / stopped）。
+    pub phase: RecordingPhaseDto,
+    /// 兼容字段：等价于 `phase == "recording"`。
     pub recording: bool,
+    /// 倒计时剩余毫秒数（仅 countingDown 阶段非 0）。
+    pub countdown_remaining_ms: u32,
+    /// 全局停止录制热键展示文本（默认 `Ctrl+Alt+Shift+F11`）。
+    pub stop_hotkey: String,
     pub has_recording: bool,
     pub elapsed_ms: u64,
     pub action_count: u32,

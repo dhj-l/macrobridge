@@ -1,0 +1,18 @@
+﻿engine/compile_program_500_nodes
+                        time:   [67.502 µs 68.562 µs 70.284 µs]
+engine/run_onpress_500_node_macro
+                        time:   [79.667 µs 80.164 µs 80.707 µs]
+profile_store/validate_1000_macros_100_profiles
+                        time:   [2.1273 ms 2.1473 ms 2.1711 ms]
+profile_store/serialize_pretty_1000_macros_100_profiles
+                        time:   [6.4790 ms 6.5206 ms 6.5634 ms]
+profile_store/save_to_dir_1000_macros_100_profiles
+                        time:   [79.102 ms 80.048 ms 81.040 ms]
+profile_store/load_from_dir_1000_macros_100_profiles
+                        time:   [35.089 ms 35.319 ms 35.611 ms]
+profile_store/save_to_dir_default_config
+                        time:   [2.7137 ms 2.7544 ms 2.7997 ms]
+source_ghub_lua/parse_compile_100kb
+                        time:   [12.768 ms 12.858 ms 12.982 ms]
+source_xmbc/parse_compile_100kb
+                        time:   [10.135 ms 10.313 ms 10.575 ms]

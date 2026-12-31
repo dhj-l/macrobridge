@@ -17,8 +17,7 @@ use arc_swap::ArcSwap;
 use core_types::{
     ApiError, Clock, EngineControlCommand, EngineNotification, EngineRunState,
     EngineRunState as ERun, EngineStatusDto, HookEvent, HookEventKind, InputAction, InputSink,
-    LogLevel, MacroEngine, MacroRunSummary, ProfileSwitchSource, RuntimeRoutingTable, SendMeta,
-    TasksChangedEvent,
+    LogLevel, MacroEngine, MacroRunSummary, RuntimeRoutingTable, SendMeta, TasksChangedEvent,
 };
 use crossbeam_channel::{Receiver, Sender, TryRecvError};
 use engine::EngineCore;
@@ -93,6 +92,14 @@ pub fn make_engine_hook_channels() -> (HookEventChannel, HookEventChannel) {
     )
 }
 
+/// 热键方案导航请求：由引擎宿主线程投递到独立串行工作线程执行完整切换事务
+/// （与 UI/托盘/自动切换共用 `switch_profile_with_source` 的 `op_lock → eval_lock` 临界区与手动锁定）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HotkeyNavRequest {
+    Relative(i32),
+    Direct(usize),
+}
+
 pub struct EngineHostContext {
     pub clock: Arc<dyn Clock>,
     pub shared_config: Arc<Mutex<ConfigState>>,
@@ -119,7 +126,10 @@ pub struct EngineHostContext {
     pub runtime_manager: Arc<crate::runtime_manager::RuntimeManager>,
     /// 按应用自动切换共享状态（阶段 1）。
     pub auto_switch: Arc<crate::auto_switch::AutoSwitchShared>,
-    pub auto_switch_lock_override: Option<Duration>,
+    /// 热键方案切换请求通道（单一串行工作线程消费，FIFO 顺序保证）。
+    pub hotkey_nav_tx: Sender<HotkeyNavRequest>,
+    /// 取消进行中的按键录制（急停/关闭总开关等热键路径共用）。
+    pub cancel_recording: Arc<dyn Fn(&str) + Send + Sync>,
 }
 
 pub struct EngineHostChannels {
@@ -193,59 +203,6 @@ pub fn send_ctrl_no_wait(
     Ok(())
 }
 
-fn schedule_hotkey_profile_switch(
-    engine: &mut EngineCore,
-    ctx: &EngineHostContext,
-    target_id: &str,
-    notes: &mut Vec<EngineNotification>,
-) {
-    let built = {
-        let cfg = lock_or_recover(&ctx.shared_config);
-        cfg.profile_by_id(target_id).map(|p| {
-            let master_on = engine.runtime_stats().master_enabled;
-            let (routing, _w) = cfg.build_routing(p, 0, master_on);
-            (p.id.clone(), routing)
-        })
-    };
-    if let Some((id, routing)) = built {
-        engine.handle_control(
-            EngineControlCommand::ApplyProfileSwitch {
-                routing,
-                source: ProfileSwitchSource::Hotkey,
-            },
-            notes,
-        );
-        {
-            let mut cfg = lock_or_recover(&ctx.shared_config);
-            cfg.config.active_profile_id = id;
-        }
-        let _ = ctx.flush_tx.try_send(());
-        crate::service::disable_identification_now(
-            &ctx.input_switches,
-            &ctx.hook_handle,
-            &ctx.log_hub,
-            "热键切换方案",
-        );
-        clear_hook_suppression(&ctx.hook_handle);
-        // 热键切方案属于手动切换：设置手动锁定截止时间，阻止按应用自动切换立刻切回。
-        {
-            let minutes = lock_or_recover(&ctx.shared_config)
-                .config
-                .settings
-                .auto_switch
-                .manual_lock_minutes;
-            ctx.auto_switch
-                .lock_manual(minutes, ctx.auto_switch_lock_override);
-            ctx.auto_switch.notify();
-        }
-        // 运行时会话切换在独立线程执行（避免引擎宿主线程内等待会话线程退出造成阻塞）。
-        let rm = ctx.runtime_manager.clone();
-        let _ = std::thread::Builder::new()
-            .name("macrobridge-runtime-sync".to_string())
-            .spawn(move || rm.on_profile_switched());
-    }
-}
-
 fn handle_hotkey_action(
     engine: &mut EngineCore,
     ctx: &EngineHostContext,
@@ -255,49 +212,20 @@ fn handle_hotkey_action(
     let stats = engine.runtime_stats();
     match action {
         HotkeyAction::PrevProfile | HotkeyAction::NextProfile => {
-            let delta: i64 = if action == HotkeyAction::PrevProfile {
+            let delta: i32 = if action == HotkeyAction::PrevProfile {
                 -1
             } else {
                 1
             };
-            let target = {
-                let cfg = lock_or_recover(&ctx.shared_config);
-                let sorted = cfg.sorted_profiles();
-                if sorted.is_empty() {
-                    None
-                } else {
-                    let idx = sorted
-                        .iter()
-                        .position(|p| p.id == stats.active_profile_id)
-                        .unwrap_or(0) as i64;
-                    let len = sorted.len() as i64;
-                    let next = ((idx + delta) % len + len) % len;
-                    sorted.get(next as usize).map(|p| p.id.clone())
-                }
-            };
-            if let Some(id) = target {
-                schedule_hotkey_profile_switch(engine, ctx, &id, notes);
-            }
+            // 热键切方案交给单一串行工作线程执行完整切换事务（持 op_lock → eval_lock、切引擎、
+            // 写 active_profile_id、手动锁定、运行时同步），既避免在引擎线程持锁等待回包死锁，
+            // 又保证与自动切换评估互斥、快速连按按 FIFO 顺序生效。
+            let _ = ctx
+                .hotkey_nav_tx
+                .try_send(HotkeyNavRequest::Relative(delta));
         }
         HotkeyAction::DirectProfile(slot) => {
-            let target = {
-                let cfg = lock_or_recover(&ctx.shared_config);
-                cfg.sorted_profiles().get(slot).map(|p| p.id.clone())
-            };
-            match target {
-                Some(id) => schedule_hotkey_profile_switch(engine, ctx, &id, notes),
-                None => {
-                    notes.push(EngineNotification::Log {
-                        level: LogLevel::Debug,
-                        code: None,
-                        message: format!(
-                            "直达方案热键槽位 {}（第 {} 套）越界或不存在方案，已忽略",
-                            slot,
-                            slot + 1
-                        ),
-                    });
-                }
-            }
+            let _ = ctx.hotkey_nav_tx.try_send(HotkeyNavRequest::Direct(slot));
         }
         HotkeyAction::ToggleMaster => {
             let next = !stats.master_enabled;
@@ -310,6 +238,7 @@ fn handle_hotkey_action(
                 {
                     engine.handle_control(EngineControlCommand::StopTask { task_id: sid }, notes);
                 }
+                (ctx.cancel_recording)("关闭总开关");
             }
             {
                 let mut cfg = lock_or_recover(&ctx.shared_config);
@@ -323,8 +252,15 @@ fn handle_hotkey_action(
                 "热键切换总开关",
             );
             clear_hook_suppression(&ctx.hook_handle);
+            // 重新开启总开关后立即重建运行时会话（sync_active_profile 非阻塞：只投递控制命令并启动线程）。
+            if next {
+                ctx.runtime_manager.sync_active_profile();
+            }
         }
         HotkeyAction::EmergencyStop => {
+            // 急停：先硬停止全部沙箱运行时会话（置位 hard_cancel、打断 Sleep、跳过 PROFILE_DEACTIVATED）。
+            ctx.runtime_manager.hard_stop_all("急停");
+            (ctx.cancel_recording)("急停");
             engine.handle_control(EngineControlCommand::EmergencyStop, notes);
             let _ = ctx.live_test.cancel_active("急停取消了真实测试");
             {
@@ -388,6 +324,8 @@ pub fn run_engine_host(
     let mut last_live_rev = ctx.live_test.revision();
     let mut ready_tx = Some(ready_tx);
     let mut pending_profile_events: Vec<core_types::ProfileChangedEvent> = Vec::new();
+    // 引擎是否处于「可接受运行时会话」状态（总开关开启、未急停、Running）：从 false→true 时重建运行时会话。
+    let mut last_runtime_accepting = false;
     // 真实物理触发宏任务启动日志：按任务/绑定 ID 记录已见集合与 500ms 节流时间戳。
     let mut seen_task_ids: std::collections::HashSet<String> = std::collections::HashSet::new();
     let mut start_log_at: std::collections::HashMap<String, Instant> =
@@ -421,6 +359,10 @@ pub fn run_engine_host(
                             | EngineControlCommand::SetMasterEnabled { enabled: false }
                     );
                     let is_emergency = matches!(&item.cmd, EngineControlCommand::EmergencyStop);
+                    if is_emergency {
+                        // 急停硬取消：置位 hard_cancel 立即打断 Sleep/死循环并跳过 PROFILE_DEACTIVATED。
+                        ctx.runtime_manager.hard_stop_all("急停");
+                    }
                     engine.handle_control(item.cmd, &mut notes);
                     if is_master_off_or_stop {
                         let reason = if is_emergency {
@@ -519,6 +461,16 @@ pub fn run_engine_host(
                 tasks.iter().map(|t| t.task_id.clone()).collect();
             ctx.runtime_manager.stop_missing_from_engine(&active_ids);
         }
+        // 总开关重新开启 / 急停恢复后重建运行时会话：引擎从不可接受→可接受状态时同步一次。
+        // 必须在 stop_missing_from_engine 之后执行：新会话的 StartRuntimeSession 会在下一轮
+        // runtime_rx 排空时登记进引擎，届时 active_ids 已包含它，不会被误停。
+        let runtime_accepting = stats.master_enabled
+            && !stats.emergency_stopped
+            && stats.run_state == EngineRunState::Running;
+        if runtime_accepting && !last_runtime_accepting {
+            ctx.runtime_manager.sync_active_profile();
+        }
+        last_runtime_accepting = runtime_accepting;
         log_macro_task_starts(&ctx, &tasks, &mut seen_task_ids, &mut start_log_at);
         let (sync_key, routing_table) = {
             let cfg = lock_or_recover(&ctx.shared_config);
@@ -981,6 +933,13 @@ fn process_notifications(
             } => {
                 ctx.runtime_manager
                     .dispatch_engine_event(macro_id, event.clone(), *arg);
+            }
+            EngineNotification::RuntimeSessionRejected {
+                session_id,
+                message,
+            } => {
+                ctx.runtime_manager
+                    .reject_session(session_id, message.as_str());
             }
         }
     }

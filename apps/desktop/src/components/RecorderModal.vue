@@ -44,6 +44,10 @@ let pollTimer: ReturnType<typeof setInterval> | null = null;
 let visibilityHandler: (() => void) | null = null;
 
 const view = computed(() => describeRecordingState(state.value));
+const countingDown = computed(() => view.value.phase === "countingDown");
+const recording = computed(() => view.value.phase === "recording");
+const active = computed(() => countingDown.value || recording.value);
+const stopButtonLabel = computed(() => (countingDown.value ? "取消倒计时" : "停止录制"));
 
 function stopPolling() {
   if (pollTimer) {
@@ -57,8 +61,8 @@ async function refreshState() {
   try {
     const s = await invokeCommand("get_recording_state", {});
     state.value = s;
-    if (!s.recording) stopPolling();
-    if (!s.recording && s.truncated && !lastSummary.value) {
+    if (s.phase !== "countingDown" && s.phase !== "recording") stopPolling();
+    if (s.phase === "stopped" && s.truncated && !lastSummary.value) {
       message.warning("录制已达到时长或动作数上限，已自动停止，可保存当前结果");
     }
   } catch {
@@ -71,7 +75,7 @@ function startPolling() {
   if (typeof document !== "undefined" && document.visibilityState === "hidden") return;
   pollTimer = setInterval(() => {
     void refreshState();
-  }, 500);
+  }, 200);
 }
 
 async function startRecording() {
@@ -99,8 +103,8 @@ async function startRecording() {
     state.value = s;
     message.info(
       isTauriEnv()
-        ? "已开始录制：请在目标窗口操作键鼠（Alt+Tab 等系统组合热键与自身注入事件会被忽略）"
-        : "已开始录制（Mock：浏览器模式不会采集真实键鼠，停止时返回演示动作）",
+        ? "已开始 3 秒倒计时，结束后自动录制；录制期间不会触发既有宏，可按 Ctrl+Alt+Shift+F11 停止录制"
+        : "已开始 3 秒倒计时（Mock：浏览器模式不会采集真实键鼠，停止时返回演示动作）",
     );
     startPolling();
   } catch (e) {
@@ -114,12 +118,17 @@ async function startRecording() {
 async function stopRecording() {
   errorInfo.value = null;
   busy.value = true;
+  const wasCountingDown = countingDown.value;
   try {
     const summary = await invokeCommand("stop_recording", {});
     lastSummary.value = summary;
     await refreshState();
     stopPolling();
-    message.success(`已停止录制：${summary.actionCount} 个动作 / ${summary.durationMs} ms`);
+    if (wasCountingDown) {
+      message.info("已取消录制倒计时（未产生录制结果）");
+    } else {
+      message.success(`已停止录制：${summary.actionCount} 个动作 / ${summary.durationMs} ms`);
+    }
   } catch (e) {
     const err = toApiError(e);
     errorInfo.value = { code: err.code, message: err.message };
@@ -161,12 +170,14 @@ watch(
       if (typeof document !== "undefined") {
         visibilityHandler = () => {
           if (document.visibilityState === "hidden") stopPolling();
-          else if (state.value?.recording) startPolling();
+          else if (state.value && (state.value.recording || state.value.phase === "countingDown"))
+            startPolling();
         };
         document.addEventListener("visibilitychange", visibilityHandler);
       }
       void refreshState().then(() => {
-        if (state.value?.recording) startPolling();
+        if (state.value && (state.value.recording || state.value.phase === "countingDown"))
+          startPolling();
       });
     } else {
       stopPolling();
@@ -198,9 +209,12 @@ onBeforeUnmount(() => {
   >
     <div class="stack" style="gap: 12px">
       <NAlert type="info" :bordered="false">
-        录制通过全局钩子采集真实键鼠事件（忽略本软件自身注入与第三方注入、滚轮与系统组合热键 Alt+Tab/Alt+F4/Win 等）；
-        相同按键/鼠标按下与抬起合并为点击并保留保持时长；相邻相同点击间隔 ≤ 合并阈值会合并为重复点击；
-        未抬起的按下在停止时丢弃并警告，绝不生成卡键。录制不会改变总开关/急停状态。
+        点击「开始录制」后先进入 3 秒可取消倒计时，倒计时结束自动开始录制；录制期间物理按键照常送达系统与目标应用，
+        但<strong>不会触发任何既有宏</strong>。全局停止热键 <strong>{{ view.stopHotkeyText }}</strong>（急停热键
+        Ctrl+Alt+Shift+F12 会取消并丢弃本次录制）；点击本窗口按钮的鼠标操作不会录入，切到目标应用后正常录制。
+        组合键/长按（如 Shift+A、Ctrl+C）按真实顺序生成 key_down/key_up 保留修饰键效果；鼠标短按为 mouse_click，
+        长按为 mouse_down+延时+mouse_up；滚轮录制为垂直滚轮动作（横向滚轮当前版本不采集）；系统组合热键
+        Alt+Tab/Alt+F4/Win 等与未抬起的按下会被忽略并统计。录制不会改变总开关/急停状态。
       </NAlert>
 
       <div class="panel" style="padding: 10px 12px; box-shadow: none">
@@ -225,11 +239,20 @@ onBeforeUnmount(() => {
         </div>
       </div>
 
+      <NAlert v-if="countingDown" type="warning" :bordered="false">
+        倒计时 {{ view.countdownText }}：倒计时期间不录制任何事件，也不触发宏；可点击「取消倒计时」或按
+        {{ view.stopHotkeyText }} 取消。
+      </NAlert>
+      <NAlert v-else-if="recording" type="error" :bordered="false">
+        正在录制：不会触发既有宏；按全局停止热键 {{ view.stopHotkeyText }} 停止并保留结果；按
+        Ctrl+Alt+Shift+F12（急停）会取消并丢弃本次录制。
+      </NAlert>
+
       <div class="btn-row">
         <NButton
           type="primary"
           :loading="busy"
-          :disabled="state?.recording ?? false"
+          :disabled="active"
           @click="startRecording"
         >
           开始录制
@@ -238,10 +261,10 @@ onBeforeUnmount(() => {
           type="warning"
           secondary
           :loading="busy"
-          :disabled="!(state?.recording ?? false)"
+          :disabled="!active"
           @click="stopRecording"
         >
-          停止录制
+          {{ stopButtonLabel }}
         </NButton>
         <NTag :type="view.statusType" size="small">{{ view.statusLabel }}</NTag>
         <span class="muted small-text">{{ view.summary }}</span>
@@ -274,6 +297,9 @@ onBeforeUnmount(() => {
         </div>
         <div class="small-text" style="margin-top: 8px">
           忽略统计：{{ view.ignoredText }}
+        </div>
+        <div class="small-text muted">
+          全局停止热键：{{ view.stopHotkeyText }}（急停 Ctrl+Alt+Shift+F12 会取消录制）
         </div>
         <div v-if="state.ignoredKeys.length > 0 || state.ignoredMouseButtons.length > 0" class="small-text muted">
           被忽略按键：

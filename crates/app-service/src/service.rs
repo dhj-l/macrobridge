@@ -1,11 +1,11 @@
-//! `AppService` 应用服务门面：实现全部命令（42 个冻结命令 + 阶段 2 增补 `set_key_flash_enabled`、`set_mouse_identification_mode`）对应的业务逻辑与后台线程生命周期管理。
+//! `AppService` 应用服务门面：实现全部 56 个命令（42 个阶段 0 冻结命令 + 阶段 2～4 增补命令）对应的业务逻辑与后台线程生命周期管理。
 //!
 //! 本结构为纯服务层（不依赖 Tauri），`src-tauri` 的 command 仅做参数透传与 `spawn_blocking` 包装。
 
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -39,7 +39,7 @@ use profile_store::{
 };
 use source_xmbc::{export_xmbc, XmbcAdapter};
 use win_platform::channels::{create_hook_event_queues, CONTROL_CHANNEL_CAPACITY};
-use win_platform::hook::{deliver_hook_event, HookHandle, HookSenderSet, IdentForegroundGate};
+use win_platform::hook::{deliver_hook_event_full, HookHandle, HookSenderSet, IdentForegroundGate};
 use win_platform::hotkey::{find_hotkey_conflicts, GlobalHotkeyManager, HotkeyAction};
 use win_platform::send_input_backend::{release_stuck_common_inputs, WinSendInputBackend};
 use win_platform::startup::{StartupItemWriter, WinStartupItemWriter};
@@ -52,7 +52,7 @@ use crate::auto_switch::{
 };
 use crate::engine_host::{
     make_ctrl_channel, make_engine_hook_channels, run_engine_host, send_ctrl_and_wait,
-    send_ctrl_no_wait, CtrlItem, EngineHostChannels, EngineHostContext,
+    send_ctrl_no_wait, CtrlItem, EngineHostChannels, EngineHostContext, HotkeyNavRequest,
 };
 use crate::live_test::{LiveTestRecord, LiveTestShared};
 use crate::logging::LogHub;
@@ -172,6 +172,8 @@ pub(crate) struct InputEventSwitches {
     panel_active: AtomicBool,
     key_flash_active: AtomicBool,
     identification_active: AtomicBool,
+    /// 录制门控：录制阶段为 true（倒计时与空闲为 false），钩子据此不吞键、不触发宏、只投录制通道。
+    recording_active: AtomicBool,
     sync_lock: Mutex<()>,
 }
 
@@ -209,6 +211,10 @@ impl InputEventSwitches {
         self.identification_active.load(Ordering::Relaxed)
     }
 
+    fn recording_active(&self) -> bool {
+        self.recording_active.load(Ordering::Relaxed)
+    }
+
     /// 钩子离散事件通道当前是否应开启（自检面板、按键高亮或按键识别模式任一开启即开启）。
     fn hook_enabled(&self) -> bool {
         self.union_unlocked()
@@ -217,6 +223,46 @@ impl InputEventSwitches {
 
 /// 按键识别模式心跳超时阈值：超过 20 秒未续期自动关闭并恢复鼠标默认行为。
 pub(crate) const IDENTIFICATION_HEARTBEAT_TIMEOUT: Duration = Duration::from_secs(20);
+
+/// 录制事件通道容量（有界，满则丢弃并计数告警，绝不无界增长或阻塞钩子回调）。
+pub const RECORDER_CHANNEL_CAPACITY: usize = 4_096;
+
+/// 同步录制门控到共享开关与钩子句柄（钩子热路径只读原子布尔）。
+pub(crate) fn sync_recording_gate(
+    switches: &InputEventSwitches,
+    hook_handle: &Mutex<Option<HookHandle>>,
+    active: bool,
+) {
+    switches.recording_active.store(active, Ordering::Relaxed);
+    let guard = lock_or_poison(hook_handle);
+    if let Some(h) = guard.as_ref() {
+        h.set_recording_active(active);
+    }
+}
+
+/// 取消进行中的录制/倒计时并清门控（急停/切方案/关总开关/删除配置/退出等路径共用）。
+/// 已经停止、等待保存的录制结果不受影响；返回是否确实取消了进行中的录制。
+pub(crate) fn cancel_recording_now(
+    recorder: &Mutex<Recorder>,
+    switches: &InputEventSwitches,
+    hook_handle: &Mutex<Option<HookHandle>>,
+    log_hub: &LogHub,
+    reason: &str,
+) -> bool {
+    let was_active = {
+        let mut rec = lock_or_poison(recorder);
+        let active = rec.is_active();
+        if active {
+            rec.cancel();
+        }
+        active
+    };
+    if was_active {
+        sync_recording_gate(switches, hook_handle, false);
+        log_hub.info(format!("已取消按键录制并丢弃本次未保存内容（{reason}）"));
+    }
+    was_active
+}
 
 /// 纯时间判定：识别模式开启且距上次心跳超过 20 秒即超时。
 pub(crate) fn identification_heartbeat_expired(
@@ -573,7 +619,8 @@ impl AppService {
         ));
         let queues = create_hook_event_queues();
         let (self_test_tx, self_test_rx) = crossbeam_channel::bounded::<HookEvent>(1_024);
-        let (record_tx, record_rx) = crossbeam_channel::unbounded::<HookEvent>();
+        let (record_tx, record_rx) =
+            crossbeam_channel::bounded::<HookEvent>(RECORDER_CHANNEL_CAPACITY);
         let (recorder_barrier_tx, recorder_barrier_rx) =
             crossbeam_channel::unbounded::<Sender<()>>();
         let input_switches = Arc::new(InputEventSwitches::new());
@@ -680,6 +727,20 @@ impl AppService {
         );
         let recent_runs: Arc<Mutex<std::collections::VecDeque<core_types::MacroRunSummary>>> =
             Arc::new(Mutex::new(std::collections::VecDeque::new()));
+        let (hotkey_nav_tx, hotkey_nav_rx) = crossbeam_channel::bounded::<HotkeyNavRequest>(64);
+        let cancel_recorder = recorder.clone();
+        let cancel_switches = input_switches.clone();
+        let cancel_hook = hook_handle.clone();
+        let cancel_log = log_hub.clone();
+        let cancel_recording: Arc<dyn Fn(&str) + Send + Sync> = Arc::new(move |reason: &str| {
+            cancel_recording_now(
+                &cancel_recorder,
+                &cancel_switches,
+                &cancel_hook,
+                &cancel_log,
+                reason,
+            );
+        });
         let engine_ctx = EngineHostContext {
             clock: clock.clone(),
             shared_config: shared_config.clone(),
@@ -703,7 +764,8 @@ impl AppService {
             physical_mouse: physical_mouse.clone(),
             runtime_manager: runtime_manager.clone(),
             auto_switch: auto_switch.clone(),
-            auto_switch_lock_override: options.auto_switch_lock_override,
+            hotkey_nav_tx,
+            cancel_recording,
         };
         let (ready_tx, ready_rx) = mpsc::sync_channel::<()>(1);
         let engine_channels = EngineHostChannels {
@@ -722,11 +784,21 @@ impl AppService {
 
         // 轻量桥接转发线程：阻塞读取原始钩子通道 → 转发进引擎通道 → timer.wake()（钩子回调不感知 wake）。
         // 另含自检离散事件节流泵与热键配置合并落盘工作线程（引擎线程不直接做磁盘 IO）。
+        let recorder_overflow = hook_senders.record_overflow.clone();
+        let recorder_foreground_check = options.main_window_foreground_check.clone();
         let mut threads: Vec<std::thread::JoinHandle<()>> = vec![
             spawn_recorder_thread(
                 record_rx,
                 recorder_barrier_rx,
                 recorder.clone(),
+                recorder_control(
+                    clock.clone(),
+                    input_switches.clone(),
+                    hook_handle.clone(),
+                    log_hub.clone(),
+                ),
+                recorder_foreground_check,
+                recorder_overflow,
                 shutdown.clone(),
             )?,
             spawn_bridge_thread(
@@ -847,6 +919,15 @@ impl AppService {
                 lock_or_poison(&service.threads).push(handle);
             }
         }
+        {
+            let weak = Arc::downgrade(&service);
+            if let Ok(handle) = std::thread::Builder::new()
+                .name("macrobridge-hotkey-nav".to_string())
+                .spawn(move || hotkey_nav_loop(weak, hotkey_nav_rx))
+            {
+                lock_or_poison(&service.threads).push(handle);
+            }
+        }
         service.log_hub.info(format!(
             "MacroBridge 服务已启动（数据目录：{}；初始运行时总开关={}）",
             service.data_dir.display(),
@@ -948,6 +1029,13 @@ impl AppService {
         );
         self.live_test.mark_shutdown();
         self.force_disable_mouse_identification("退出流程");
+        cancel_recording_now(
+            &self.recorder,
+            &self.input_switches,
+            &self.hook_handle,
+            &self.log_hub,
+            "退出流程",
+        );
         // 1.5 停止全部沙箱运行时会话（引擎仍存活以接收 PROFILE_DEACTIVATED 期间的动作并兜底释放账本）。
         self.runtime_manager.shutdown();
 
@@ -1543,6 +1631,13 @@ impl AppService {
             }
             Ok(())
         })?;
+        cancel_recording_now(
+            &self.recorder,
+            &self.input_switches,
+            &self.hook_handle,
+            &self.log_hub,
+            "方案/绑定/配置变更",
+        );
         self.reload_engine_routing(&committed)?;
         self.clear_hook_suppression();
         self.runtime_manager.sync_active_profile();
@@ -1744,6 +1839,13 @@ impl AppService {
             // 保底：配置激活项未变但引擎仍指向被删项时同步刷新
             self.reload_engine_routing(&committed_cfg)?;
         }
+        cancel_recording_now(
+            &self.recorder,
+            &self.input_switches,
+            &self.hook_handle,
+            &self.log_hub,
+            "删除方案",
+        );
         self.clear_hook_suppression();
         if switched_target.is_some() {
             self.runtime_manager.on_profile_switched();
@@ -1885,6 +1987,13 @@ impl AppService {
             p.updated_at = now;
             Ok(p.clone())
         })?;
+        cancel_recording_now(
+            &self.recorder,
+            &self.input_switches,
+            &self.hook_handle,
+            &self.log_hub,
+            "方案/绑定/配置变更",
+        );
         self.reload_engine_routing(&committed)?;
         self.clear_hook_suppression();
         self.runtime_manager.sync_active_profile();
@@ -1951,6 +2060,13 @@ impl AppService {
             p.updated_at = now;
             Ok(p.clone())
         })?;
+        cancel_recording_now(
+            &self.recorder,
+            &self.input_switches,
+            &self.hook_handle,
+            &self.log_hub,
+            "方案/绑定/配置变更",
+        );
         self.reload_engine_routing(&committed)?;
         self.clear_hook_suppression();
         self.runtime_manager.sync_active_profile();
@@ -2008,6 +2124,13 @@ impl AppService {
             p.updated_at = now;
             Ok(p.clone())
         })?;
+        cancel_recording_now(
+            &self.recorder,
+            &self.input_switches,
+            &self.hook_handle,
+            &self.log_hub,
+            "方案/绑定/配置变更",
+        );
         self.reload_engine_routing(&committed)?;
         self.clear_hook_suppression();
         self.runtime_manager.sync_active_profile();
@@ -2068,6 +2191,13 @@ impl AppService {
             p.updated_at = now;
             Ok(p.clone())
         })?;
+        cancel_recording_now(
+            &self.recorder,
+            &self.input_switches,
+            &self.hook_handle,
+            &self.log_hub,
+            "方案/绑定/配置变更",
+        );
         self.reload_engine_routing(&committed)?;
         self.clear_hook_suppression();
         self.runtime_manager.sync_active_profile();
@@ -2104,6 +2234,13 @@ impl AppService {
             p.updated_at = now_iso8601();
             Ok(p.clone())
         })?;
+        cancel_recording_now(
+            &self.recorder,
+            &self.input_switches,
+            &self.hook_handle,
+            &self.log_hub,
+            "方案/绑定/配置变更",
+        );
         self.reload_engine_routing(&committed)?;
         self.clear_hook_suppression();
         self.runtime_manager.sync_active_profile();
@@ -2140,6 +2277,13 @@ impl AppService {
         )?;
         self.persist_runtime_flag_best_effort(|c| c.active_profile_id = id.to_string());
         self.force_disable_mouse_identification("切换方案");
+        cancel_recording_now(
+            &self.recorder,
+            &self.input_switches,
+            &self.hook_handle,
+            &self.log_hub,
+            "切换方案",
+        );
         self.clear_hook_suppression();
         self.runtime_manager.on_profile_switched();
         let mut status = status;
@@ -2192,7 +2336,21 @@ impl AppService {
         )?;
         self.persist_runtime_flag_best_effort(|c| c.master_enabled = enabled);
         self.force_disable_mouse_identification("切换总开关");
+        if !enabled {
+            cancel_recording_now(
+                &self.recorder,
+                &self.input_switches,
+                &self.hook_handle,
+                &self.log_hub,
+                "关闭总开关",
+            );
+        }
         self.clear_hook_suppression();
+        // 重新开启总开关（含急停后手动恢复）后重建沙箱运行时会话；关闭时不启动任何会话。
+        // sync_active_profile 只投递 StartRuntimeSession 并启动脚本线程，不阻塞 UI/引擎线程。
+        if enabled {
+            self.runtime_manager.sync_active_profile();
+        }
         Ok(status)
     }
 
@@ -2206,6 +2364,13 @@ impl AppService {
         self.live_test.cancel_active("急停取消了真实测试");
         self.persist_runtime_flag_best_effort(|c| c.master_enabled = false);
         self.force_disable_mouse_identification("急停");
+        cancel_recording_now(
+            &self.recorder,
+            &self.input_switches,
+            &self.hook_handle,
+            &self.log_hub,
+            "急停",
+        );
         self.clear_hook_suppression();
         Ok(status)
     }
@@ -2540,7 +2705,7 @@ impl AppService {
         let _ = reply_rx.recv_timeout(Duration::from_millis(500));
     }
 
-    /// 阶段 3 V1.1-4：开始按键录制（忽略注入事件；不会改变总开关/急停状态）。
+    /// 阶段 3 V1.1-4：开始按键录制（先进入 3 秒可取消倒计时；忽略注入事件；不会改变总开关/急停状态）。
     pub fn start_recording(
         &self,
         options: Option<RecordingOptionsDto>,
@@ -2549,22 +2714,30 @@ impl AppService {
             .map_err(|d| ApiError::from_diagnostics(vec![d]))?;
         self.sync_recorder();
         let mut rec = lock_or_poison(&self.recorder);
-        if rec.is_recording() {
-            return Err(err_invalid("已在录制中，请先停止当前录制"));
+        if rec.is_active() {
+            return Err(err_invalid("已在录制或倒计时中，请先停止当前录制"));
         }
         self.force_disable_mouse_identification("开始按键录制");
+        self.clear_hook_suppression();
         let now_ms = self.clock.now_micros() / 1_000;
         rec.start(now_ms, opts);
+        // 倒计时与录制阶段都开启录制门控：不触发宏、不吞原键；倒计时期间事件不录入。
         let state = rec.state(now_ms);
         drop(rec);
+        sync_recording_gate(&self.input_switches, &self.hook_handle, true);
         self.log_hub.info(format!(
-            "已开始按键录制（合并阈值 {}ms，最大时长 {}ms，最大动作数 {}）",
-            state.merge_gap_ms, state.max_duration_ms, state.max_actions
+            "已开始按键录制倒计时（{} ms 后自动开始；全局停止热键 {}；合并阈值 {}ms，最大时长 {}ms，最大动作数 {}）",
+            crate::recorder::COUNTDOWN_MS,
+            crate::recorder::STOP_HOTKEY_LABEL,
+            state.merge_gap_ms,
+            state.max_duration_ms,
+            state.max_actions
         ));
         Ok(state)
     }
 
     /// 阶段 3 V1.1-4：停止按键录制并返回摘要（达到上限自动停止后也返回摘要）。
+    /// 倒计时阶段停止视为取消倒计时：不产生可保存的录制结果。
     pub fn stop_recording(&self) -> Result<RecordingSummaryDto, ApiError> {
         self.sync_recorder();
         let now_ms = self.clock.now_micros() / 1_000;
@@ -2573,6 +2746,7 @@ impl AppService {
             rec.stop(now_ms)
                 .map_err(|d| ApiError::from_diagnostics(vec![d]))?
         };
+        sync_recording_gate(&self.input_switches, &self.hook_handle, false);
         self.log_hub.info(format!(
             "已停止按键录制：{} 个动作 / {} ms（忽略 {} 次，截断={}）",
             summary.action_count, summary.duration_ms, summary.ignored_count, summary.truncated
@@ -2580,12 +2754,17 @@ impl AppService {
         Ok(summary)
     }
 
-    /// 阶段 3 V1.1-4：录制器实时状态。
+    /// 阶段 3 V1.1-4：录制器实时状态（内部推进倒计时/自动停止并同步录制门控）。
     pub fn get_recording_state(&self) -> Result<RecordingStateDto, ApiError> {
         self.sync_recorder();
         let now_ms = self.clock.now_micros() / 1_000;
-        let rec = lock_or_poison(&self.recorder);
-        Ok(rec.state(now_ms))
+        let (state, active) = {
+            let mut rec = lock_or_poison(&self.recorder);
+            let state = rec.state(now_ms);
+            (state, rec.is_active())
+        };
+        sync_recording_gate(&self.input_switches, &self.hook_handle, active);
+        Ok(state)
     }
 
     /// 阶段 3 V1.1-4：保存录制结果为宏（保存成功后清空录制缓冲，防止重复保存）。
@@ -2597,7 +2776,7 @@ impl AppService {
         }
         let (program, summary) = {
             let rec = lock_or_poison(&self.recorder);
-            if rec.is_recording() {
+            if rec.is_active() {
                 return Err(err_invalid("请先停止录制后再保存为宏"));
             }
             rec.take_savable().ok_or_else(|| {
@@ -2714,6 +2893,10 @@ impl AppService {
                 st.config.active_profile_id.clone(),
             )
         };
+        // 自动切换关闭时不做任何前台 OS 探测（避免每 250ms 无意义调用前台窗口查询）。
+        if !settings.auto_switch.enabled {
+            return;
+        }
         let active_id = {
             let status = self.status_arcswap.load_full();
             if status.active_profile_id.is_empty() {
@@ -2814,6 +2997,13 @@ impl AppService {
                     c.active_profile_id = target_id.clone();
                 });
                 self.force_disable_mouse_identification("自动切换方案");
+                cancel_recording_now(
+                    &self.recorder,
+                    &self.input_switches,
+                    &self.hook_handle,
+                    &self.log_hub,
+                    "自动切换方案",
+                );
                 self.clear_hook_suppression();
                 self.runtime_manager.on_profile_switched();
                 {
@@ -2970,14 +3160,22 @@ impl AppService {
                 ),
             ));
         }
-        let decoded =
-            decode_source_bytes(&bytes, win_platform::permissions::system_ansi_encoding())
-                .map_err(|d| {
-                    ApiError::from_diagnostics(vec![Diagnostic::error(
-                        codes::XMBC_CONFIG_XML_INVALID,
-                        format!("XMBC 配置文件编码无法识别：{}", d.message),
-                    )])
-                })?;
+        // XMBC 配置导入使用独立的 10 MiB 上限（与源码 2 MiB 上限分开），避免 2～10 MiB 文件被误报为编码错误。
+        let decoded = core_types::encoding::decode_source_bytes_with_limit(
+            &bytes,
+            win_platform::permissions::system_ansi_encoding(),
+            source_xmbc::MAX_XMBC_CONFIG_BYTES,
+        )
+        .map_err(|d| {
+            if d.code == codes::INPUT_TOO_LARGE {
+                ApiError::new(codes::XMBC_CONFIG_TOO_LARGE, d.message)
+            } else {
+                ApiError::from_diagnostics(vec![Diagnostic::error(
+                    codes::XMBC_CONFIG_XML_INVALID,
+                    format!("XMBC 配置文件编码无法识别：{}", d.message),
+                )])
+            }
+        })?;
         let click_hold_ms = lock_or_poison(&self.shared_config)
             .config
             .settings
@@ -3019,9 +3217,10 @@ impl AppService {
         let mut selected: std::collections::HashSet<String> = std::collections::HashSet::new();
         match selections {
             None => {
+                // 默认勾选：仅可导入且非 active="false" 的绑定；禁用项保留展示，需用户手动勾选才导入。
                 for p in &plan.profiles {
                     for b in &p.bindings {
-                        if b.importable() {
+                        if b.importable() && !b.disabled_in_xmbc {
                             selected.insert(b.key.clone());
                         }
                     }
@@ -3055,9 +3254,18 @@ impl AppService {
             }
         }
         if selected.is_empty() {
+            let has_disabled = plan
+                .profiles
+                .iter()
+                .flat_map(|p| p.bindings.iter())
+                .any(|b| b.importable() && b.disabled_in_xmbc);
             return Err(ApiError::new(
                 codes::CONFIG_SCHEMA_INVALID,
-                "没有选中任何可导入的 XMBC 绑定",
+                if has_disabled {
+                    "没有选中任何可导入的 XMBC 绑定（active=\"false\" 的按钮默认不勾选，请手动勾选后再导入）"
+                } else {
+                    "没有选中任何可导入的 XMBC 绑定"
+                },
             ));
         }
         let mut skipped_bindings: Vec<String> = Vec::new();
@@ -3354,7 +3562,7 @@ impl AppService {
         Ok(())
     }
 
-    /// 方案页「按键识别模式」开关（幂等，第 44 个命令）：
+    /// 方案页「按键识别模式」开关（幂等）：
     /// - 只有主窗口可见、未最小化且前台聚焦时才允许启用/续期（后端硬门控，前端无法绕过）；
     /// - 前台检查失败时 `enabled=true` 直接返回 Ok 且不刷新心跳；若此前处于激活态则立即强制关闭；
     /// - 开启后右键/中键/X1/X2 只高亮识别，屏蔽系统默认行为；Down 不投引擎，物理 Up 仍送引擎 release 通道做清理；
@@ -3397,6 +3605,8 @@ impl AppService {
             },
             |union, ident| self.apply_hook_switches(union, ident),
         );
+        // 开启识别模式时走与 clear_suppression 相同的清空路径：清空钩子吞键/层状态，避免按住层触发键时残留层状态。
+        self.clear_hook_suppression();
         if became_active {
             self.log_hub.info(
                 "已开启鼠标按键识别模式（右键/中键/X1/X2 仅高亮识别：屏蔽系统默认行为且不触发宏，左键保持正常）",
@@ -3537,9 +3747,15 @@ impl AppService {
             .map_err(|e| ApiError::new(codes::HOTKEY_CONFLICT, format!("热键动作投递失败：{e}")))
     }
 
-    /// 注入模拟物理事件（使用与真实 Win32 钩子回调完全相同的 `deliver_hook_event` 分流与队列）。
+    /// 注入模拟物理事件（使用与真实 Win32 钩子回调完全相同的分流/录制门控与队列）。
     pub fn inject_physical_event(&self, ev: HookEvent) {
-        deliver_hook_event(ev, &self.hook_senders, self.input_switches.hook_enabled());
+        deliver_hook_event_full(
+            ev,
+            &self.hook_senders,
+            self.input_switches.hook_enabled(),
+            false,
+            self.input_switches.recording_active(),
+        );
         // 注意：刻意不调用 timer.wake()，用于验证“桥接转发线程负责唤醒引擎”链路。
     }
 
@@ -3550,6 +3766,11 @@ impl AppService {
     /// 当前活跃的沙箱运行时会话数（测试/诊断用）。
     pub fn runtime_active_session_count(&self) -> usize {
         self.runtime_manager.active_session_count()
+    }
+
+    /// 已停用但脚本线程尚未退出的会话数（正在执行 PROFILE_DEACTIVATED 或收尾；测试/诊断用）。
+    pub fn runtime_deactivating_session_count(&self) -> usize {
+        self.runtime_manager.deactivating_session_count()
     }
 
     /// 当前物理鼠标按键位掩码（测试/诊断用；排除注入事件）。
@@ -3590,26 +3811,63 @@ fn forward_one_event(dst: &Sender<HookEvent>, ev: HookEvent, shutdown: &AtomicBo
     }
 }
 
+/// 录制线程共享控制句柄（阶段 3 验收修复：倒计时/自动停止/全局停止热键/录制门控同步）。
+pub(crate) struct RecorderControl {
+    pub clock: Arc<dyn Clock>,
+    pub switches: Arc<InputEventSwitches>,
+    pub hook_handle: Arc<Mutex<Option<HookHandle>>>,
+    pub log_hub: Arc<LogHub>,
+}
+
+fn recorder_control(
+    clock: Arc<dyn Clock>,
+    switches: Arc<InputEventSwitches>,
+    hook_handle: Arc<Mutex<Option<HookHandle>>>,
+    log_hub: Arc<LogHub>,
+) -> RecorderControl {
+    RecorderControl {
+        clock,
+        switches,
+        hook_handle,
+        log_hub,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn spawn_recorder_thread(
     rx: Receiver<HookEvent>,
     barrier_rx: Receiver<Sender<()>>,
     recorder: Arc<Mutex<Recorder>>,
+    control: RecorderControl,
+    foreground_check: Arc<dyn Fn() -> bool + Send + Sync>,
+    overflow: Arc<AtomicU64>,
     shutdown: Arc<AtomicBool>,
 ) -> Result<std::thread::JoinHandle<()>, ApiError> {
     std::thread::Builder::new()
         .name("macrobridge-recorder".to_string())
         .spawn(move || {
+            let mut last_overflow: u64 = 0;
             while !shutdown.load(Ordering::Acquire) {
                 let mut stop = false;
+                // 倒计时/录制中 10ms 唤醒一次驱动自动转换与自动停止；空闲时 100ms 轻量等待（不因每个事件唤醒）。
+                let tick_ms = {
+                    let rec = lock_or_poison(&recorder);
+                    if rec.is_active() {
+                        10
+                    } else {
+                        100
+                    }
+                };
                 crossbeam_channel::select! {
                     recv(rx) -> msg => match msg {
-                        Ok(ev) => {
-                            lock_or_poison(&recorder).on_hook_event(&ev);
+                        Ok(first) => {
+                            // 本软件自身窗口在前台时（例如点击「停止录制」按钮）普通事件不录入。
+                            let own_window = (foreground_check)();
+                            let mut rec = lock_or_poison(&recorder);
+                            rec.on_hook_event_ex(&first, own_window);
                             for _ in 0..511 {
                                 match rx.try_recv() {
-                                    Ok(next) => {
-                                        lock_or_poison(&recorder).on_hook_event(&next);
-                                    }
+                                    Ok(next) => rec.on_hook_event_ex(&next, own_window),
                                     Err(_) => break,
                                 }
                             }
@@ -3619,19 +3877,63 @@ fn spawn_recorder_thread(
                     recv(barrier_rx) -> barrier => match barrier {
                         Ok(reply) => {
                             // 屏障到达时先排空此前已入队的录制事件，确保 stop/state/save 看到完整前缀。
-                            while let Ok(ev) = rx.try_recv() {
-                                lock_or_poison(&recorder).on_hook_event(&ev);
+                            let own_window = (foreground_check)();
+                            let now_ms = control.clock.now_micros() / 1_000;
+                            {
+                                let mut rec = lock_or_poison(&recorder);
+                                while let Ok(ev) = rx.try_recv() {
+                                    rec.on_hook_event_ex(&ev, own_window);
+                                }
+                                rec.tick(now_ms);
                             }
                             let _ = reply.send(());
                         }
                         Err(_) => stop = true,
                     },
-                    default(Duration::from_millis(100)) => {}
+                    default(Duration::from_millis(tick_ms)) => {}
                 }
                 if stop {
                     break;
                 }
+                // 推进倒计时/最大时长自动停止、读取通道溢出、处理录制热键并同步门控。
+                let now_ms = control.clock.now_micros() / 1_000;
+                let mut log_messages: Vec<String> = Vec::new();
+                {
+                    let mut rec = lock_or_poison(&recorder);
+                    rec.tick(now_ms);
+                    let current = overflow.load(Ordering::Relaxed);
+                    if current > last_overflow {
+                        let delta = current - last_overflow;
+                        rec.note_channel_overflow(delta.min(u64::from(u32::MAX)) as u32);
+                        last_overflow = current;
+                    }
+                    if let Some(action) = rec.take_hotkey_action() {
+                        match action {
+                            crate::recorder::RecorderHotkeyAction::Stop => {
+                                if let Ok(summary) = rec.stop(now_ms) {
+                                    log_messages.push(format!(
+                                        "检测到全局停止热键 {}，已停止按键录制：{} 个动作 / {} ms",
+                                        crate::recorder::STOP_HOTKEY_LABEL,
+                                        summary.action_count,
+                                        summary.duration_ms
+                                    ));
+                                }
+                            }
+                            crate::recorder::RecorderHotkeyAction::Cancel => {
+                                rec.cancel();
+                                log_messages
+                                    .push("检测到急停热键，已取消并丢弃本次按键录制".to_string());
+                            }
+                        }
+                    }
+                }
+                for message in log_messages {
+                    control.log_hub.info(message);
+                }
+                let active = { lock_or_poison(&recorder).is_active() };
+                sync_recording_gate(&control.switches, &control.hook_handle, active);
             }
+            sync_recording_gate(&control.switches, &control.hook_handle, false);
         })
         .map_err(|e| {
             ApiError::new(
@@ -4107,6 +4409,7 @@ fn spawn_hook_monitor(
                             |union, ident| {
                                 new_h.set_self_test_enabled(union);
                                 new_h.set_mouse_identification_enabled(ident);
+                                new_h.set_recording_active(input_switches.recording_active());
                                 lock_or_poison(&hook_handle).replace(new_h);
                             },
                         );
@@ -4134,6 +4437,98 @@ fn spawn_hook_monitor(
         .map_err(|e| ApiError::new(codes::CONFIG_IO_FAILED, format!("创建钩子监控线程失败：{e}")))
 }
 
+/// 热键方案导航串行工作线程：消费引擎宿主线程投递的 `HotkeyNavRequest`，按 FIFO 顺序调用
+/// `switch_profile_with_source(..., ProfileSwitchSource::Hotkey)`。
+///
+/// 顺序与互斥保证：
+/// - 单一消费线程保证快速连按按到达顺序依次生效（每次都在上一次切换完成后才计算下一套）；
+/// - 完整切换事务复用 `switch_profile_with_source` 的全局锁顺序 `op_lock → eval_lock`，
+///   与 UI/托盘/自动切换评估共用同一临界区，手动锁定在释放 `eval_lock` 前写入，自动评估不会反向覆盖；
+/// - 不在引擎宿主线程内持锁等待回包，避免与自动切换评估线程互相等待造成死锁。
+fn hotkey_nav_loop(weak: std::sync::Weak<AppService>, rx: Receiver<HotkeyNavRequest>) {
+    loop {
+        match rx.recv_timeout(Duration::from_millis(100)) {
+            Ok(req) => {
+                let Some(svc) = weak.upgrade() else {
+                    break;
+                };
+                if svc.shutdown.load(Ordering::Acquire) {
+                    break;
+                }
+                match req {
+                    HotkeyNavRequest::Relative(delta) => {
+                        let target_id = {
+                            let st = lock_or_poison(&svc.shared_config);
+                            let sorted = st.sorted_profiles();
+                            if sorted.is_empty() {
+                                None
+                            } else {
+                                let cur_active =
+                                    svc.status_arcswap.load_full().active_profile_id.clone();
+                                let idx =
+                                    sorted.iter().position(|p| p.id == cur_active).unwrap_or(0)
+                                        as i64;
+                                let len = sorted.len() as i64;
+                                let next = (idx + i64::from(delta)).rem_euclid(len);
+                                sorted.get(next as usize).map(|p| p.id.clone())
+                            }
+                        };
+                        if let Some(id) = target_id {
+                            if let Err(e) =
+                                svc.switch_profile_with_source(&id, ProfileSwitchSource::Hotkey)
+                            {
+                                svc.log_hub.warn(
+                                    Some(&e.code),
+                                    format!("热键切换方案失败（已忽略）：{}", e.message),
+                                );
+                            }
+                        }
+                    }
+                    HotkeyNavRequest::Direct(slot) => {
+                        let target_id = {
+                            let st = lock_or_poison(&svc.shared_config);
+                            st.sorted_profiles().get(slot).map(|p| p.id.clone())
+                        };
+                        match target_id {
+                            Some(id) => {
+                                if let Err(e) =
+                                    svc.switch_profile_with_source(&id, ProfileSwitchSource::Hotkey)
+                                {
+                                    svc.log_hub.warn(
+                                        Some(&e.code),
+                                        format!("热键直达方案失败（已忽略）：{}", e.message),
+                                    );
+                                }
+                            }
+                            None => {
+                                svc.log_hub.push(
+                                    core_types::LogLevel::Debug,
+                                    None,
+                                    format!(
+                                        "直达方案热键槽位 {}（第 {} 套）越界或不存在方案，已忽略",
+                                        slot,
+                                        slot + 1
+                                    ),
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+            Err(crossbeam_channel::RecvTimeoutError::Timeout) => {
+                if weak
+                    .upgrade()
+                    .map(|s| s.shutdown.load(Ordering::Acquire))
+                    .unwrap_or(true)
+                {
+                    break;
+                }
+            }
+            Err(crossbeam_channel::RecvTimeoutError::Disconnected) => break,
+        }
+    }
+}
+
 /// 按应用自动切换后台监听线程：使用可唤醒等待（Condvar 超时 = 设置中的 `foregroundPollMs`），
 /// 空闲时零忙轮询；收到设置/规则变更通知或解锁请求时立即唤醒评估；退出时快速停止并 join。
 fn auto_switch_loop(weak: std::sync::Weak<AppService>) {
@@ -4144,14 +4539,22 @@ fn auto_switch_loop(weak: std::sync::Weak<AppService>) {
         if svc.shutdown.load(Ordering::Acquire) {
             break;
         }
-        let poll_ms = {
+        let (poll_ms, enabled) = {
             let st = lock_or_poison(&svc.shared_config);
-            st.config
-                .settings
-                .auto_switch
-                .foreground_poll_ms
-                .clamp(100, 2000)
+            (
+                st.config
+                    .settings
+                    .auto_switch
+                    .foreground_poll_ms
+                    .clamp(100, 2000),
+                st.config.settings.auto_switch.enabled,
+            )
         };
+        if !enabled {
+            // 自动切换关闭：跳过 OS 前台探测，明显降频等待唤醒（设置变更/解锁会 notify 立即唤醒）。
+            svc.auto_switch.wait_timeout(Duration::from_secs(1));
+            continue;
+        }
         svc.auto_switch
             .wait_timeout(Duration::from_millis(u64::from(poll_ms)));
         if svc.shutdown.load(Ordering::Acquire) {

@@ -79,7 +79,6 @@ struct SharedLog {
     logs: Vec<String>,
     queries: Vec<MacroMouseButton>,
     fatal: Option<String>,
-    cancel_default: bool,
 }
 
 struct SharedHost {
@@ -177,9 +176,6 @@ impl RuntimeHost for SharedHost {
     fn output_log(&mut self, message: &str) {
         self.state.lock().unwrap().logs.push(message.to_string());
     }
-    fn cancel_default_event(&mut self) {
-        self.state.lock().unwrap().cancel_default = true;
-    }
     fn unsupported_api(&mut self, name: &str) -> Result<(), RuntimeAbort> {
         let msg = format!("不支持的 G HUB API：{name}（MVP 白名单之外）");
         {
@@ -235,7 +231,6 @@ fn run_g102(arg: i64) -> SharedLog {
         logs: guard.logs.clone(),
         queries: guard.queries.clone(),
         fatal: guard.fatal.clone(),
-        cancel_default: guard.cancel_default,
     }
 }
 
@@ -800,7 +795,6 @@ function OnEvent(e, a)
   local t1 = GetRunningTime()
   OutputLogMessage("dt=%d fmt=%s-%d", t1 - t0, "x", 42)
   Sleep(0)
-  CancelDefaultEvent()
 end
 "#;
     let mask = Arc::new(AtomicU8::new(0));
@@ -817,7 +811,6 @@ end
         st.logs
     );
     assert_eq!(st.explicit_sleep_ms, 100);
-    assert!(st.cancel_default);
 }
 
 #[test]
@@ -881,4 +874,330 @@ end
             Action::TapKey(KeyRef::named("NUM1")),
         ]
     );
+}
+
+// ===== 阶段 0 验收修复（P0-1）：顶层 hook、pcall/xpcall 防逃逸、内存上限、不支持 API =====
+
+/// 最小可跨线程宿主：只提供可被外部线程置位的取消标志（验证顶层与事件循环可被真实取消）。
+struct CancelHost {
+    cancel: Arc<AtomicBool>,
+}
+
+impl RuntimeHost for CancelHost {
+    fn press_key(&mut self, _key: KeyRef) -> Result<(), RuntimeAbort> {
+        Ok(())
+    }
+    fn release_key(&mut self, _key: KeyRef) -> Result<(), RuntimeAbort> {
+        Ok(())
+    }
+    fn tap_key(&mut self, _key: KeyRef) -> Result<(), RuntimeAbort> {
+        Ok(())
+    }
+    fn press_mouse(&mut self, _button: MacroMouseButton) -> Result<(), RuntimeAbort> {
+        Ok(())
+    }
+    fn release_mouse(&mut self, _button: MacroMouseButton) -> Result<(), RuntimeAbort> {
+        Ok(())
+    }
+    fn tap_mouse(&mut self, _button: MacroMouseButton) -> Result<(), RuntimeAbort> {
+        Ok(())
+    }
+    fn sleep_ms(&mut self, _ms: u32) -> Result<(), RuntimeAbort> {
+        if self.is_cancelled() {
+            Err(RuntimeAbort::Cancelled)
+        } else {
+            Ok(())
+        }
+    }
+    fn is_mouse_button_pressed(&mut self, _button: MacroMouseButton) -> bool {
+        false
+    }
+    fn now_ms(&mut self) -> u64 {
+        0
+    }
+    fn output_log(&mut self, _message: &str) {}
+    fn unsupported_api(&mut self, name: &str) -> Result<(), RuntimeAbort> {
+        Err(RuntimeAbort::HostError(format!(
+            "不支持的 G HUB API：{name}（沙箱白名单之外，已停止脚本）"
+        )))
+    }
+    fn is_cancelled(&self) -> bool {
+        self.cancel.load(Ordering::SeqCst)
+    }
+    fn fatal_error(&self) -> Option<String> {
+        None
+    }
+}
+
+/// 在独立线程中执行 `f` 并在主线程等待结果；若超过 `wait_ms` 未返回则判定超时失败。
+fn run_in_thread_with_cancel<T, F>(
+    wait_ms: u64,
+    f: F,
+) -> (Result<T, RuntimeErrorKind>, Option<Duration>)
+where
+    T: Send + 'static,
+    F: FnOnce(Arc<AtomicBool>) -> Result<T, ghub_lua_runtime::RuntimeError> + Send + 'static,
+{
+    let cancel = Arc::new(AtomicBool::new(false));
+    let (tx, rx) = std::sync::mpsc::channel();
+    let cancel_thread = cancel.clone();
+    let handle = std::thread::spawn(move || {
+        let result = f(cancel_thread);
+        let _ = tx.send(result.map_err(|e| e.kind));
+    });
+    std::thread::sleep(Duration::from_millis(80));
+    let started = Instant::now();
+    cancel.store(true, Ordering::SeqCst);
+    let outcome = rx.recv_timeout(Duration::from_millis(wait_ms));
+    match outcome {
+        Ok(kind) => {
+            let elapsed = started.elapsed();
+            let _ = handle.join();
+            (kind, Some(elapsed))
+        }
+        Err(_) => (Err(RuntimeErrorKind::LuaError), None),
+    }
+}
+
+#[test]
+fn top_level_infinite_loop_is_cancelled_or_times_out_before_hook_runs() {
+    // 取消：顶层 `while true do end` 必须在置位取消后毫秒级退出（先安装 hook 再执行顶层）。
+    let (result, elapsed) = run_in_thread_with_cancel::<(), _>(1_000, |cancel| {
+        let host = CancelHost { cancel };
+        RuntimeEngine::load(
+            "while true do end\nfunction OnEvent(e, a) end",
+            RuntimeConfig::default(),
+            Box::new(host),
+        )
+        .map(|_| ())
+    });
+    assert_eq!(result, Err(RuntimeErrorKind::Cancelled));
+    let elapsed = elapsed.expect("顶层死循环必须在取消后及时退出，不得无限空转");
+    assert!(
+        elapsed < Duration::from_millis(500),
+        "取消耗时过长：{elapsed:?}"
+    );
+
+    // 超时：复用 max_event_duration_ms 作为顶层加载时限。
+    let cancel = Arc::new(AtomicBool::new(false));
+    let started = Instant::now();
+    let err = RuntimeEngine::load(
+        "while true do end\nfunction OnEvent(e, a) end",
+        RuntimeConfig {
+            max_event_duration_ms: 120,
+            ..RuntimeConfig::default()
+        },
+        Box::new(CancelHost { cancel }),
+    )
+    .err()
+    .expect("顶层死循环必须超时");
+    assert_eq!(err.kind, RuntimeErrorKind::TimeLimit, "{err:?}");
+    assert!(
+        started.elapsed() < Duration::from_millis(2_000),
+        "顶层超时耗时过长：{:?}",
+        started.elapsed()
+    );
+
+    // 顶层正常定义函数与表仍正常加载。
+    let cancel = Arc::new(AtomicBool::new(false));
+    let src = r#"
+local T = { 1, 2, 3, name = "ok" }
+local function helper(x) return x + 1 end
+function OnEvent(event, arg)
+  if helper(1) == 2 then end
+end
+"#;
+    let engine = RuntimeEngine::load(
+        src,
+        RuntimeConfig::default(),
+        Box::new(CancelHost { cancel }),
+    )
+    .expect("顶层正常脚本应正常加载");
+    assert!(engine.has_global("OnEvent"));
+}
+
+#[test]
+fn pcall_and_xpcall_cannot_swallow_cancel_time_limit_or_memory_limit() {
+    let pcall_loop = r#"
+function OnEvent(event, arg)
+  while true do
+    pcall(function() while true do end end)
+  end
+end
+"#;
+    let xpcall_loop = r#"
+function OnEvent(event, arg)
+  while true do
+    xpcall(function() while true do end end, function() return "caught" end)
+  end
+end
+"#;
+
+    // 1) pcall 死循环：取消后 <= 500ms 退出并报告 Cancelled。
+    for src in [pcall_loop, xpcall_loop] {
+        let (result, elapsed) = run_in_thread_with_cancel::<(), _>(1_000, move |cancel| {
+            let mut engine = RuntimeEngine::load(
+                src,
+                RuntimeConfig::default(),
+                Box::new(CancelHost {
+                    cancel: cancel.clone(),
+                }),
+            )
+            .map_err(|_| ghub_lua_runtime::RuntimeError {
+                kind: RuntimeErrorKind::LoadError,
+                message: "load failed".to_string(),
+            })?;
+            engine
+                .dispatch_event("MOUSE_BUTTON_PRESSED", 4)
+                .map_err(|e| ghub_lua_runtime::RuntimeError {
+                    kind: e.kind,
+                    message: e.message,
+                })
+        });
+        assert_eq!(
+            result,
+            Err(RuntimeErrorKind::Cancelled),
+            "pcall/xpcall 循环必须无法吞掉取消信号"
+        );
+        let elapsed = elapsed.expect("取消后必须及时退出");
+        assert!(
+            elapsed < Duration::from_millis(500),
+            "取消耗时：{elapsed:?}"
+        );
+
+        // 2) 超时：同样必须退出并报告 TimeLimit。
+        let cancel = Arc::new(AtomicBool::new(false));
+        let started = Instant::now();
+        let mut engine = RuntimeEngine::load(
+            src,
+            RuntimeConfig {
+                max_event_duration_ms: 150,
+                ..RuntimeConfig::default()
+            },
+            Box::new(CancelHost { cancel }),
+        )
+        .expect("load");
+        let err = engine
+            .dispatch_event("MOUSE_BUTTON_PRESSED", 4)
+            .expect_err("pcall/xpcall 循环必须超时");
+        assert_eq!(err.kind, RuntimeErrorKind::TimeLimit, "{err:?}");
+        assert!(
+            started.elapsed() < Duration::from_millis(2_000),
+            "超时退出耗时过长：{:?}",
+            started.elapsed()
+        );
+    }
+}
+
+#[test]
+fn normal_pcall_and_xpcall_semantics_are_preserved() {
+    let src = r#"
+function OnEvent(event, arg)
+  local ok1, err1 = pcall(function() error("boom", 0) end)
+  assert(ok1 == false and err1 == "boom", "pcall error mismatch")
+  local ok2, v2, v3 = pcall(function() return 1, 2 end)
+  assert(ok2 == true and v2 == 1 and v3 == 2, "pcall multi return mismatch")
+  local ok3, n1, n2 = pcall(function() return nil, 5 end)
+  assert(ok3 == true and n1 == nil and n2 == 5, "pcall nil return mismatch")
+  local ok4, h4 = xpcall(function() error("x", 0) end, function(err) return "caught:" .. tostring(err) end)
+  assert(ok4 == false and h4 == "caught:x", "xpcall handler mismatch")
+  local ok5, r5 = xpcall(function() return "ok" end, function() return "nope" end)
+  assert(ok5 == true and r5 == "ok", "xpcall success mismatch")
+  local ok6, e6 = pcall(function() error({ code = 7 }) end)
+  assert(ok6 == false and type(e6) == "table" and e6.code == 7, "pcall table error mismatch")
+  local ok7 = pcall(function() return end)
+  assert(ok7 == true, "pcall empty return mismatch")
+  OutputLogMessage("pcall-semantics-ok")
+end
+"#;
+    let mask = Arc::new(AtomicU8::new(0));
+    let cancel = Arc::new(AtomicBool::new(false));
+    let (host, state) = SharedHost::new(mask, cancel);
+    let mut engine = load_with_host(src, RuntimeConfig::default(), host).expect("load");
+    engine
+        .dispatch_event("MOUSE_BUTTON_PRESSED", 4)
+        .expect("正常 pcall/xpcall 语义必须保持");
+    let st = state.lock().unwrap();
+    assert!(
+        st.logs.iter().any(|l| l == "pcall-semantics-ok"),
+        "logs={:?}",
+        st.logs
+    );
+}
+
+#[test]
+fn memory_bomb_wrapped_in_pcall_or_xpcall_terminates_with_memory_limit() {
+    let table_bomb = r#"
+function OnEvent(event, arg)
+  while true do
+    pcall(function()
+      local t = {}
+      for i = 1, 5000000 do t[i] = i end
+    end)
+  end
+end
+"#;
+    let string_bomb_xpcall = r#"
+function OnEvent(event, arg)
+  while true do
+    xpcall(function()
+      local s = string.rep("x", 50000000)
+    end, function() return "caught" end)
+  end
+end
+"#;
+    for src in [table_bomb, string_bomb_xpcall] {
+        let mask = Arc::new(AtomicU8::new(0));
+        let cancel = Arc::new(AtomicBool::new(false));
+        let (host, state) = SharedHost::new(mask, cancel);
+        let mut engine = load_with_host(
+            src,
+            RuntimeConfig {
+                memory_limit_bytes: 4 * 1024 * 1024,
+                max_event_duration_ms: 3_000,
+                ..RuntimeConfig::default()
+            },
+            host,
+        )
+        .expect("load");
+        let started = Instant::now();
+        let err = engine
+            .dispatch_event("MOUSE_BUTTON_PRESSED", 4)
+            .expect_err("内存炸弹被 pcall/xpcall 包裹时也必须终止会话");
+        assert_eq!(err.kind, RuntimeErrorKind::MemoryLimit, "{err:?}");
+        assert!(
+            started.elapsed() < Duration::from_millis(2_500),
+            "内存炸弹应因内存上限而非超时终止：{:?}",
+            started.elapsed()
+        );
+        assert!(state.lock().unwrap().fatal.is_none());
+    }
+}
+
+#[test]
+fn unsupported_api_cannot_be_swallowed_by_pcall_and_lists_are_single_source() {
+    let src = r#"
+function OnEvent(event, arg)
+  while true do
+    pcall(function() CancelDefaultEvent() end)
+  end
+end
+"#;
+    let mask = Arc::new(AtomicU8::new(0));
+    let cancel = Arc::new(AtomicBool::new(false));
+    let (host, state) = SharedHost::new(mask, cancel);
+    let mut engine = load_with_host(src, RuntimeConfig::default(), host).expect("load");
+    let err = engine
+        .dispatch_event("MOUSE_BUTTON_PRESSED", 4)
+        .expect_err("CancelDefaultEvent 在运行时沙箱中必须按不支持 API 报错");
+    assert_eq!(err.kind, RuntimeErrorKind::LuaError, "{err:?}");
+    assert!(err.message.contains("CancelDefaultEvent"), "{err:?}");
+    assert!(state.lock().unwrap().fatal.is_some());
+
+    let mentions = scan_unsupported_api_mentions(
+        "EnablePrimaryMouseButtonEvents(true) CancelDefaultEvent() PlayMacro('x')",
+    );
+    assert!(mentions.contains(&"EnablePrimaryMouseButtonEvents"));
+    assert!(mentions.contains(&"CancelDefaultEvent"));
+    assert!(mentions.contains(&"PlayMacro"));
 }

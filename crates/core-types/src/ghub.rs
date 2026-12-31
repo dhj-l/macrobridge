@@ -14,6 +14,36 @@ pub const GHUB_DEFAULT_ACTION_MAP: [MacroMouseButton; 5] = [
     MacroMouseButton::X2,
 ];
 
+/// G HUB 沙箱运行时白名单之外、已知但 MVP 不支持的 API 名称（**单一事实源**）：
+/// `ghub-lua-runtime` 据此安装显式报错桩，`source-ghub-lua` 据此在导入时给出提示，两处不再各自维护。
+///
+/// 说明：`CancelDefaultEvent` 在真实 G HUB 中用于取消触发键的默认行为，但钩子必须在按键到达系统前
+/// 决定是否吞键，而运行时脚本在专用线程异步执行、无法回改已经放行的物理按键；为避免“看起来支持但没效果”，
+/// 运行时模式将其按不支持 API 明确报错（静态 Lua 编译器仍按 `blockOriginal` 建议支持该 API）。
+pub const GHUB_RUNTIME_UNSUPPORTED_APIS: &[&str] = &[
+    "PlayMacro",
+    "PressMacro",
+    "ReleaseMacro",
+    "AbortMacro",
+    "SetBacklightColor",
+    "OutputLCDMessage",
+    "SetMouseDPITable",
+    "SetMouseDPITableIndex",
+    "MoveMouseRelative",
+    "MoveMouseTo",
+    "MoveMouseToVirtual",
+    "MoveMouseWheel",
+    "GetDate",
+    "GetMousePosition",
+    "GetMKeyState",
+    "SetMKeyState",
+    "IsModifierPressed",
+    "IsKeyLockOn",
+    "ClearLog",
+    "EnablePrimaryMouseButtonEvents",
+    "CancelDefaultEvent",
+];
+
 /// 事件回调 `arg` 编号 -> 物理触发鼠标键。
 /// G HUB 事件顺序：1 Left, 2 Right, 3 Middle, 4 X1, 5 X2（与动作参数顺序不同！）。
 pub fn map_ghub_event_arg_to_trigger_mouse(arg: i64) -> Result<PhysicalMouseButton, Diagnostic> {
@@ -127,5 +157,18 @@ mod tests {
             MacroMouseButton::X2
         );
         assert!(map_ghub_action_button_with_map(1, Some(&override_map[..3])).is_err());
+    }
+
+    #[test]
+    fn runtime_unsupported_api_list_is_unique_and_complete() {
+        let mut seen = std::collections::HashSet::new();
+        for name in GHUB_RUNTIME_UNSUPPORTED_APIS {
+            assert!(seen.insert(*name), "不支持 API 名单存在重复项：{name}");
+            assert!(!name.is_empty());
+        }
+        // 两处曾偏差的条目必须都在单一事实源内。
+        assert!(GHUB_RUNTIME_UNSUPPORTED_APIS.contains(&"EnablePrimaryMouseButtonEvents"));
+        assert!(GHUB_RUNTIME_UNSUPPORTED_APIS.contains(&"CancelDefaultEvent"));
+        assert!(GHUB_RUNTIME_UNSUPPORTED_APIS.contains(&"PlayMacro"));
     }
 }

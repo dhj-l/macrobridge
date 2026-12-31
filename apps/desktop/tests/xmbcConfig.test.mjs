@@ -22,9 +22,11 @@ test("Mock XMBC 配置预览包含方案/绑定/不支持报告与安全提示",
   assert.equal(app.bindings[0].macroName, "冰神");
   assert.equal(app.bindings[0].trigger, "X1");
   assert.equal(app.bindings[0].disabledInXmbc, true);
+  assert.equal(app.bindings[0].defaultSelected, false);
   assert.ok(app.bindings[0].diagnostics.some((d) => d.code === "XMBC_BUTTON_DISABLED"));
   assert.equal(preview.profiles[2].bindings[0].macroName, "火神 (2)");
   assert.ok(preview.unsupported.some((u) => u.category === "tiltWheel"));
+  assert.ok(!preview.unsupported.some((u) => u.category === "mts"), "空 mts 占位不再计入不支持报告");
   assert.ok(preview.diagnostics.some((d) => d.code === "XMBC_IMPORT_SAFETY"));
   await assert.rejects(
     t.invoke("preview_xmbc_config_file", { path: "  " }),
@@ -36,16 +38,28 @@ test("Mock XMBC 配置提交一次性 token、追加新批次与名称去重", a
   const t = createMockTransport();
   const before = await t.invoke("list_profiles", {});
   const preview = await t.invoke("preview_xmbc_config_file", { path: "C:\\Mock\\XMBCSettings.xml" });
+  // 真实样本 3 条绑定均为 active=false：默认（不传 selections）不勾选任何绑定并明确报错
+  await assert.rejects(
+    t.invoke("commit_xmbc_config_import", {
+      previewToken: preview.previewToken,
+      selections: undefined,
+    }),
+    (err) => err?.code === "CONFIG_SCHEMA_INVALID" && err.message.includes("默认不勾选"),
+  );
+  const previewAll = await t.invoke("preview_xmbc_config_file", { path: "C:\\Mock\\XMBCSettings.xml" });
+  const allKeys = previewAll.profiles.flatMap((p) => p.bindings.map((b) => b.key));
+  assert.equal(allKeys.length, 3);
   const result = await t.invoke("commit_xmbc_config_import", {
-    previewToken: preview.previewToken,
-    selections: undefined,
+    previewToken: previewAll.previewToken,
+    selections: allKeys,
   });
-  assert.equal(result.importedProfileIds.length, 3);
+  // 显式勾选 3 条绑定：导入 2 个有内容的方案（空占位默认方案仅在默认导入时保留）
+  assert.equal(result.importedProfileIds.length, 2);
   assert.equal(result.importedMacroIds.length, 3);
   assert.equal(result.importedBindingCount, 3);
   assert.deepEqual(result.skippedBindings, []);
   const profiles = await t.invoke("list_profiles", {});
-  assert.equal(profiles.profiles.length, before.profiles.length + 3);
+  assert.equal(profiles.profiles.length, before.profiles.length + 2);
   assert.equal(profiles.activeProfileId, before.activeProfileId, "导入不得自动切换方案");
   const app = profiles.profiles.find((p) => p.name === "原神（XMBC）");
   assert.ok(app);

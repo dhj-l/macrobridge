@@ -1,4 +1,4 @@
-//! Tauri 2 桌面壳入口：注册 42 个冻结 command + 阶段 2 增补 `set_key_flash_enabled`、`set_mouse_identification_mode`、事件转发（含 `engine://key-flash`）、系统托盘、非抢焦点提示、单实例与 UAC 交接。
+//! Tauri 2 桌面壳入口：注册全部 56 个 command（42 个阶段 0 冻结命令 + 阶段 2～4 增补的按键识别/按键高亮、录制器、XMBC 配置导入、自动切换与临时层命令）、事件转发（含 `engine://key-flash`）、系统托盘、非抢焦点提示、单实例与 UAC 交接。
 
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;

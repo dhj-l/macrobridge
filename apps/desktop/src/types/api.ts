@@ -178,6 +178,10 @@ export type SuggestedFixKind =
    */
   | "ignore_peripheral_effects";
 export type LogLevel = "error" | "warning" | "info" | "debug";
+/**
+ * 录制器阶段（阶段 3 验收修复：开始前 3 秒倒计时可取消，倒计时期间不录制任何事件）。
+ */
+export type RecordingPhaseDto = "idle" | "countingDown" | "recording" | "stopped";
 export type KeyboardMode = "virtualKey" | "scanCode";
 export type PrecisionMode = "balanced" | "extreme";
 export type TaskRunState = "running" | "stopping";
@@ -774,6 +778,10 @@ export interface LogEntryDto {
  */
 export interface RecordingStateDto {
   actionCount: number;
+  /**
+   * 倒计时剩余毫秒数（仅 countingDown 阶段非 0）。
+   */
+  countdownRemainingMs: number;
   elapsedMs: number;
   hasRecording: boolean;
   ignoredBreakdown: {
@@ -785,7 +793,18 @@ export interface RecordingStateDto {
   maxActions: number;
   maxDurationMs: number;
   mergeGapMs: number;
+  /**
+   * 当前阶段（idle / countingDown / recording / stopped）。
+   */
+  phase: RecordingPhaseDto;
+  /**
+   * 兼容字段：等价于 `phase == "recording"`。
+   */
   recording: boolean;
+  /**
+   * 全局停止录制热键展示文本（默认 `Ctrl+Alt+Shift+F11`）。
+   */
+  stopHotkey: string;
   truncated: boolean;
   warnings: string[];
 }
@@ -1013,10 +1032,14 @@ export interface XmbcPreviewBindingDto {
   actionCode: number;
   blockOriginal: boolean;
   button: string;
+  /**
+   * 预览弹窗的默认勾选状态：`importable && !disabled_in_xmbc`。
+   */
+  defaultSelected?: boolean;
   desc: string;
   diagnostics: Diagnostic[];
   /**
-   * XMBC 中该按钮 `active="false"`（已禁用）：仍解析展示，默认/勾选由用户确认。
+   * XMBC 中该按钮 `active="false"`（已禁用）：仍解析展示，但默认不勾选，用户可手动勾选导入。
    */
   disabledInXmbc?: boolean;
   importable: boolean;

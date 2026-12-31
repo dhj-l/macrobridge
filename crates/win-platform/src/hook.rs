@@ -69,9 +69,11 @@ pub struct HookSenderSet {
     pub normal_tx: Sender<HookEvent>,
     pub release_tx: Sender<HookEvent>,
     pub self_test_tx: Sender<HookEvent>,
-    /// 阶段 3 新增：按键录制器专用事件副本通道（在钩子回调源头按真实顺序投递，不受
-    /// Release 优先分流/桥接线程并发影响；`None` 表示未启用录制）。
+    /// 阶段 3 新增：按键录制器专用有界事件副本通道（容量 4096，仅在录制激活时投递；
+    /// 满时由 `record_overflow` 计数丢弃，绝不阻塞钩子回调）。
     pub record_tx: Option<Sender<HookEvent>>,
+    /// 录制通道满导致的丢弃事件计数（宿主据此写入录制 Warning）。
+    pub record_overflow: Arc<AtomicU64>,
 }
 
 impl HookSenderSet {
@@ -85,12 +87,18 @@ impl HookSenderSet {
             release_tx,
             self_test_tx,
             record_tx: None,
+            record_overflow: Arc::new(AtomicU64::new(0)),
         }
     }
 
     pub fn with_recorder(mut self, record_tx: Sender<HookEvent>) -> Self {
         self.record_tx = Some(record_tx);
         self
+    }
+
+    /// 当前累计的录制通道溢出丢弃计数。
+    pub fn record_overflow_count(&self) -> u64 {
+        self.record_overflow.load(Ordering::Relaxed)
     }
 }
 
@@ -207,6 +215,35 @@ pub fn evaluate_mouse_event(
     ident_enabled: bool,
     ident_foreground_allowed: bool,
 ) -> HookEvaluation {
+    evaluate_mouse_event_ex(
+        state,
+        routing,
+        message,
+        mouse_data,
+        extra_info,
+        is_injected_flag,
+        timestamp_micros,
+        ident_enabled,
+        ident_foreground_allowed,
+        false,
+    )
+}
+
+/// 与 `evaluate_mouse_event` 相同，额外带 `recording_active` 录制门控：
+/// 录制进行中不吞原键、不进入识别模式、不更新吞键/层状态（系统与目标应用照常收到按键）。
+#[allow(clippy::too_many_arguments)]
+pub fn evaluate_mouse_event_ex(
+    state: &mut SuppressionState,
+    routing: &RuntimeRoutingTable,
+    message: u32,
+    mouse_data: u32,
+    extra_info: usize,
+    is_injected_flag: bool,
+    timestamp_micros: u64,
+    ident_enabled: bool,
+    ident_foreground_allowed: bool,
+    recording_active: bool,
+) -> HookEvaluation {
     match classify_mouse_message(message, mouse_data) {
         MouseHookInput::Ignore => HookEvaluation {
             event: None,
@@ -229,10 +266,29 @@ pub fn evaluate_mouse_event(
                     ident_consumed: false,
                 };
             }
+            if recording_active {
+                // 录制门控：不吞原键、不进入识别/层状态机；事件副本由投递层送往录制通道。
+                state.clear_ident_suppression();
+                return HookEvaluation {
+                    event: Some(HookEvent::mouse_button(
+                        button,
+                        is_down,
+                        is_injected_flag,
+                        false,
+                        timestamp_micros,
+                    )),
+                    should_swallow: false,
+                    ident_consumed: false,
+                };
+            }
             let ident_active = ident_enabled && ident_foreground_allowed;
             if !ident_active {
                 // 前台门控丢失或识别关闭：清掉之前残留的识别吞键位，避免半配对或后续物理 Up 被误吞。
                 state.clear_ident_suppression();
+            } else {
+                // 识别模式期间强制清空钩子层触发键状态：识别消费分支不会把层触发键 Up 交给 on_mouse_button，
+                // 若不清空会残留“无层触发键按住但钩子以为在层内”的状态（引擎侧已在 Up 时清层）。
+                state.clear_layer_trigger();
             }
             if ident_active && button != PhysicalMouseButton::Left {
                 // 按键识别模式：右键/中键/X1/X2 只高亮、屏蔽系统默认行为；Down 不投引擎、Up 只走 release 清理。
@@ -291,6 +347,33 @@ pub fn evaluate_keyboard_event(
     extra_info: usize,
     timestamp_micros: u64,
 ) -> HookEvaluation {
+    evaluate_keyboard_event_ex(
+        state,
+        routing,
+        message,
+        vk,
+        scan_code,
+        kb_flags,
+        extra_info,
+        timestamp_micros,
+        false,
+    )
+}
+
+/// 与 `evaluate_keyboard_event` 相同，额外带 `recording_active` 录制门控：
+/// 录制进行中不吞原键、不写入吞键掩码，仅继续跟踪物理修饰键状态。
+#[allow(clippy::too_many_arguments)]
+pub fn evaluate_keyboard_event_ex(
+    state: &mut SuppressionState,
+    routing: &RuntimeRoutingTable,
+    message: u32,
+    vk: u16,
+    scan_code: u16,
+    kb_flags: u32,
+    extra_info: usize,
+    timestamp_micros: u64,
+    recording_active: bool,
+) -> HookEvaluation {
     let Some(is_down) = keyboard_message_is_down(message) else {
         return HookEvaluation {
             event: None,
@@ -312,6 +395,24 @@ pub fn evaluate_keyboard_event(
                 extended,
                 true,
                 true,
+                timestamp_micros,
+            )),
+            should_swallow: false,
+            ident_consumed: false,
+        };
+    }
+
+    if recording_active {
+        // 录制门控：只跟踪修饰键物理状态（录制结束后热键匹配仍准确），不吞任何按键。
+        state.track_modifier_only(vk, is_down);
+        return HookEvaluation {
+            event: Some(HookEvent::keyboard(
+                vk,
+                scan_code,
+                is_down,
+                extended,
+                is_injected_flag,
+                false,
                 timestamp_micros,
             )),
             should_swallow: false,
@@ -354,8 +455,36 @@ pub fn deliver_hook_event_ex(
     self_test_enabled: bool,
     ident_consumed: bool,
 ) {
-    if let Some(tx) = &senders.record_tx {
-        let _ = tx.try_send(event);
+    deliver_hook_event_full(event, senders, self_test_enabled, ident_consumed, false);
+}
+
+/// 完整投递策略（含录制门控）：
+/// - `recording_active=true`：事件副本 `try_send` 到有界录制通道（满则累加 `record_overflow` 计数丢弃）；
+///   绝不投递会触发宏的 `normal_tx`（Down 被拦截），物理 Release 仍投 `release_tx` 供引擎清理状态/取消 holdRepeat；
+///   自有注入事件仍只进 `normal_tx` 计数；
+/// - `recording_active=false`：行为与原 `deliver_hook_event_ex` 完全一致（不再向录制通道投递，空闲零唤醒）。
+pub fn deliver_hook_event_full(
+    event: HookEvent,
+    senders: &HookSenderSet,
+    self_test_enabled: bool,
+    ident_consumed: bool,
+    recording_active: bool,
+) {
+    if recording_active {
+        if let Some(tx) = &senders.record_tx {
+            if tx.try_send(event).is_err() {
+                senders.record_overflow.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+        if event.is_self_injected() {
+            let _ = senders.normal_tx.try_send(event);
+            return;
+        }
+        // 录制中：Down 不投 normal（不触发任何宏），Release 仍走 release 队列让引擎清理物理状态/取消 holdRepeat。
+        if event.is_release() && senders.release_tx.try_send(event).is_err() {
+            let _ = senders.normal_tx.try_send(event);
+        }
+        return;
     }
     if event.is_self_injected() {
         let _ = senders.normal_tx.try_send(event);
@@ -398,6 +527,8 @@ struct HookShared {
     clock: QpcClock,
     self_test_enabled: AtomicBool,
     mouse_identification_enabled: AtomicBool,
+    /// 录制门控：录制进行中不吞原键、不投递会触发宏的 normal 路由，只把事件副本送往录制通道。
+    recording_active: AtomicBool,
     ident_foreground_gate: IdentForegroundGate,
     alive: AtomicBool,
     stop_requested: AtomicBool,
@@ -446,7 +577,8 @@ extern "system" fn mouse_ll_hook_proc(code: i32, w_param: WPARAM, l_param: LPARA
             let raw = win32::hooks::read_mouse_raw(l_param)?;
             let start_us = ctx.shared.clock.now_micros();
             let routing = ctx.shared.routing.load_full();
-            let eval = evaluate_mouse_event(
+            let recording = ctx.shared.recording_active.load(Ordering::Relaxed);
+            let eval = evaluate_mouse_event_ex(
                 &mut ctx.suppression,
                 routing.as_ref(),
                 w_param.0 as u32,
@@ -458,13 +590,15 @@ extern "system" fn mouse_ll_hook_proc(code: i32, w_param: WPARAM, l_param: LPARA
                     .mouse_identification_enabled
                     .load(Ordering::Relaxed),
                 ctx.shared.ident_foreground_gate.is_allowed(),
+                recording,
             );
             if let Some(ev) = eval.event {
-                deliver_hook_event_ex(
+                deliver_hook_event_full(
                     ev,
                     &ctx.shared.senders,
                     ctx.shared.self_test_enabled.load(Ordering::Relaxed),
                     eval.ident_consumed,
+                    recording,
                 );
             }
             let end_us = ctx.shared.clock.now_micros();
@@ -499,7 +633,8 @@ extern "system" fn keyboard_ll_hook_proc(code: i32, w_param: WPARAM, l_param: LP
             let raw = win32::hooks::read_keyboard_raw(l_param)?;
             let start_us = ctx.shared.clock.now_micros();
             let routing = ctx.shared.routing.load_full();
-            let eval = evaluate_keyboard_event(
+            let recording = ctx.shared.recording_active.load(Ordering::Relaxed);
+            let eval = evaluate_keyboard_event_ex(
                 &mut ctx.suppression,
                 routing.as_ref(),
                 w_param.0 as u32,
@@ -508,12 +643,15 @@ extern "system" fn keyboard_ll_hook_proc(code: i32, w_param: WPARAM, l_param: LP
                 raw.flags,
                 raw.extra_info,
                 start_us,
+                recording,
             );
             if let Some(ev) = eval.event {
-                deliver_hook_event(
+                deliver_hook_event_full(
                     ev,
                     &ctx.shared.senders,
                     ctx.shared.self_test_enabled.load(Ordering::Relaxed),
+                    eval.ident_consumed,
+                    recording,
                 );
             }
             let end_us = ctx.shared.clock.now_micros();
@@ -626,6 +764,7 @@ impl HookHandle {
             clock: QpcClock::new(),
             self_test_enabled: AtomicBool::new(false),
             mouse_identification_enabled: AtomicBool::new(false),
+            recording_active: AtomicBool::new(false),
             ident_foreground_gate,
             alive: AtomicBool::new(false),
             stop_requested: AtomicBool::new(false),
@@ -783,6 +922,17 @@ impl HookHandle {
         self.shared
             .mouse_identification_enabled
             .load(Ordering::Relaxed)
+    }
+
+    /// 开启/关闭录制门控：录制进行中不吞原键、不触发任何宏，只把事件副本送往有界录制通道。
+    pub fn set_recording_active(&self, enabled: bool) {
+        self.shared
+            .recording_active
+            .store(enabled, Ordering::Relaxed);
+    }
+
+    pub fn is_recording_active(&self) -> bool {
+        self.shared.recording_active.load(Ordering::Relaxed)
     }
 
     pub fn is_alive(&self) -> bool {
@@ -1740,6 +1890,165 @@ mod tests {
         assert!(std::mem::size_of::<HookEvent>() <= 32);
         #[cfg(target_pointer_width = "64")]
         assert_eq!(std::mem::size_of::<HookEvent>(), 24);
+    }
+
+    #[test]
+    fn ident_mode_clears_stale_layer_trigger_when_layer_hold_up_is_consumed() {
+        use core_types::RuntimeLayerRoute;
+        use std::collections::HashMap;
+        let mut state = SuppressionState::new();
+        let mut routing = base_routing(true);
+        routing.layers.push(RuntimeLayerRoute {
+            layer_id: "layer-1".to_string(),
+            layer_name: "Fn 层".to_string(),
+            hold_button: PhysicalMouseButton::X1,
+            mouse_routes: [None, None, None, None, None],
+            keyboard_routes: HashMap::new(),
+        });
+        // 正常按住层触发键：进入层状态
+        let down = evaluate_mouse_event(
+            &mut state,
+            &routing,
+            WM_XBUTTONDOWN,
+            u32::from(XBUTTON1) << 16,
+            0,
+            false,
+            10,
+            false,
+            false,
+        );
+        assert!(down.should_swallow);
+        assert_eq!(state.active_layer_trigger(), Some(PhysicalMouseButton::X1));
+
+        // 此时开启按键识别模式：层触发键 Up 被识别分支消费，钩子层状态必须清空不残留
+        let up = evaluate_mouse_event(
+            &mut state,
+            &routing,
+            WM_XBUTTONUP,
+            u32::from(XBUTTON1) << 16,
+            0,
+            false,
+            20,
+            true,
+            true,
+        );
+        assert!(up.ident_consumed);
+        assert_eq!(
+            state.active_layer_trigger(),
+            None,
+            "识别消费分支吞掉层触发键 Up 后不得残留 active_layer_trigger"
+        );
+        // 关闭识别后再次正常按住层触发键仍能正确激活
+        let down2 = evaluate_mouse_event(
+            &mut state,
+            &routing,
+            WM_XBUTTONDOWN,
+            u32::from(XBUTTON1) << 16,
+            0,
+            false,
+            30,
+            false,
+            false,
+        );
+        assert!(down2.should_swallow);
+        assert_eq!(state.active_layer_trigger(), Some(PhysicalMouseButton::X1));
+    }
+
+    #[test]
+    fn recording_gate_never_swallows_or_triggers_macros_and_uses_bounded_record_channel() {
+        let mut state = SuppressionState::new();
+        let mut routing = base_routing(true);
+        routing.mouse_routes[PhysicalMouseButton::X1.index()] = Some(make_route(
+            TriggerSpec::mouse(PhysicalMouseButton::X1),
+            true,
+        ));
+        routing.keyboard_routes.insert(
+            HotkeyLookupKey {
+                vk: 0x77,
+                ctrl: true,
+                alt: false,
+                shift: false,
+                win: false,
+            },
+            make_route(
+                TriggerSpec::KeyboardHotkey {
+                    ctrl: true,
+                    alt: false,
+                    shift: false,
+                    win: false,
+                    key: KeyRef::named("F8"),
+                },
+                true,
+            ),
+        );
+        // 录制门控：鼠标绑定 blockOriginal=true 也不吞、不置掩码、不进入识别路径
+        let down = evaluate_mouse_event_ex(
+            &mut state,
+            &routing,
+            WM_XBUTTONDOWN,
+            u32::from(XBUTTON1) << 16,
+            0,
+            false,
+            10,
+            true,
+            true,
+            true,
+        );
+        assert!(!down.should_swallow && !down.ident_consumed);
+        assert_eq!(state.suppressed_mouse_mask(), 0);
+        assert_eq!(state.ident_suppressed_mouse_mask(), 0);
+        let up = evaluate_mouse_event_ex(
+            &mut state,
+            &routing,
+            WM_XBUTTONUP,
+            u32::from(XBUTTON1) << 16,
+            0,
+            false,
+            20,
+            true,
+            true,
+            true,
+        );
+        assert!(!up.should_swallow && !up.ident_consumed);
+
+        // 键盘录制门控：Ctrl+F8 不吞、不写吞键掩码，但修饰键状态仍被跟踪
+        let ctrl = evaluate_keyboard_event_ex(
+            &mut state, &routing, WM_KEYDOWN, 0xA2, 0x1D, 0, 0, 30, true,
+        );
+        assert!(!ctrl.should_swallow);
+        assert!(state.modifier_snapshot().ctrl);
+        let f8 = evaluate_keyboard_event_ex(
+            &mut state, &routing, WM_KEYDOWN, 0x77, 0x42, 0, 0, 40, true,
+        );
+        assert!(!f8.should_swallow);
+        assert_eq!(state.swallowed_keyboard_count(), 0);
+
+        // 投递：录制中 Down 只进 record_tx（绝不进 normal_tx）；Release 同时进 record_tx 与 release_tx
+        let (ntx, nrx) = bounded(8);
+        let (rtx, rrx) = bounded(8);
+        let (stx, _srx) = bounded(8);
+        let (rec_tx, rec_rx) = bounded::<HookEvent>(1);
+        let senders = HookSenderSet::new(ntx, rtx, stx).with_recorder(rec_tx);
+        deliver_hook_event_full(down.event.unwrap(), &senders, true, false, true);
+        assert!(nrx.try_recv().is_err(), "录制中 Down 不得触发宏");
+        assert!(rrx.try_recv().is_err());
+        assert_eq!(rec_rx.try_recv().unwrap().kind, HookEventKind::MouseDown);
+
+        deliver_hook_event_full(up.event.unwrap(), &senders, true, false, true);
+        assert!(nrx.try_recv().is_err());
+        assert_eq!(rrx.try_recv().unwrap().kind, HookEventKind::MouseUp);
+        assert_eq!(rec_rx.try_recv().unwrap().kind, HookEventKind::MouseUp);
+
+        // 有界录制通道满：try_send 失败不阻塞，累加溢出计数
+        deliver_hook_event_full(down.event.unwrap(), &senders, true, false, true);
+        deliver_hook_event_full(down.event.unwrap(), &senders, true, false, true);
+        assert_eq!(senders.record_overflow_count(), 1);
+        assert_eq!(rec_rx.try_recv().unwrap().kind, HookEventKind::MouseDown);
+
+        // 未录制（recording_active=false）时不向录制通道投递（空闲零唤醒）
+        deliver_hook_event_full(down.event.unwrap(), &senders, false, false, false);
+        assert!(rec_rx.try_recv().is_err());
+        assert!(nrx.try_recv().is_ok(), "非录制时恢复正常 normal 路由");
     }
 
     #[test]

@@ -1,0 +1,83 @@
+{
+  "engine/compile_program_500_nodes": {
+    "mean_ns": 68041.08400670013,
+    "mean_lower_ns": 67419.65221509838,
+    "mean_upper_ns": 68864.08370858,
+    "median_ns": 67509.83838383839,
+    "mean_formatted": "68.041 µs",
+    "ci_formatted": "67.420 µs – 68.864 µs",
+    "median_formatted": "67.510 µs"
+  },
+  "engine/run_onpress_500_node_macro": {
+    "mean_ns": 79630.68681616175,
+    "mean_lower_ns": 79214.19546935653,
+    "mean_upper_ns": 80066.1801974359,
+    "median_ns": 79297.39962746436,
+    "mean_formatted": "79.631 µs",
+    "ci_formatted": "79.214 µs – 80.066 µs",
+    "median_formatted": "79.297 µs"
+  },
+  "profile_store/load_from_dir_1000_macros_100_profiles": {
+    "mean_ns": 35288869.5209101,
+    "mean_lower_ns": 35020455.40930984,
+    "mean_upper_ns": 35575292.36839176,
+    "median_ns": 35207902.23214286,
+    "mean_formatted": "35.289 ms",
+    "ci_formatted": "35.020 ms – 35.575 ms",
+    "median_formatted": "35.208 ms"
+  },
+  "profile_store/save_to_dir_1000_macros_100_profiles": {
+    "mean_ns": 80047521.66666669,
+    "mean_lower_ns": 79102469.91666666,
+    "mean_upper_ns": 81039884.66666669,
+    "median_ns": 80032816.66666667,
+    "mean_formatted": "80.048 ms",
+    "ci_formatted": "79.102 ms – 81.040 ms",
+    "median_formatted": "80.033 ms"
+  },
+  "profile_store/save_to_dir_default_config": {
+    "mean_ns": 2748395.5636515217,
+    "mean_lower_ns": 2712962.0524775945,
+    "mean_upper_ns": 2785461.050330181,
+    "median_ns": 2733994.708994709,
+    "mean_formatted": "2.748 ms",
+    "ci_formatted": "2.713 ms – 2.785 ms",
+    "median_formatted": "2.734 ms"
+  },
+  "profile_store/serialize_pretty_1000_macros_100_profiles": {
+    "mean_ns": 6530339.143127271,
+    "mean_lower_ns": 6491084.380409347,
+    "mean_upper_ns": 6576948.453348767,
+    "median_ns": 6515409.251644736,
+    "mean_formatted": "6.530 ms",
+    "ci_formatted": "6.491 ms – 6.577 ms",
+    "median_formatted": "6.515 ms"
+  },
+  "profile_store/validate_1000_macros_100_profiles": {
+    "mean_ns": 2138548.802563981,
+    "mean_lower_ns": 2121289.472323163,
+    "mean_upper_ns": 2156868.9315132564,
+    "median_ns": 2131607.1820175443,
+    "mean_formatted": "2.139 ms",
+    "ci_formatted": "2.121 ms – 2.157 ms",
+    "median_formatted": "2.132 ms"
+  },
+  "source_ghub_lua/parse_compile_100kb": {
+    "mean_ns": 12982381.821725972,
+    "mean_lower_ns": 12846098.283319626,
+    "mean_upper_ns": 13123389.091479309,
+    "median_ns": 12941785.576923076,
+    "mean_formatted": "12.982 ms",
+    "ci_formatted": "12.846 ms – 13.123 ms",
+    "median_formatted": "12.942 ms"
+  },
+  "source_xmbc/parse_compile_100kb": {
+    "mean_ns": 11690708.664586812,
+    "mean_lower_ns": 10485288.852116212,
+    "mean_upper_ns": 13910313.824968433,
+    "median_ns": 10730735.681818182,
+    "mean_formatted": "11.691 ms",
+    "ci_formatted": "10.485 ms – 13.910 ms",
+    "median_formatted": "10.731 ms"
+  }
+}

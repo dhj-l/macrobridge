@@ -3670,10 +3670,26 @@
       },
       "type": "object"
     },
+    "RecordingPhaseDto": {
+      "description": "录制器阶段（阶段 3 验收修复：开始前 3 秒倒计时可取消，倒计时期间不录制任何事件）。",
+      "enum": [
+        "idle",
+        "countingDown",
+        "recording",
+        "stopped"
+      ],
+      "type": "string"
+    },
     "RecordingStateDto": {
       "description": "录制器实时状态（`get_recording_state`）。",
       "properties": {
         "actionCount": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "countdownRemainingMs": {
+          "description": "倒计时剩余毫秒数（仅 countingDown 阶段非 0）。",
           "format": "uint32",
           "minimum": 0,
           "type": "integer"
@@ -3726,8 +3742,21 @@
           "minimum": 0,
           "type": "integer"
         },
+        "phase": {
+          "allOf": [
+            {
+              "$ref": "#/definitions/RecordingPhaseDto"
+            }
+          ],
+          "description": "当前阶段（idle / countingDown / recording / stopped）。"
+        },
         "recording": {
+          "description": "兼容字段：等价于 `phase == \"recording\"`。",
           "type": "boolean"
+        },
+        "stopHotkey": {
+          "description": "全局停止录制热键展示文本（默认 `Ctrl+Alt+Shift+F11`）。",
+          "type": "string"
         },
         "truncated": {
           "type": "boolean"
@@ -3740,7 +3769,10 @@
         }
       },
       "required": [
+        "phase",
         "recording",
+        "countdownRemainingMs",
+        "stopHotkey",
         "hasRecording",
         "elapsedMs",
         "actionCount",
@@ -4780,6 +4812,11 @@
         "button": {
           "type": "string"
         },
+        "defaultSelected": {
+          "default": false,
+          "description": "预览弹窗的默认勾选状态：`importable && !disabled_in_xmbc`。",
+          "type": "boolean"
+        },
         "desc": {
           "type": "string"
         },
@@ -4791,7 +4828,7 @@
         },
         "disabledInXmbc": {
           "default": false,
-          "description": "XMBC 中该按钮 `active=\"false\"`（已禁用）：仍解析展示，默认/勾选由用户确认。",
+          "description": "XMBC 中该按钮 `active=\"false\"`（已禁用）：仍解析展示，但默认不勾选，用户可手动勾选导入。",
           "type": "boolean"
         },
         "importable": {

@@ -9,9 +9,12 @@
 //! - `<Default>` 与 `<Applications>` 的模拟按键（`keys` 非空）按 `<Layers Number>` 扫描层 0..N-1，
 //!   每个有内容的层拆成独立方案；应用方案自动写入阶段 1 的 `process_names` 规则；
 //! - 按钮 `Left/Right/Middle/XLeft/XRight` → 触发器左/右/中/X1/X2，默认 `onPress`；`blockmouse="true"` → `blockOriginal=true`；
-//! - `TiltLeft/TiltRight/WheelUp/WheelDown`、无 keys 的原生动作码（`action != 40`）、`mts` 增强元素全部进入兼容报告；
-//! - `active="false"` 按钮：真实样本中唯一非空 keys 均为 `active="false"`，为避免静默丢失用户数据，
-//!   仍解析编译为可导入绑定并附 Info 诊断 `XMBC_BUTTON_DISABLED`，由用户确认是否勾选导入。
+//! - `TiltLeft/TiltRight/WheelUp/WheelDown`、无 keys 的原生动作码（`action != 40`）、非空 `mts` 增强元素进入兼容报告；
+//!   空的 `<mts keys="" action="0" .../>` 占位不计入 unsupported，只在诊断中汇总忽略条数；
+//! - `<Application>` 上除 `Name`/`Description`/`Enabled` 外的全部属性（如 `MatchType`/`SwapButtons`/`InvertScrolling` 等）
+//!   系统化列入 `XMBC_SETTING_UNMAPPED` 报告，绝不静默丢失；
+//! - `active="false"` 按钮：保留解析与展示（不丢数据），但**默认不勾选**（`defaultSelected=false`）并附 Info 诊断
+//!   `XMBC_BUTTON_DISABLED`，用户可手动勾选后导入。
 
 use std::collections::HashMap;
 
@@ -44,13 +47,8 @@ const BASE_BUTTONS: [&str; 9] = [
 
 const TILT_WHEEL_BUTTONS: [&str; 4] = ["TiltLeft", "TiltRight", "WheelUp", "WheelDown"];
 
-const UNMAPPED_APP_SETTINGS: [&str; 5] = [
-    "MatchType",
-    "WindowArea",
-    "Script",
-    "EnableScript",
-    "RegExMatching",
-];
+/// `<Application>` 上真正被映射到 MacroBridge 配置的属性白名单；其余全部进入 `XMBC_SETTING_UNMAPPED` 报告。
+const MAPPED_APP_ATTRS: &[&str] = &["Name", "Description", "Enabled"];
 
 const UNMAPPED_APP_CHILD_TAGS: [&str; 5] = [
     "LayerNames",
@@ -481,13 +479,28 @@ fn push_unsupported(
     });
 }
 
+/// 空 `<mts keys="" action="0" .../>` 占位（无实际动作）判定：不进入 unsupported 噪音报告。
+fn is_empty_mts_placeholder(mts: &HashMap<String, String>) -> bool {
+    let keys = mts.get("keys").map(|s| s.trim()).unwrap_or("");
+    let action = mts
+        .get("action")
+        .and_then(|v| v.trim().parse::<i32>().ok())
+        .unwrap_or(0);
+    keys.is_empty() && action == 0
+}
+
 fn push_mts_unsupported(
     out: &mut Vec<XmbcUnsupportedEntryDto>,
+    ignored_placeholders: &mut u32,
     profile_name: &str,
     layer: u32,
     button: &RawButton,
 ) {
     for mts in &button.mts {
+        if is_empty_mts_placeholder(mts) {
+            *ignored_placeholders = ignored_placeholders.saturating_add(1);
+            continue;
+        }
         out.push(XmbcUnsupportedEntryDto {
             profile_name: profile_name.to_string(),
             source_layer: layer,
@@ -516,6 +529,7 @@ fn build_plan(raw: RawConfig, options: &ParseOptions) -> XmbcConfigImportPlan {
     let mut unsupported: Vec<XmbcUnsupportedEntryDto> = Vec::new();
     let mut diagnostics: Vec<Diagnostic> = Vec::new();
     let mut used_macro_names: Vec<String> = Vec::new();
+    let mut mts_placeholders_ignored: u32 = 0;
     let xmbc_version = format!("{}.{}.{}", raw.version.0, raw.version.1, raw.version.2);
     let layers_count = raw.layers_number;
 
@@ -525,7 +539,13 @@ fn build_plan(raw: RawConfig, options: &ParseOptions) -> XmbcConfigImportPlan {
         let profile_key = format!("default:layer{layer}");
         let mut bindings: Vec<XmbcPlanBinding> = Vec::new();
         for button in raw.default_buttons.iter().filter(|b| b.layer == layer) {
-            push_mts_unsupported(&mut unsupported, &profile_name, layer, button);
+            push_mts_unsupported(
+                &mut unsupported,
+                &mut mts_placeholders_ignored,
+                &profile_name,
+                layer,
+                button,
+            );
             if is_tilt_wheel(button.base) {
                 push_unsupported(
                     &mut unsupported,
@@ -607,16 +627,23 @@ fn build_plan(raw: RawConfig, options: &ParseOptions) -> XmbcConfigImportPlan {
         } else {
             app_label
         };
-        for key in UNMAPPED_APP_SETTINGS {
-            if let Some(value) = app.attrs.get(key) {
-                diagnostics.push(Diagnostic::info(
-                    "XMBC_SETTING_UNMAPPED",
-                    format!(
-                        "应用「{}」设置 {key}={value} 无法映射为 MacroBridge 配置，未导入",
-                        app.name
-                    ),
-                ));
-            }
+        // 白名单之外的应用属性全部系统化列入报告（不再只报 5 个固定键，避免其余属性静默丢失）。
+        let mut unmapped_attrs: Vec<String> = app
+            .attrs
+            .iter()
+            .filter(|(k, _)| !MAPPED_APP_ATTRS.contains(&k.as_str()))
+            .map(|(k, v)| format!("{k}={v}"))
+            .collect();
+        unmapped_attrs.sort();
+        if !unmapped_attrs.is_empty() {
+            diagnostics.push(Diagnostic::info(
+                "XMBC_SETTING_UNMAPPED",
+                format!(
+                    "应用「{}」以下属性无法映射为 MacroBridge 配置，未导入：{}",
+                    app.name,
+                    unmapped_attrs.join("、")
+                ),
+            ));
         }
         if !app.unmapped_children.is_empty() {
             diagnostics.push(Diagnostic::info(
@@ -639,7 +666,13 @@ fn build_plan(raw: RawConfig, options: &ParseOptions) -> XmbcConfigImportPlan {
             let profile_key = format!("app:{}:layer{layer}", app.name);
             let mut bindings: Vec<XmbcPlanBinding> = Vec::new();
             for button in app.buttons.iter().filter(|b| b.layer == layer) {
-                push_mts_unsupported(&mut unsupported, &profile_name, layer, button);
+                push_mts_unsupported(
+                    &mut unsupported,
+                    &mut mts_placeholders_ignored,
+                    &profile_name,
+                    layer,
+                    button,
+                );
                 if is_tilt_wheel(button.base) {
                     push_unsupported(
                         &mut unsupported,
@@ -708,6 +741,15 @@ fn build_plan(raw: RawConfig, options: &ParseOptions) -> XmbcConfigImportPlan {
         }
     }
 
+    if mts_placeholders_ignored > 0 {
+        diagnostics.push(Diagnostic::info(
+            "XMBC_EMPTY_MTS_IGNORED",
+            format!(
+                "已忽略 {mts_placeholders_ignored} 条空 mts 占位（keys 为空且 action=0，无实际动作），不计入不支持报告"
+            ),
+        ));
+    }
+
     XmbcConfigImportPlan {
         xmbc_version,
         profiles,
@@ -746,7 +788,7 @@ fn build_binding(
         diagnostics.push(Diagnostic::info(
             "XMBC_BUTTON_DISABLED",
             format!(
-                "按钮 {} 在 XMBC 配置中 active=\"false\"（已禁用）；仍解析展示，可按需勾选导入",
+                "按钮 {} 在 XMBC 配置中 active=\"false\"（已禁用）；已保留解析展示但默认不勾选，需手动勾选后才导入",
                 button.tag
             ),
         ));
@@ -917,6 +959,7 @@ mod tests {
             <Layer name="" />
             <XLeft action="28" keys="{LMB}" keyaction="2" keyrepeat="0" active="true" blockmouse="true" desc="左点">
               <mts Lock="0" keys="" action="0" />
+              <mts Lock="0" keys="{LMB}" action="1" />
             </XLeft>
             <Layer1 />
           </Default>
@@ -983,7 +1026,7 @@ mod tests {
             .diagnostics
             .iter()
             .any(|d| d.code == "XMBC_LAYER_SETTINGS_UNMAPPED"));
-        // 不支持条目：tilt/wheel 2 个；native action 1 个；6 个按钮各 1 个 mts
+        // 不支持条目：tilt/wheel 2 个；native action 1 个；非空 mts 1 个（空 mts 占位被过滤不计入）
         assert_eq!(
             plan.unsupported
                 .iter()
@@ -1003,8 +1046,21 @@ mod tests {
                 .iter()
                 .filter(|u| u.category == "mts")
                 .count(),
-            6
+            1
         );
+        // 6 个空 `<mts keys="" action="0"/>` 占位被过滤，并给出汇总诊断而非噪音条目
+        assert!(plan
+            .diagnostics
+            .iter()
+            .any(|d| d.code == "XMBC_EMPTY_MTS_IGNORED" && d.message.contains('6')));
+        // 应用属性白名单之外的全部属性都进入报告（包括此前未列入的其它属性）
+        let app_unmapped = plan
+            .diagnostics
+            .iter()
+            .find(|d| d.code == "XMBC_SETTING_UNMAPPED")
+            .expect("unmapped app attrs report");
+        assert!(app_unmapped.message.contains("MatchType=1"));
+        assert!(app_unmapped.message.contains("EnableScript=false"));
     }
 
     #[test]

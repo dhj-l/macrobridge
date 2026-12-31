@@ -61,10 +61,10 @@ pub use dto::{
     AdapterInfo, ApiError, AutoSwitchStatusDto, ConfigBundle, DetectionDto, DryRunActionDto,
     DryRunTraceDto, EngineStatusDto, ExportXmbcDto, ImportPreviewDto, ImportPreviewProfileDto,
     ImportResolutionDto, LogEntryDto, MacroDetailDto, MacroSummaryDto, ProfilesStateDto,
-    RecordingOptionsDto, RecordingStateDto, RecordingSummaryDto, RunningTaskDto, SaveCandidateItem,
-    SaveCandidateRequest, SaveCandidatesRequest, TestSessionDto, TestSessionStatus,
-    XmbcConfigCommitResultDto, XmbcConfigPreviewDto, XmbcPreviewBindingDto, XmbcPreviewProfileDto,
-    XmbcPreviewSummaryDto, XmbcUnsupportedEntryDto, MAX_DRY_RUN_TRACE_ITEMS,
+    RecordingOptionsDto, RecordingPhaseDto, RecordingStateDto, RecordingSummaryDto, RunningTaskDto,
+    SaveCandidateItem, SaveCandidateRequest, SaveCandidatesRequest, TestSessionDto,
+    TestSessionStatus, XmbcConfigCommitResultDto, XmbcConfigPreviewDto, XmbcPreviewBindingDto,
+    XmbcPreviewProfileDto, XmbcPreviewSummaryDto, XmbcUnsupportedEntryDto, MAX_DRY_RUN_TRACE_ITEMS,
 };
 pub use engine_contract::{
     EngineControlCommand, EngineHeldInputs, EngineNotification, EngineRunState, EngineRuntimeStats,
@@ -80,7 +80,7 @@ pub use events::{
 };
 pub use ghub::{
     map_ghub_action_button, map_ghub_action_button_with_map, map_ghub_event_arg_to_trigger_mouse,
-    GHUB_DEFAULT_ACTION_MAP,
+    GHUB_DEFAULT_ACTION_MAP, GHUB_RUNTIME_UNSUPPORTED_APIS,
 };
 pub use input::{
     display_key, BackendCapabilities, BackendError, Clock, InputAction, InputSink, KeyboardMode,

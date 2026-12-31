@@ -79,7 +79,7 @@ function bindingTags(b: XmbcPreviewBindingDto): { label: string; type: "default"
   });
   tags.push({ label: b.playbackMode === "onPress" ? "onPress 单击" : b.playbackMode, type: "default" });
   if (b.blockOriginal) tags.push({ label: "拦截原键", type: "warning" });
-  if (b.disabledInXmbc) tags.push({ label: "XMBC 中已禁用 active=false", type: "warning" });
+  if (b.disabledInXmbc) tags.push({ label: "XMBC 中已禁用 active=false（默认不勾选）", type: "warning" });
   if (!b.importable) tags.push({ label: "校验未通过（阻塞）", type: "error" });
   return tags;
 }
@@ -119,10 +119,10 @@ async function runPreview() {
   try {
     const p = await invokeCommand("preview_xmbc_config_file", { path: path.value.trim() });
     preview.value = p;
-    // 默认勾选全部可导入绑定（含 XMBC 中 active=false 的条目，用户可手动取消）
+    // 默认只勾选可导入且未在 XMBC 中禁用（active="false"）的绑定；禁用项保留展示，需用户手动勾选
     for (const prof of p.profiles) {
       for (const b of prof.bindings) {
-        selected[b.key] = b.importable;
+        selected[b.key] = b.importable && !b.disabledInXmbc && b.defaultSelected !== false;
       }
     }
   } catch (e) {
@@ -143,7 +143,9 @@ function selectAllImportable() {
 function selectEnabledOnly() {
   if (!preview.value) return;
   for (const p of preview.value.profiles) {
-    for (const b of p.bindings) selected[b.key] = b.importable && !b.disabledInXmbc;
+    for (const b of p.bindings) {
+      selected[b.key] = b.importable && !b.disabledInXmbc && b.defaultSelected !== false;
+    }
   }
 }
 

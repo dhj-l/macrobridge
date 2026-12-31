@@ -318,3 +318,273 @@ fn runtime_session_rate_limit_trips_and_releases_ledger() {
     assert!(engine.running_tasks().is_empty());
     sink.assert_no_stuck_inputs();
 }
+
+// ===== 阶段 0 验收修复（P0-1 附带 P2）：并发拒绝、迟到动作告警、混用绑定保留静态侧 =====
+
+fn compiled_key_tap(name: &str) -> Arc<core_types::CompiledProgram> {
+    core_types::CompiledProgram::compile(core_types::IrProgram::sequence(vec![
+        core_types::IrNode::KeyTap {
+            key: KeyRef::named(name),
+            hold_ms: Some(10),
+        },
+    ]))
+    .expect("compile key tap")
+}
+
+#[test]
+fn concurrency_full_rejects_runtime_session_with_warning_and_late_actions_are_not_silent() {
+    let profile = profile_with_runtime_binding(PhysicalMouseButton::X1, "rt-1");
+    let routing = runtime_routing(&profile, &["rt-1"]);
+    let sink = MockInputSink::new();
+    let settings = AppSettings {
+        max_concurrent_tasks: 1,
+        ..AppSettings::default()
+    };
+    let clock = MockClock::from_millis(0);
+    let mut engine = EngineCore::new(
+        clock.as_clock_arc(),
+        Box::new(sink.clone()),
+        Arc::new(routing),
+        settings,
+        true,
+        7,
+    );
+    let mut notes = Vec::new();
+    engine.handle_control(
+        EngineControlCommand::StartRuntimeSession {
+            session_id: "sess-1".to_string(),
+            macro_id: "rt-1".to_string(),
+            macro_name: "运行时脚本".to_string(),
+        },
+        &mut notes,
+    );
+    assert_eq!(engine.running_tasks().len(), 1);
+
+    // 并发已满：拒绝第二个会话并明确通知宿主（不是静默返回）。
+    notes.clear();
+    engine.handle_control(
+        EngineControlCommand::StartRuntimeSession {
+            session_id: "sess-2".to_string(),
+            macro_id: "rt-1".to_string(),
+            macro_name: "第二个脚本".to_string(),
+        },
+        &mut notes,
+    );
+    assert_eq!(engine.running_tasks().len(), 1);
+    assert!(notes.iter().any(|n| matches!(
+        n,
+        EngineNotification::Log {
+            level: core_types::LogLevel::Warning,
+            code: Some(code),
+            ..
+        } if code == "LUA_RUNTIME_CONCURRENCY_FULL"
+    )));
+    assert!(notes.iter().any(|n| matches!(
+        n,
+        EngineNotification::RuntimeSessionRejected { session_id, .. } if session_id == "sess-2"
+    )));
+
+    // 被拒绝会话的迟到动作必须产生 Warning 日志，不静默丢弃。
+    notes.clear();
+    engine.handle_control(
+        EngineControlCommand::RuntimeSessionActions {
+            session_id: "sess-2".to_string(),
+            actions: vec![InputAction::KeyDown {
+                key: KeyRef::named("E"),
+            }],
+        },
+        &mut notes,
+    );
+    assert!(sink.all_actions().is_empty());
+    assert!(notes.iter().any(|n| matches!(
+        n,
+        EngineNotification::Log {
+            level: core_types::LogLevel::Warning,
+            code: Some(code),
+            ..
+        } if code == "LUA_RUNTIME_SESSION_MISSING"
+    )));
+}
+
+#[test]
+fn mixed_pair_binding_runtime_press_keeps_static_release_program() {
+    let mut b = Binding::new(
+        "b-mix",
+        TriggerSpec::mouse(PhysicalMouseButton::X1),
+        PlaybackMode::PressReleasePair,
+    );
+    b.on_press_macro_id = Some("rt-1".to_string());
+    b.on_release_macro_id = Some("st-rel".to_string());
+    b.block_original = true;
+    let profile = Profile {
+        id: "p-mix".to_string(),
+        name: "混用方案".to_string(),
+        notes: String::new(),
+        order: 0,
+        bindings: vec![b],
+        created_at: "2026-12-30T00:00:00Z".to_string(),
+        updated_at: "2026-12-30T00:00:00Z".to_string(),
+        auto_switch_rule: core_types::ProfileAutoSwitchRule::default(),
+        layers: Vec::new(),
+    };
+    let mut compiled = HashMap::new();
+    compiled.insert("st-rel".to_string(), compiled_key_tap("F1"));
+    let names: HashMap<String, String> = [("rt-1", "运行时脚本"), ("st-rel", "松开静态宏")]
+        .into_iter()
+        .map(|(k, v)| (k.to_string(), v.to_string()))
+        .collect();
+    let ids: HashSet<String> = ["rt-1".to_string()].into_iter().collect();
+    let (routing, warnings) = RuntimeRoutingTable::from_profile_with_runtime(
+        &profile, &compiled, &names, &ids, 1, true, false,
+    );
+    assert!(warnings.is_empty(), "{warnings:?}");
+    let route = routing.lookup_mouse(PhysicalMouseButton::X1).unwrap();
+    assert_eq!(route.runtime_macro_id.as_deref(), Some("rt-1"));
+    assert!(route.on_press_program.is_none());
+    assert!(
+        route.on_release_program.is_some(),
+        "混用绑定的静态 onRelease program 不得被静默吞掉"
+    );
+
+    let clock = MockClock::from_millis(0);
+    let sink = MockInputSink::new();
+    let mut engine = EngineCore::new(
+        clock.as_clock_arc(),
+        Box::new(sink.clone()),
+        Arc::new(routing),
+        AppSettings::default(),
+        true,
+        7,
+    );
+    let mut notes = Vec::new();
+    engine.handle_hook_event(
+        &HookEvent::mouse_button(PhysicalMouseButton::X1, true, false, false, 1_000),
+        &mut notes,
+    );
+    assert_eq!(
+        runtime_event_of(&notes),
+        Some(("rt-1".to_string(), "MOUSE_BUTTON_PRESSED".to_string(), 4))
+    );
+    assert_eq!(
+        engine.running_tasks().len(),
+        1,
+        "静态松开侧需要成对任务等待物理松开"
+    );
+    engine.tick(&mut notes);
+    assert!(sink.all_actions().is_empty(), "按下由运行时脚本处理");
+
+    notes.clear();
+    engine.handle_hook_event(
+        &HookEvent::mouse_button(PhysicalMouseButton::X1, false, false, false, 2_000),
+        &mut notes,
+    );
+    assert_eq!(
+        runtime_event_of(&notes),
+        Some(("rt-1".to_string(), "MOUSE_BUTTON_RELEASED".to_string(), 4))
+    );
+    engine.tick(&mut notes);
+    clock.advance_ms(20);
+    engine.tick(&mut notes);
+    let actions = sink.all_actions();
+    assert!(
+        actions.contains(&InputAction::KeyDown {
+            key: KeyRef::named("F1")
+        }),
+        "静态松开宏必须执行：{actions:?}"
+    );
+    assert!(
+        actions.contains(&InputAction::KeyUp {
+            key: KeyRef::named("F1")
+        }),
+        "静态松开宏必须释放按键：{actions:?}"
+    );
+    sink.assert_no_stuck_inputs();
+}
+
+#[test]
+fn mixed_pair_binding_static_press_is_kept_when_release_is_runtime() {
+    let mut b = Binding::new(
+        "b-mix2",
+        TriggerSpec::mouse(PhysicalMouseButton::X2),
+        PlaybackMode::PressReleasePair,
+    );
+    b.on_press_macro_id = Some("st-press".to_string());
+    b.on_release_macro_id = Some("rt-1".to_string());
+    b.block_original = true;
+    let profile = Profile {
+        id: "p-mix2".to_string(),
+        name: "混用方案 2".to_string(),
+        notes: String::new(),
+        order: 0,
+        bindings: vec![b],
+        created_at: "2026-12-30T00:00:00Z".to_string(),
+        updated_at: "2026-12-30T00:00:00Z".to_string(),
+        auto_switch_rule: core_types::ProfileAutoSwitchRule::default(),
+        layers: Vec::new(),
+    };
+    let mut compiled = HashMap::new();
+    compiled.insert("st-press".to_string(), compiled_key_tap("F2"));
+    let names: HashMap<String, String> = [("rt-1", "运行时脚本"), ("st-press", "按下静态宏")]
+        .into_iter()
+        .map(|(k, v)| (k.to_string(), v.to_string()))
+        .collect();
+    let ids: HashSet<String> = ["rt-1".to_string()].into_iter().collect();
+    let (routing, warnings) = RuntimeRoutingTable::from_profile_with_runtime(
+        &profile, &compiled, &names, &ids, 1, true, false,
+    );
+    assert!(warnings.is_empty(), "{warnings:?}");
+    let route = routing.lookup_mouse(PhysicalMouseButton::X2).unwrap();
+    assert_eq!(route.runtime_macro_id.as_deref(), Some("rt-1"));
+    assert!(
+        route.on_press_program.is_some(),
+        "混用绑定的静态 onPress program 不得被静默吞掉"
+    );
+    assert!(route.on_release_program.is_none());
+
+    let clock = MockClock::from_millis(0);
+    let sink = MockInputSink::new();
+    let mut engine = EngineCore::new(
+        clock.as_clock_arc(),
+        Box::new(sink.clone()),
+        Arc::new(routing),
+        AppSettings::default(),
+        true,
+        7,
+    );
+    let mut notes = Vec::new();
+    engine.handle_hook_event(
+        &HookEvent::mouse_button(PhysicalMouseButton::X2, true, false, false, 1_000),
+        &mut notes,
+    );
+    assert_eq!(
+        runtime_event_of(&notes),
+        Some(("rt-1".to_string(), "MOUSE_BUTTON_PRESSED".to_string(), 5))
+    );
+    engine.tick(&mut notes);
+    clock.advance_ms(20);
+    engine.tick(&mut notes);
+    let actions = sink.all_actions();
+    assert!(
+        actions.contains(&InputAction::KeyDown {
+            key: KeyRef::named("F2")
+        }),
+        "静态按下宏必须执行：{actions:?}"
+    );
+    assert!(actions.contains(&InputAction::KeyUp {
+        key: KeyRef::named("F2")
+    }));
+    sink.assert_no_stuck_inputs();
+
+    notes.clear();
+    engine.handle_hook_event(
+        &HookEvent::mouse_button(PhysicalMouseButton::X2, false, false, false, 2_000),
+        &mut notes,
+    );
+    assert_eq!(
+        runtime_event_of(&notes),
+        Some(("rt-1".to_string(), "MOUSE_BUTTON_RELEASED".to_string(), 5))
+    );
+    engine.tick(&mut notes);
+    assert!(engine.running_tasks().is_empty());
+    sink.assert_no_stuck_inputs();
+}

@@ -43,7 +43,7 @@
    - 状态：`IsMouseButtonPressed(1..=5)` 按官方事件编号 1 左/2 右/3 中/4 X1/5 X2（与动作编号 2/3 相反，
      复用 `map_ghub_event_arg_to_trigger_mouse`），读取**物理**按键位掩码（排除本软件/第三方注入事件）；
    - 时间/日志/事件：`Sleep`、`GetRunningTime`、`OutputLogMessage`（支持 printf 风格格式化并进入运行日志，
-     每会话限 400 行/500 字符）、`CancelDefaultEvent`（记录请求；原键拦截仍由绑定 `blockOriginal` 决定）。
+     每会话限 400 行/500 字符）。（`CancelDefaultEvent` 原为记录请求的占位实现，验收修复后移入不支持 API 名单明确报错，见第 4 节。）
 6. **线程与输入链路**：
    - 每个激活方案中的每个运行时宏维护**一个** Lua 实例（同一脚本绑定 X1/X2 共用），实例只在专用 OS 线程
      创建/运行/销毁，`RuntimeEngine` 为 `!Send`；事件经有界队列（64）串行派发，满则丢弃并节流告警；
@@ -72,3 +72,58 @@
 - 复杂 G HUB 脚本可以原样导入并在沙箱中运行；静态路径与 XMBC 导出不回归。
 - 运行时脚本依赖物理按键状态与真实事件流，因此不提供静态步骤编辑/XMBC 导出/DryRun/真实测试倒计时，
   需要用户在目标应用中通过绑定触发键真机验证；沙箱白名单外 API 调用会明确报错并停止，不静默忽略。
+
+## 4. 验收修复（2026-12-31，P0-1 及附带 P2）
+
+1. **顶层代码先装 hook 再执行**：`RuntimeEngine::load` 的执行顺序改为「创建 Lua → 设置内存上限/清理危险全局 →
+   安装 G HUB API → 安装 pcall/xpcall 安全包装 → 安装指令计数 hook → 执行顶层 `exec()`」。
+   顶层加载与 `OnEvent` 共用同一取消标志、截止时间（`max_event_duration_ms`）与内存上限保护；顶层死循环被取消或
+   超时时返回 `RuntimeErrorKind::Cancelled` / `TimeLimit` / `MemoryLimit` 并结束会话、释放账本、线程退出。
+   证据：`ghub-lua-runtime/tests/runtime_tests.rs::top_level_infinite_loop_is_cancelled_or_times_out_before_hook_runs`；
+   `app-service/tests/runtime_integration_tests.rs::top_level_infinite_loop_script_cancel_ends_session_without_hang`。
+2. **不可捕获的终止信号（防 `pcall`/`xpcall` 逃逸）**：
+   - `install_safe_pcall` 在加载用户脚本前把全局 `pcall`/`xpcall` 替换为 Lua 安全包装（捕获原版 `pcall`/`xpcall`、
+     `unpack`/`select`/`error`/`type`/`string.find` 到局部 upvalue，脚本无法篡改）；
+   - 包装只调用一次原版函数；若失败，调用宿主函数 `__mb_host_abort()`：只要宿主已取消、存在致命错误、超过截止时间、
+     Lua 内存使用达到上限 90%，或原始错误/处理器返回值属于宿主哨兵（`RUNTIME_CANCELLED`/`RUNTIME_TIME_LIMIT`/
+     `RUNTIME_MEMORY_LIMIT`）或 Lua 内存错误文本（`not enough memory`/`memory allocation`），立即 `error(reason, 0)`
+     重新抛出，穿透到宿主 `dispatch_event` 层；`xpcall` 包装额外记录处理器收到的原始错误，处理器返回 `"caught"` 也无法吞掉内存上限；
+   - 普通 `pcall`/`xpcall`（字符串/表错误对象、多返回值、含 nil 返回值、处理器结果）语义保持完全一致；
+   - `coroutine` 仍在沙箱禁用名单（`FORBIDDEN_GLOBALS`）内，无法借此绕过 hook；
+   - 证据：`pcall_and_xpcall_cannot_swallow_cancel_time_limit_or_memory_limit`（pcall/xpcall 死循环取消 ≤500ms 退出、
+     超时报告 TimeLimit）、`normal_pcall_and_xpcall_semantics_are_preserved`、
+     `memory_bomb_wrapped_in_pcall_or_xpcall_terminates_with_memory_limit`（表炸弹/字符串炸弹均报告 MemoryLimit）、
+     `unsupported_api_cannot_be_swallowed_by_pcall_and_lists_are_single_source`。
+3. **`Sleep` 丢唤醒修复与 `hard_cancel`**：
+   - `AppRuntimeHost::sleep_ms` 改为经典 condvar 等待循环：持 `wake.mutex` 后检查 `is_stopped()` 再 `wait_timeout`，
+     `abort/hard_cancel` 后的 `notify_all` 不可能落入「检查后、等待前」窗口丢失；
+   - 引擎每次加载/派发前通过 `RuntimeHost::update_deadline` 同步截止时间，`Sleep` 不晚于截止时间返回
+     （`PROFILE_DEACTIVATED` 使用独立 `DEACTIVATE_MAX_DURATION_MS = 500ms`）；
+   - `hard_cancel` 由急停路径真正置位（`RuntimeManager::hard_stop_all`，同时覆盖已移出活动表但仍在执行
+     `PROFILE_DEACTIVATED` 的 `deactivating` 会话），跳过停用回调并立即打断 `Sleep`/死循环；普通停止仍允许
+     `PROFILE_DEACTIVATED` 执行但受 500ms 时限约束，`deactivate_all` 等待超时后也会置位 `hard_cancel` 回收线程；
+   - 证据：`app-service/src/runtime_manager.rs` 单元测试 `real_sleep_is_interrupted_immediately_by_abort_without_lost_wakeup`、
+     `hard_cancel_interrupts_sleep_during_deactivate_and_deadline_caps_sleep`；
+     `runtime_integration_tests.rs::real_sleep_is_interrupted_by_master_disable_and_emergency_stop`、
+     `emergency_stop_during_profile_deactivated_reclaims_thread_quickly`（真实时间，不依赖虚拟时钟）。
+4. **总开关重新开启/急停恢复后重建运行时会话**：`AppService::set_master_enabled(true)`、热键 `ToggleMaster` 开启分支、
+   以及引擎宿主线程「可接受运行时状态 false→true」转换（位于 `stop_missing_from_engine` 之后）均调用
+   `RuntimeManager::sync_active_profile()`；`RuntimeManager` 内部 `sync_lock` 串行化同步，总开关关闭时不启动会话。
+   证据：`runtime_integration_tests.rs::master_reenable_after_disable_and_emergency_stop_restores_runtime_macro`。
+5. **附带 P2**：
+   - 并发已满时引擎 `spawn_runtime_session` 记录 Warning `LUA_RUNTIME_CONCURRENCY_FULL` 并发出
+     `EngineNotification::RuntimeSessionRejected`，宿主 `reject_session` 立即停止脚本线程；被拒绝/已结束会话的迟到动作
+     记录节流 Warning `LUA_RUNTIME_SESSION_MISSING` 而非静默丢弃；
+   - 混用绑定（`PressReleasePair` 一侧运行时、另一侧静态）仅置空运行时侧 program，静态侧 program 保留并在
+     引擎 `spawn_static_pair_side_if_any` 中建立/执行成对任务；
+   - `CancelDefaultEvent` 在真实 G HUB 中需在按键到达系统前决定吞键，运行时脚本异步执行无法回改已放行按键，因此
+     移出运行时白名单并按不支持 API 明确报错（静态 Lua 编译器仍按 `blockOriginal` 建议支持）；
+   - 不支持 API 名单收敛为 `core_types::GHUB_RUNTIME_UNSUPPORTED_APIS` 单一事实源（含 `EnablePrimaryMouseButtonEvents`、
+     `CancelDefaultEvent`），运行时 stub 与导入提示共用；
+   - 热键切方案改由单一串行工作线程 `macrobridge-hotkey-nav` 调用 `switch_profile_with_source(..., Hotkey)`，
+     与自动切换评估共用 `op_lock → eval_lock` 临界区并在释放前写入手动锁定，消除热键切换被自动评估覆盖的竞态；
+     自动切换关闭时不再周期探测前台窗口。
+   - 证据：`engine/tests/runtime_session_tests.rs::concurrency_full_rejects_runtime_session_with_warning_and_late_actions_are_not_silent`、
+     `mixed_pair_binding_runtime_press_keeps_static_release_program`、`mixed_pair_binding_static_press_is_kept_when_release_is_runtime`；
+     `auto_switch_tests.rs::hotkey_switch_holds_eval_lock_and_is_not_overridden_by_auto_evaluation`、
+     `disabled_auto_switch_skips_foreground_os_probes`。

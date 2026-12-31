@@ -1,4 +1,4 @@
-﻿//! 阶段 2 V1.1-1：真实 XMBCSettings.xml（2.20.5）导入预览与事务性提交集成测试。
+//! 阶段 2 V1.1-1：真实 XMBCSettings.xml（2.20.5）导入预览与事务性提交集成测试。
 
 use std::sync::Arc;
 
@@ -72,16 +72,21 @@ fn real_xmbc_settings_preview_matches_known_structure_and_counts() {
     assert_eq!(preview.summary.macros, 3);
     assert_eq!(preview.summary.blocked, 0);
     // 扫描层数 = Layers Number(2)：Default 9 按钮 + 原神 layer0 9 + layer1 9 = 27 按钮
-    // 不支持条目：mts 27 + Tilt/Wheel 12 + 原生动作码 action=74 非 Tilt/Wheel 4 = 43
-    assert_eq!(preview.summary.unsupported, 43);
+    // 不支持条目：Tilt/Wheel 12 + 原生动作码 action=74 非 Tilt/Wheel 4 = 16；
+    // 27 条空 `<mts keys="" action="0"/>` 占位已过滤（单独汇总诊断，不再作为噪音条目）。
+    assert_eq!(preview.summary.unsupported, 16);
     assert_eq!(
         preview
             .unsupported
             .iter()
             .filter(|u| u.category == "mts")
             .count(),
-        27
+        0
     );
+    assert!(preview
+        .diagnostics
+        .iter()
+        .any(|d| d.code == "XMBC_EMPTY_MTS_IGNORED" && d.message.contains("27")));
     assert_eq!(
         preview
             .unsupported
@@ -139,6 +144,10 @@ fn real_xmbc_settings_preview_matches_known_structure_and_counts() {
     assert!(xleft.block_original);
     assert!(xleft.importable);
     assert!(xleft.disabled_in_xmbc, "真实样本 active=false 需明确标记");
+    assert!(
+        !xleft.default_selected,
+        "active=false 的绑定默认不勾选（需用户手动勾选）"
+    );
     assert!(!xleft.keys_source.is_empty());
     assert!(xleft
         .diagnostics
@@ -150,6 +159,7 @@ fn real_xmbc_settings_preview_matches_known_structure_and_counts() {
     assert_eq!(xright.trigger, Some(PhysicalMouseButton::X2));
     assert!(xright.block_original);
     assert!(xright.disabled_in_xmbc);
+    assert!(!xright.default_selected);
 
     let layer1 = &preview.profiles[2];
     assert_eq!(layer1.source_layer, 1);
@@ -160,21 +170,31 @@ fn real_xmbc_settings_preview_matches_known_structure_and_counts() {
     assert_eq!(layer1.bindings[0].trigger, Some(PhysicalMouseButton::X1));
     assert!(layer1.bindings[0].block_original);
     assert!(layer1.importable);
+    assert!(!layer1.bindings[0].default_selected);
 
-    // 应用无法映射的设置出现在兼容报告
+    // 应用白名单之外的全部属性系统化进入兼容报告（不再只报 5 个固定键）
+    let unmapped_report = preview
+        .diagnostics
+        .iter()
+        .find(|d| d.code == "XMBC_SETTING_UNMAPPED")
+        .expect("XMBC_SETTING_UNMAPPED diagnostic");
     for setting in [
         "MatchType",
         "WindowArea",
         "Script",
         "EnableScript",
         "RegExMatching",
+        "SwapButtons",
+        "InvertScrolling",
+        "ScrollLines",
+        "AxisLocking",
+        "DisableLayerModifier",
+        "WindowMask",
     ] {
         assert!(
-            preview
-                .diagnostics
-                .iter()
-                .any(|d| d.code == "XMBC_SETTING_UNMAPPED" && d.message.contains(setting)),
-            "缺少 {setting} 的兼容报告"
+            unmapped_report.message.contains(setting),
+            "缺少 {setting} 的兼容报告：{}",
+            unmapped_report.message
         );
     }
     assert!(preview
@@ -198,12 +218,33 @@ fn commit_real_xmbc_import_is_atomic_safe_and_reimport_appends_without_conflict(
     let active_before = h.service.get_engine_status().unwrap().active_profile_id;
 
     let preview = h.service.preview_xmbc_config_file(fixture_path()).unwrap();
-    let token = preview.preview_token.clone();
+    // 真实样本 3 条非空 keys 均为 active="false"：默认（selections=None）不勾选任何绑定，明确拒绝并提示
+    let err = h
+        .service
+        .commit_xmbc_config_import(preview.preview_token.clone(), None)
+        .unwrap_err();
+    assert_eq!(err.code, codes::CONFIG_SCHEMA_INVALID);
+    assert!(
+        err.message.contains("active=\"false\"") && err.message.contains("默认不勾选"),
+        "err={}",
+        err.message
+    );
+    // 用户手动勾选全部 3 条禁用绑定后导入成功（失败提交已消费旧 token，需重新预览）
+    let preview_for_commit = h.service.preview_xmbc_config_file(fixture_path()).unwrap();
+    let all_keys: Vec<String> = preview_for_commit
+        .profiles
+        .iter()
+        .flat_map(|p| p.bindings.iter())
+        .map(|b| b.key.clone())
+        .collect();
+    assert_eq!(all_keys.len(), 3);
+    let token = preview_for_commit.preview_token.clone();
     let result = h
         .service
-        .commit_xmbc_config_import(token.clone(), None)
-        .expect("commit all");
-    assert_eq!(result.imported_profile_ids.len(), 3);
+        .commit_xmbc_config_import(token.clone(), Some(all_keys))
+        .expect("commit manually selected bindings");
+    // 显式勾选 3 条绑定：导入 2 个有内容的方案（空占位默认方案仅默认导入时保留）
+    assert_eq!(result.imported_profile_ids.len(), 2);
     assert_eq!(result.imported_macro_ids.len(), 3);
     assert_eq!(result.imported_binding_count, 3);
     assert!(result.skipped_bindings.is_empty());
@@ -221,7 +262,6 @@ fn commit_real_xmbc_import_is_atomic_safe_and_reimport_appends_without_conflict(
         "导入不得自动切换方案"
     );
     let names: Vec<&str> = profiles.profiles.iter().map(|p| p.name.as_str()).collect();
-    assert!(names.contains(&"默认方案（XMBC）"));
     assert!(names.contains(&"原神（XMBC）"));
     assert!(names.contains(&"原神 · 第 2 层（XMBC）"));
     let app_profile = profiles
@@ -400,4 +440,105 @@ fn commit_rejects_unknown_or_blocked_selection_and_bad_files_are_reported_clearl
         .preview_xmbc_config_file("Z:\\definitely-missing\\XMBCSettings.xml".to_string())
         .unwrap_err();
     assert_eq!(err.code, codes::XMBC_CONFIG_XML_INVALID);
+}
+
+// ===== 阶段 2 验收修复（P1/P2）：10 MiB 独立上限、active=false 默认不勾选、fixture SHA 记录 =====
+
+#[test]
+fn xmbc_config_uses_independent_10mib_limit_not_2mib_source_limit() {
+    let h = start_harness();
+    // 构造 > 2 MiB 但 <= 10 MiB 的合法 XMBC 配置（用注释填充），必须能正常预览（不被误报编码错误）。
+    let padding = "x".repeat(2 * 1024 * 1024 + 1024 * 1024);
+    let xml_2_5mib = format!(
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<!-- {padding} -->\n<root>\n<version major=\"2\" minor=\"20\" revision=\"5\" build=\"0\" />\n<Layers Number=\"1\" />\n<Default />\n<Applications><Application Name=\"big.exe\" Description=\"大文件\" Enabled=\"true\"><XLeft action=\"28\" keys=\"{{LMB}}\" active=\"true\" blockmouse=\"true\" desc=\"大文件点击\" /></Application></Applications>\n</root>"
+    );
+    assert!(xml_2_5mib.len() > 2 * 1024 * 1024 && xml_2_5mib.len() < 10 * 1024 * 1024);
+    let (_d1, path) = write_temp_xml("big_2_5mib.xml", &xml_2_5mib);
+    let preview = h
+        .service
+        .preview_xmbc_config_file(path)
+        .expect("2~10 MiB 配置应正常预览，不得被 2 MiB 源码上限误拒");
+    assert_eq!(preview.summary.bindings, 1);
+    assert_eq!(preview.profiles[1].bindings[0].macro_name, "大文件点击");
+
+    // 超过 10 MiB：提前拒绝并给出明确的 10 MiB 上限错误。
+    let huge = "x".repeat(10 * 1024 * 1024 + 1024);
+    let (_d2, huge_path) = write_temp_xml("huge_10mib_plus.xml", &huge);
+    let err = h.service.preview_xmbc_config_file(huge_path).unwrap_err();
+    assert_eq!(err.code, codes::XMBC_CONFIG_TOO_LARGE);
+    assert!(err.message.contains("10 MiB"), "err={}", err.message);
+}
+
+#[test]
+fn disabled_bindings_are_not_selected_by_default_but_can_be_manually_imported() {
+    let h = start_harness();
+    let xml = r#"<root>
+      <version major="2" minor="20" revision="5" build="0" />
+      <Layers Number="1" />
+      <Default />
+      <Applications>
+        <Application Name="mix.exe" Description="混合应用" Enabled="true">
+          <XLeft action="28" keys="{LMB}" active="true" blockmouse="true" desc="启用项" />
+          <XRight action="28" keys="{RMB}" active="false" blockmouse="false" desc="禁用项" />
+        </Application>
+      </Applications>
+    </root>"#;
+    let (_dir, path) = write_temp_xml("mixed_active.xml", xml);
+    let preview = h.service.preview_xmbc_config_file(path.clone()).unwrap();
+    let app = preview
+        .profiles
+        .iter()
+        .find(|p| p.source_application.is_some())
+        .unwrap();
+    let enabled_b = app.bindings.iter().find(|b| b.button == "XLeft").unwrap();
+    let disabled_b = app.bindings.iter().find(|b| b.button == "XRight").unwrap();
+    assert!(enabled_b.importable && enabled_b.default_selected);
+    assert!(disabled_b.importable);
+    assert!(disabled_b.disabled_in_xmbc);
+    assert!(!disabled_b.default_selected, "active=false 绑定默认不勾选");
+    assert!(disabled_b
+        .diagnostics
+        .iter()
+        .any(|d| d.code == "XMBC_BUTTON_DISABLED" && d.severity == Severity::Info));
+
+    // 默认导入（selections=None）只导入启用项，禁用项进入 skippedBindings
+    let result = h
+        .service
+        .commit_xmbc_config_import(preview.preview_token.clone(), None)
+        .expect("commit defaults");
+    assert_eq!(result.imported_binding_count, 1);
+    assert_eq!(result.skipped_bindings.len(), 1);
+    assert!(result.skipped_bindings[0].ends_with(":XRight"));
+
+    // 用户手动勾选禁用项可正常导入
+    let preview2 = h.service.preview_xmbc_config_file(path).unwrap();
+    let disabled_key = preview2
+        .profiles
+        .iter()
+        .flat_map(|p| p.bindings.iter())
+        .find(|b| b.button == "XRight")
+        .unwrap()
+        .key
+        .clone();
+    let result2 = h
+        .service
+        .commit_xmbc_config_import(preview2.preview_token.clone(), Some(vec![disabled_key]))
+        .expect("manually import disabled binding");
+    assert_eq!(result2.imported_binding_count, 1);
+    let macro_id = result2.imported_macro_ids[0].clone();
+    let detail = h.service.get_macro(macro_id).unwrap();
+    assert!(detail.name.contains("禁用项"));
+}
+
+#[test]
+fn xmbc_sample_fixture_sha256_is_recorded_and_matches() {
+    use sha2::{Digest, Sha256};
+    let bytes = std::fs::read(fixture_path()).expect("read fixture");
+    let digest = Sha256::digest(&bytes);
+    let sha: String = digest.iter().map(|b| format!("{b:02X}")).collect();
+    assert_eq!(
+        sha, "74510FF65AC546A7415C1F4583C626311430040AB5A998ED190DFAF89CB22BD3",
+        "真实 XMBC 样本 fixture SHA-256 必须与文档记录一致"
+    );
+    assert_eq!(bytes.len(), 87655);
 }
