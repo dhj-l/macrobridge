@@ -631,3 +631,105 @@ test("throttle pushBoundedFront 前插有界且不可变", () => {
   assert.deepEqual(next, [3, 1]);
   assert.deepEqual(th.pushBoundedFront([1], 2, 0), []);
 });
+
+
+test("粘贴预检：超过展开叶子预算 1,000,000 拒绝且原树不变", () => {
+  const outer = { type: "repeat_times", count: 100, steps: [] };
+  const outerJson = JSON.stringify(outer);
+  const leafClip = {
+    node: {
+      type: "repeat_times",
+      count: 1000,
+      steps: Array.from({ length: 1000 }, () => ({ type: "delay_ms", ms: 1 })),
+    },
+    sourcePath: "x",
+    mode: "copy",
+  };
+  // 节点数与深度均未超限，但展开叶子数 = 100 * 1000 * 1000 >> 1,000,000
+  assert.equal(ir.analyzeIrLimits(leafClip.node).nodeCount, 1001);
+  assert.ok(ir.analyzeIrLimits(leafClip.node).maxContainerDepth <= 64);
+  const rejected = ir.pasteIrIntoContainer(outer, leafClip, "");
+  assert.equal(rejected.ok, false);
+  assert.match(rejected.error, /展开叶子|1,000,000|1000000/);
+  assert.equal(JSON.stringify(outer), outerJson, "原树不变");
+  assert.equal(outer.steps.length, 0);
+
+  // 同样拒绝粘贴到所选节点之后（根被包装为 sequence 后外层乘数消失，但内层仍为 1,000,000，允许）
+  const seqRoot = { type: "sequence", steps: [{ type: "delay_ms", ms: 1 }] };
+  const seqJson = JSON.stringify(seqRoot);
+  const justUnder = {
+    node: {
+      type: "repeat_times",
+      count: 999,
+      steps: Array.from({ length: 1000 }, () => ({ type: "delay_ms", ms: 1 })),
+    },
+    sourcePath: "x",
+    mode: "copy",
+  };
+  // 999 * 1000 = 999,000 <= 1,000,000 允许；再乘一次 100 的外层被拒
+  const okUnder = ir.pasteIrAfter(seqRoot, justUnder, "0");
+  assert.equal(okUnder.ok, true);
+  assert.equal(JSON.stringify(seqRoot), seqJson, "原树仍不变");
+  const overOuter = { type: "repeat_times", count: 100, steps: [{ type: "delay_ms", ms: 1 }] };
+  const overJson = JSON.stringify(overOuter);
+  const rejected2 = ir.pasteIrIntoContainer(overOuter, justUnder, "");
+  assert.equal(rejected2.ok, false);
+  assert.match(rejected2.error, /展开叶子|1,000,000|1000000/);
+  assert.equal(JSON.stringify(overOuter), overJson);
+});
+
+test("粘贴预检：超过估算体积 16 MiB 拒绝且原树不变（type_text 大文本节点）", () => {
+  const bigText = "a".repeat(65_536);
+  const root = {
+    type: "sequence",
+    steps: Array.from({ length: 260 }, () => ({ type: "type_text", text: bigText })),
+  };
+  const stepsRef = root.steps;
+  const limits = ir.analyzeIrLimits(root);
+  assert.equal(limits.nodeCount, 261);
+  assert.ok(limits.expandedLeafActions <= 1_000_000);
+  assert.ok(limits.estimatedBytes > 16 * 1024 * 1024, `estimatedBytes=${limits.estimatedBytes}`);
+  const clip = { node: { type: "delay_ms", ms: 1 }, sourcePath: "x", mode: "copy" };
+  const rejected = ir.pasteIrAfter(root, clip, "0");
+  assert.equal(rejected.ok, false);
+  assert.match(rejected.error, /16 MiB|估算|字节/);
+  assert.equal(root.steps, stepsRef, "原树引用不变");
+  assert.equal(root.steps.length, 260);
+});
+
+test("剪切剪贴板一次性语义：粘贴成功返回 nextClipboard=null，复制模式保留剪贴板", () => {
+  const tree = demoTree();
+  const cut = ir.cutIrNodeAtPath(tree, "1");
+  assert.equal(cut.ok, true);
+  const pasted = ir.pasteIrAfter(cut.root, cut.clipboard, "0");
+  assert.equal(pasted.ok, true);
+  assert.equal(pasted.nextClipboard, null, "cut 粘贴成功后剪贴板应清空");
+  const pastedInto = ir.pasteIrIntoContainer(cut.root, cut.clipboard, "");
+  assert.equal(pastedInto.ok, true);
+  assert.equal(pastedInto.nextClipboard, null);
+
+  const copy = ir.copyIrNodeAtPath(tree, "0");
+  assert.equal(copy.ok, true);
+  const copyAfter = ir.pasteIrAfter(tree, copy.clipboard, "2");
+  assert.equal(copyAfter.ok, true);
+  assert.deepEqual(copyAfter.nextClipboard, copy.clipboard, "copy 模式保留剪贴板");
+  // 失败时不消费剪贴板（结果无 nextClipboard 字段）
+  const failed = ir.pasteIrAfter(tree, cut.clipboard, "99");
+  assert.equal(failed.ok, false);
+  assert.equal("nextClipboard" in failed, false);
+});
+
+test("块剪切后剪贴板一次性还原与二次粘贴行为（UI 流程模拟）", () => {
+  const tree = demoTree();
+  let clip = ir.copyIrNodeAtPath(tree, "1").clipboard;
+  const cut = ir.cutIrNodeAtPath(tree, "1");
+  assert.equal(cut.ok, true);
+  clip = cut.clipboard;
+  const first = ir.pasteIrAfter(cut.root, clip, "0");
+  assert.equal(first.ok, true);
+  clip = first.nextClipboard;
+  assert.equal(clip, null, "UI 将 clipboard 置空后不可再次粘贴");
+  const second = ir.pasteIrAfter(first.root, clip, "0");
+  assert.equal(second.ok, false);
+  assert.match(second.error, /剪贴板为空/);
+});

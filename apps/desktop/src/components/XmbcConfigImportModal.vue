@@ -181,6 +181,11 @@ async function runCommit() {
         code: err.code,
         message: "预览 Token 已过期或已消费，请重新选择文件并点击「预览 XMBC 配置」。",
       };
+    } else if (err.code === "EXTERNAL_LAUNCH_NOT_AUTHORIZED") {
+      errorInfo.value = {
+        code: err.code,
+        message: `${err.message}（请先到「设置 → 外部程序启动（高风险）」完成两步确认授权并开启总开关，然后重新预览并提交）`,
+      };
     } else {
       errorInfo.value = { code: err.code, message: err.message };
     }

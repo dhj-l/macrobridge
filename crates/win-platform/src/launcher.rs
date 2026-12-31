@@ -144,10 +144,10 @@ mod tests {
         assert!(resolve_existing_exe_path(&dir_text).is_err());
         let exe = std::env::current_exe().unwrap();
         let exe_text = exe.to_string_lossy().replace('/', r"\");
-        assert_eq!(
-            resolve_existing_exe_path(&exe_text).unwrap().to_lowercase(),
-            exe_text.to_lowercase()
-        );
+        assert!(external_launch_path_eq(
+            &resolve_existing_exe_path(&exe_text).unwrap(),
+            &exe_text
+        ));
     }
 
     #[test]

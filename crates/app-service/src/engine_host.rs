@@ -1145,6 +1145,7 @@ fn process_notifications(
                         macro_id: macro_id.clone(),
                         path: path.clone(),
                         style: *style,
+                        generation: 0,
                     });
             }
         }

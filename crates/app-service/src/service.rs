@@ -161,6 +161,8 @@ pub struct AppService {
     recorder_barrier_tx: Sender<Sender<()>>,
     /// 阶段 5：开机启动项写入器（`None` 仅用于测试，表示不触碰真实注册表）。
     startup_writer: Option<Arc<dyn StartupItemWriter>>,
+    /// V1.2：外部程序启动请求队列（用于急停/关总闸/切方案/退出时 `invalidate()` 使已入队请求失效）。
+    external_launch_queue: crate::external_launch::LaunchQueue,
 }
 
 fn lock_or_poison<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
@@ -488,7 +490,7 @@ fn ensure_external_launch_authorized(
     Err(ApiError::new(
         codes::EXTERNAL_LAUNCH_NOT_AUTHORIZED,
         format!(
-            "宏包含 launch_app 外部程序启动节点，但{}；请先在「设置 → 外部程序启动（高风险）」中完成显式两步授权后再保存（未授权路径：{}）",
+            "宏包含 launch_app 外部程序启动节点，但{}；请先在设置页「外部程序启动（高风险）」授权对应路径并开启外部程序启动总开关（完成显式两步确认）后再保存或导入（未授权路径：{}）",
             reason,
             unauthorized.join("、")
         ),
@@ -896,6 +898,7 @@ impl AppService {
                     let launcher = external_launcher.clone();
                     let log = log_hub.clone();
                     let sd = shutdown.clone();
+                    let generation = external_launch_queue.generation_handle();
                     move || {
                         crate::external_launch::run_launch_worker(
                             external_launch_rx,
@@ -903,6 +906,7 @@ impl AppService {
                             launcher,
                             log,
                             sd,
+                            generation,
                         )
                     }
                 })
@@ -982,6 +986,7 @@ impl AppService {
             recorder,
             recorder_barrier_tx,
             startup_writer: options.startup_item_writer,
+            external_launch_queue,
         });
 
         let _ = ready_rx.recv_timeout(Duration::from_secs(5));
@@ -1097,7 +1102,8 @@ impl AppService {
             return;
         }
 
-        // 1. 先发同步总开关关闭命令：引擎取消全部任务并逆序释放账本（shutdown 标志尚未置位，确保命令被处理）。
+        // 1. 先让已入队的外部程序启动请求失效，再发同步总开关关闭命令。
+        self.external_launch_queue.invalidate();
         let _ = send_ctrl_and_wait(
             &self.ctrl_tx,
             &self.timer,
@@ -1933,6 +1939,8 @@ impl AppService {
                     .map(|p| st.build_routing(p, 0, status_master).0)
             };
             if let Some(routing) = routing {
+                // V1.2 验收修复：删除方案触发自动切换时同样让旧方案入队的外部启动请求失效。
+                self.external_launch_queue.invalidate();
                 send_ctrl_and_wait(
                     &self.ctrl_tx,
                     &self.timer,
@@ -2377,6 +2385,8 @@ impl AppService {
             let master = self.status_arcswap.load_full().master_enabled;
             st.build_routing(profile, 0, master).0
         };
+        // V1.2 验收修复：切换方案立即让旧方案期间入队的外部启动请求失效。
+        self.external_launch_queue.invalidate();
         let status = send_ctrl_and_wait(
             &self.ctrl_tx,
             &self.timer,
@@ -2436,6 +2446,10 @@ impl AppService {
     }
 
     pub fn set_master_enabled(&self, enabled: bool) -> Result<EngineStatusDto, ApiError> {
+        // V1.2 验收修复：关闭总开关/停用立即让已入队的外部启动请求失效。
+        if !enabled {
+            self.external_launch_queue.invalidate();
+        }
         let status = send_ctrl_and_wait(
             &self.ctrl_tx,
             &self.timer,
@@ -2463,6 +2477,8 @@ impl AppService {
     }
 
     pub fn emergency_stop(&self) -> Result<EngineStatusDto, ApiError> {
+        // V1.2 验收修复：急停立即让已入队但未处理的外部程序启动请求失效（工作线程比对代次后拒绝）。
+        self.external_launch_queue.invalidate();
         let status = send_ctrl_and_wait(
             &self.ctrl_tx,
             &self.timer,
@@ -2809,7 +2825,7 @@ impl AppService {
             normalized_path: normalized,
             file_name,
             file_size_bytes: meta.len(),
-            warning: "高风险：授权并开启总开关后，任何已保存的宏都可以在不再次确认的情况下启动该程序。仅授权你完全信任且路径固定的 .exe；程序文件被替换/移动后运行时将拒绝启动。".to_string(),
+            warning: "高风险：授权并开启总开关后，任何已保存的宏都可以在不再次确认的情况下启动该程序。仅授权你完全信任且路径固定的 .exe；程序被移动、删除，或在其路径上被替换为符号链接/重解析点等导致规范化路径变化时，运行时将拒绝启动（仅校验路径与文件属性，不校验文件内容哈希）。".to_string(),
         })
     }
 
@@ -3189,6 +3205,8 @@ impl AppService {
         let Some(routing) = routing else {
             return;
         };
+        // V1.2 验收修复：自动切换方案同样让旧方案入队的外部启动请求失效。
+        self.external_launch_queue.invalidate();
         match send_ctrl_and_wait(
             &self.ctrl_tx,
             &self.timer,
@@ -3544,6 +3562,18 @@ impl AppService {
                 ));
             }
 
+            // V1.2 验收修复（P1）：写入任何方案/宏/绑定之前，对本次待入库的全部绑定 program 复核
+            // 外部程序启动授权（总开关 + 允许列表），任一未授权即返回 `EXTERNAL_LAUNCH_NOT_AUTHORIZED`
+            // 并整笔回滚（`draft` 被丢弃，不落盘、不发布内存配置、不新增任何方案/宏/绑定）。
+            // 使用事务内 `draft.settings` 作为授权依据。
+            for p in &included {
+                for b in p.bindings.iter().filter(|b| selected.contains(&b.key)) {
+                    if let Some(program) = b.program.as_ref() {
+                        ensure_external_launch_authorized(program, &draft.settings)?;
+                    }
+                }
+            }
+
             let mut existing_profile_names: Vec<String> =
                 draft.profiles.iter().map(|p| p.name.clone()).collect();
             let mut existing_macro_names: Vec<String> =
@@ -3686,6 +3716,8 @@ impl AppService {
         };
         if let Some(routing) = routing {
             if active_changed {
+                // V1.2 验收修复：配置包导入触发切方案时同样让旧方案入队的外部启动请求失效。
+                self.external_launch_queue.invalidate();
                 send_ctrl_and_wait(
                     &self.ctrl_tx,
                     &self.timer,

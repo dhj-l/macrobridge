@@ -77,11 +77,14 @@ pub fn is_normalized_external_launch_path(path: &str) -> bool {
     matches!(normalize_external_launch_path(path), Ok(n) if n == path)
 }
 
-/// 路径比较（大小写不敏感；调用方应传入已规范化路径，未规范化的值先规范化后比较）。
+/// 路径比较（**仅 ASCII 大小写不敏感**；调用方应传入已规范化路径，未规范化的值先规范化后比较）。
+///
+/// 安全要求：禁止使用 Unicode `to_lowercase()`，否则带 U+212A（开尔文 K）的路径
+/// 会与已授权的 ASCII `k` 路径误判相等；非 ASCII 字符必须逐字符精确比较。
 pub fn external_launch_path_eq(a: &str, b: &str) -> bool {
     let na = normalize_external_launch_path(a).unwrap_or_else(|_| a.to_string());
     let nb = normalize_external_launch_path(b).unwrap_or_else(|_| b.to_string());
-    na.to_lowercase() == nb.to_lowercase()
+    na.eq_ignore_ascii_case(&nb)
 }
 
 /// 路径是否在允许列表中（大小写不敏感）。
@@ -161,6 +164,40 @@ mod tests {
         let max_ok = format!("C:\\{}.exe", "a".repeat(MAX_EXTERNAL_LAUNCH_PATH_CHARS - 7));
         assert_eq!(max_ok.chars().count(), MAX_EXTERNAL_LAUNCH_PATH_CHARS);
         assert!(normalize_external_launch_path(&max_ok).is_ok());
+    }
+
+    #[test]
+    fn path_comparison_is_ascii_case_insensitive_only() {
+        // ASCII 大小写仍视为同一路径
+        assert!(external_launch_path_eq(
+            r"C:\Tools\APP.EXE",
+            r"c:\tools\app.exe"
+        ));
+        // 非 ASCII 逐字符精确比较：U+212A 开尔文 K 不得命中 ASCII k
+        assert!(!external_launch_path_eq(
+            "C:\\Tools\\\u{212A}.exe",
+            r"C:\Tools\k.exe"
+        ));
+        assert!(!external_launch_path_eq(
+            "C:\\Tools\\\u{212A}.exe",
+            "C:\\Tools\\k.exe"
+        ));
+        // 非 ASCII 大小写不同也不命中（Unicode 简单折叠不得生效）
+        assert!(!external_launch_path_eq(
+            "C:\\Tools\\\u{00C0}.exe",
+            "C:\\Tools\\\u{00E0}.exe"
+        ));
+        assert!(external_launch_path_eq(
+            "C:\\Tools\\\u{00C0}.exe",
+            "c:\\tools\\\u{00C0}.EXE"
+        ));
+        // 在允许列表中同样不得误命中
+        let allowed = vec![r"C:\Tools\k.exe".to_string()];
+        assert!(!is_external_launch_path_allowed(
+            &allowed,
+            "C:\\Tools\\\u{212A}.exe"
+        ));
+        assert!(is_external_launch_path_allowed(&allowed, r"C:\TOOLS\K.EXE"));
     }
 
     #[test]

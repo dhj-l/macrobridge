@@ -11,7 +11,7 @@
 //!    启动/失败日志与引擎宿主线程完全解耦，绝不阻塞引擎或 Tauri 主线程。
 
 use std::collections::{HashMap, VecDeque};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -40,6 +40,9 @@ pub struct LaunchRequest {
     pub macro_id: Option<String>,
     pub path: String,
     pub style: LaunchStyle,
+    /// 入队时的队列代次；急停/关总闸/切方案/退出会调用 `LaunchQueue::invalidate` 递增代次，
+    /// 工作线程处理前比对代次，不一致的旧请求一律拒绝（不调用启动器）。
+    pub generation: u64,
 }
 
 /// 测试/未注入启动器时的安全默认：永不启动任何进程（fail-closed）。
@@ -60,16 +63,41 @@ impl ExternalLauncher for DisabledExternalLauncher {
 pub struct LaunchQueue {
     tx: Sender<LaunchRequest>,
     log_hub: Arc<LogHub>,
+    generation: Arc<AtomicU64>,
 }
 
 impl LaunchQueue {
     pub fn new(log_hub: Arc<LogHub>, capacity: usize) -> (Self, Receiver<LaunchRequest>) {
         let (tx, rx) = crossbeam_channel::bounded(capacity.max(1));
-        (Self { tx, log_hub }, rx)
+        (
+            Self {
+                tx,
+                log_hub,
+                generation: Arc::new(AtomicU64::new(0)),
+            },
+            rx,
+        )
+    }
+
+    /// 当前代次（入队时写入请求，工作线程处理前比对）。
+    pub fn current_generation(&self) -> u64 {
+        self.generation.load(Ordering::Acquire)
+    }
+
+    /// 使已入队但尚未处理的全部请求失效（急停/关总闸/切方案/退出时调用）。
+    pub fn invalidate(&self) {
+        self.generation.fetch_add(1, Ordering::AcqRel);
+    }
+
+    /// 供后台工作线程共享读取代次的句柄。
+    pub fn generation_handle(&self) -> Arc<AtomicU64> {
+        self.generation.clone()
     }
 
     /// 非阻塞投递：队列满或工作线程断开时必须记录 Error（绝不静默丢、绝不 panic/阻塞）。
-    pub fn enqueue(&self, req: LaunchRequest) {
+    /// 入队时自动携带当前代次（调用方不需要也不应该自行设置）。
+    pub fn enqueue(&self, mut req: LaunchRequest) {
+        req.generation = self.current_generation();
         match self.tx.try_send(req) {
             Ok(()) => {}
             Err(TrySendError::Full(req)) => {
@@ -107,6 +135,7 @@ pub fn run_launch_worker(
     launcher: Arc<dyn ExternalLauncher>,
     log_hub: Arc<LogHub>,
     shutdown: Arc<AtomicBool>,
+    generation: Arc<AtomicU64>,
 ) {
     let mut recent: HashMap<String, VecDeque<Instant>> = HashMap::new();
     loop {
@@ -117,6 +146,14 @@ pub fn run_launch_worker(
             Ok(req) => {
                 if shutdown.load(Ordering::Acquire) {
                     break;
+                }
+                if req.generation != generation.load(Ordering::Acquire) {
+                    log_denied(
+                        &log_hub,
+                        &req,
+                        "已急停/停用/切方案/退出，入队请求失效（代次不匹配）",
+                    );
+                    continue;
                 }
                 handle_launch_request(
                     req,
@@ -183,7 +220,9 @@ pub(crate) fn handle_launch_request(
         );
         return;
     }
-    // 运行时再次校验文件仍存在、为普通 .exe、非重解析点且规范化一致（防授权后文件被替换）。
+    // 运行时再次校验文件仍存在、为普通 .exe、非重解析点且规范化一致
+    // （防授权后文件被移动/删除/替换为链接或重解析点导致规范化路径变化；不校验文件内容哈希）。
+
     let verified_path = match resolve_existing_exe_path(&normalized) {
         Ok(p) => p,
         Err(e) => {
@@ -191,9 +230,9 @@ pub(crate) fn handle_launch_request(
             return;
         }
     };
-    // 同一路径滚动窗口限流（大小写不敏感）。
+    // 同一路径滚动窗口限流（仅 ASCII 大小写不敏感，避免 Unicode 折叠把不同文件归并到同一 key）。
     let window = Duration::from_secs(EXTERNAL_LAUNCH_WINDOW_SECS);
-    let key = verified_path.to_lowercase();
+    let key = verified_path.to_ascii_lowercase();
     recent.retain(|_, q| {
         while let Some(front) = q.front() {
             if now.saturating_duration_since(*front) >= window {
@@ -295,6 +334,7 @@ mod tests {
             macro_id: Some("macro-1".into()),
             path: path.into(),
             style: LaunchStyle::Hidden,
+            generation: 0,
         }
     }
 
@@ -505,12 +545,13 @@ mod tests {
         let l = Arc::new(CountingLauncher::default());
         let shutdown = Arc::new(AtomicBool::new(false));
         let (queue, rx) = LaunchQueue::new(log.clone(), 4);
+        let generation = queue.generation_handle();
         let handle = std::thread::spawn({
             let shared = shared.clone();
             let l = l.clone();
             let log = log.clone();
             let shutdown = shutdown.clone();
-            move || run_launch_worker(rx, shared, l, log, shutdown)
+            move || run_launch_worker(rx, shared, l, log, shutdown, generation)
         });
         queue.enqueue(req(&exe));
         for _ in 0..200 {
@@ -520,6 +561,75 @@ mod tests {
             std::thread::sleep(Duration::from_millis(5));
         }
         assert_eq!(l.calls.load(Ordering::SeqCst), 1);
+        shutdown.store(true, Ordering::SeqCst);
+        handle.join().unwrap();
+    }
+
+    #[test]
+    fn invalidate_discards_queued_requests_and_new_generation_still_works() {
+        let (_dir, exe) = temp_exe();
+        let log = Arc::new(LogHub::new(None));
+        let mut cfg = AppConfig::new_default("2026-12-31T00:00:00Z", "p1");
+        cfg.settings.external_launch_enabled = true;
+        cfg.settings.external_launch_allowed_paths = vec![exe.clone()];
+        let shared = Arc::new(Mutex::new(ConfigState::from_loaded(cfg, false)));
+        let l = Arc::new(CountingLauncher::default());
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let (queue, rx) = LaunchQueue::new(log.clone(), 8);
+        let generation = queue.generation_handle();
+        // 入队多条旧请求后立即失效（工作线程尚未启动，确定性验证代次拒绝）
+        queue.enqueue(req(&exe));
+        queue.enqueue(req(&exe));
+        queue.enqueue(req(&exe));
+        assert_eq!(queue.current_generation(), 0);
+        queue.invalidate();
+        assert_eq!(queue.current_generation(), 1);
+        let handle = std::thread::spawn({
+            let shared = shared.clone();
+            let l = l.clone();
+            let log = log.clone();
+            let shutdown = shutdown.clone();
+            move || run_launch_worker(rx, shared, l, log, shutdown, generation)
+        });
+        // 等待旧请求全部被消费并记录 Denied
+        for _ in 0..200 {
+            if count_logs(&log, codes::EXTERNAL_LAUNCH_DENIED, LogLevel::Warning) >= 3 {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(
+            l.calls.load(Ordering::SeqCst),
+            0,
+            "失效代次的旧请求绝不能调用启动器"
+        );
+        assert_eq!(
+            count_logs(&log, codes::EXTERNAL_LAUNCH_ALLOWED, LogLevel::Info),
+            0
+        );
+        assert!(
+            count_logs(&log, codes::EXTERNAL_LAUNCH_DENIED, LogLevel::Warning) >= 3,
+            "每条失效旧请求都应写 Warning EXTERNAL_LAUNCH_DENIED"
+        );
+        let denied_has_reason = log.recent(500).into_iter().any(|entry| {
+            entry.code.as_deref() == Some(codes::EXTERNAL_LAUNCH_DENIED)
+                && entry.message.contains("入队请求失效")
+        });
+        assert!(denied_has_reason, "Denied 日志应包含失效原因");
+
+        // invalidate 之后新入队的请求（新代次）正常工作
+        queue.enqueue(req(&exe));
+        for _ in 0..200 {
+            if l.calls.load(Ordering::SeqCst) == 1 {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(l.calls.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            count_logs(&log, codes::EXTERNAL_LAUNCH_ALLOWED, LogLevel::Info),
+            1
+        );
         shutdown.store(true, Ordering::SeqCst);
         handle.join().unwrap();
     }

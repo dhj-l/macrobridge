@@ -18,7 +18,6 @@ import {
   type AppliedFix,
   type DetectionDto,
   type Diagnostic,
-  type IrNode,
   type MacroDetailDto,
   type ParseOptions,
   type ParseOutcome,
@@ -44,6 +43,11 @@ import {
 import DiagnosticList from "./DiagnosticList.vue";
 import RecompileXmbcBox from "./RecompileXmbcBox.vue";
 import ExternalLaunchAuthModal from "./ExternalLaunchAuthModal.vue";
+import {
+  collectLaunchAppPaths,
+  externalLaunchPathEquals,
+  isExternalLaunchPathAllowed,
+} from "../utils/externalLaunch";
 
 const props = withDefaults(
   defineProps<{
@@ -334,24 +338,18 @@ const canImport = computed(() => {
 
 function collectCandidateLaunchPaths(candidates: ParsedMacroCandidate[]): string[] {
   const out: string[] = [];
-  const walk = (node: IrNode) => {
-    if (node.type === "launch_app") {
-      if (node.path && !out.some((p) => p.toLowerCase() === node.path.toLowerCase())) {
-        out.push(node.path);
+  for (const c of candidates) {
+    for (const p of collectLaunchAppPaths(c.program.root)) {
+      if (p && !out.some((q) => externalLaunchPathEquals(q, p))) {
+        out.push(p);
       }
-      return;
     }
-    if (node.type === "sequence" || node.type === "repeat_times") {
-      for (const child of node.steps) walk(child);
-    }
-  };
-  for (const c of candidates) walk(c.program.root);
+  }
   return out;
 }
 
 function isPathAllowed(settings: AppSettings, path: string): boolean {
-  const allowed = settings.externalLaunchAllowedPaths ?? [];
-  return allowed.some((p) => p.toLowerCase() === path.toLowerCase());
+  return isExternalLaunchPathAllowed(settings.externalLaunchAllowedPaths ?? [], path);
 }
 
 /**

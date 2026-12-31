@@ -847,6 +847,16 @@ fn build_binding(
         }
         diagnostics.extend(errs);
     } else if let Some(cand) = outcome.candidates.first() {
+        // V1.2 验收修复（P1）：候选的非 Error 诊断（至少 Warning，含 `XMBC_RUN_REQUIRES_AUTHORIZATION`）
+        // 必须并入绑定诊断，让预览页能看到 `{RUN*}` 外部程序启动警告；Warning 不影响 `importable()`，
+        // 真正的写入拦截由 `commit_xmbc_config_import` 事务内的 `ensure_external_launch_authorized` 负责。
+        let mut non_error: Vec<Diagnostic> = cand
+            .diagnostics
+            .iter()
+            .filter(|d| !d.is_error())
+            .cloned()
+            .collect();
+        diagnostics.append(&mut non_error);
         if cand.has_errors() {
             diagnostics.extend(cand.error_diagnostics().into_iter().cloned());
         } else {

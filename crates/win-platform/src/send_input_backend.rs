@@ -595,6 +595,65 @@ mod tests {
     }
 
     #[test]
+    fn scancode_mode_media_volume_browser_keys_fallback_to_vk() {
+        // V1.2 新增 14 个媒体/音量/浏览器规范键：scan_code=0、extended=true，ScanCode 模式必须回退 VK。
+        let cases: [(&str, u16); 14] = [
+            ("MEDIANEXT", 0xB0),
+            ("MEDIAPREV", 0xB1),
+            ("MEDIASTOP", 0xB2),
+            ("MEDIAPLAY", 0xB3),
+            ("VOLUMEMUTE", 0xAD),
+            ("VOLUMEDOWN", 0xAE),
+            ("VOLUMEUP", 0xAF),
+            ("BROWSERBACK", 0xA6),
+            ("BROWSERFORWARD", 0xA7),
+            ("BROWSERREFRESH", 0xA8),
+            ("BROWSERSTOP", 0xA9),
+            ("BROWSERSEARCH", 0xAA),
+            ("BROWSERFAVORITES", 0xAB),
+            ("BROWSERHOME", 0xAC),
+        ];
+        for (name, expected_vk) in cases {
+            let down = plan_keyboard_input(&KeyRef::named(name), scan_meta(), false)
+                .unwrap_or_else(|| panic!("{name} down plan missing"));
+            assert!(down.used_fallback_vk, "{name} down must fallback to VK");
+            assert_eq!(down.w_vk, expected_vk, "{name} down vk");
+            assert_eq!(down.w_scan, 0, "{name} down w_scan");
+            assert_eq!(down.dw_flags & KEYEVENTF_SCANCODE.0, 0, "{name} down flags");
+            assert_eq!(
+                down.dw_flags & KEYEVENTF_EXTENDEDKEY.0,
+                KEYEVENTF_EXTENDEDKEY.0,
+                "{name} down extended"
+            );
+
+            let up = plan_keyboard_input(&KeyRef::named(name), scan_meta(), true)
+                .unwrap_or_else(|| panic!("{name} up plan missing"));
+            assert!(up.used_fallback_vk, "{name} up must fallback to VK");
+            assert_eq!(up.w_vk, expected_vk, "{name} up vk");
+            assert_eq!(up.w_scan, 0, "{name} up w_scan");
+            assert_eq!(
+                up.dw_flags,
+                KEYEVENTF_EXTENDEDKEY.0 | KEYEVENTF_KEYUP.0,
+                "{name} up flags"
+            );
+
+            // VK 模式下同样是 extended VK 且不算回退
+            let vk = plan_keyboard_input(&KeyRef::named(name), vk_meta(), false).unwrap();
+            assert_eq!(vk.w_vk, expected_vk, "{name} vk mode");
+            assert_eq!(vk.w_scan, 0, "{name} vk mode w_scan");
+            assert_eq!(
+                vk.dw_flags & KEYEVENTF_EXTENDEDKEY.0,
+                KEYEVENTF_EXTENDEDKEY.0,
+                "{name} vk mode extended"
+            );
+            assert!(
+                !vk.used_fallback_vk,
+                "{name} vk mode must not mark fallback"
+            );
+        }
+    }
+
+    #[test]
     fn virtual_key_mode_pause_does_not_mark_fallback() {
         let pause = plan_keyboard_input(&KeyRef::named("PAUSE"), vk_meta(), false).unwrap();
         assert_eq!(pause.w_vk, 0x13);

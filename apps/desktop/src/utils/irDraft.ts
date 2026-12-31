@@ -527,6 +527,12 @@ export function validateIrDraftClient(program: IrProgram): IrValidationIssue[] {
 /** 与 Rust `ProgramValidator` 一致的硬限制。 */
 export const MAX_IR_NODES = 50_000;
 export const MAX_IR_DEPTH = 64;
+/** 与 Rust `core_types::validator::MAX_EXPANDED_LEAF_BUDGET` 对齐。 */
+export const MAX_IR_EXPANDED_LEAF_BUDGET = 1_000_000;
+/** 与 Rust `core_types::validator::MAX_ESTIMATED_PROGRAM_BYTES` 对齐（16 MiB）。 */
+export const MAX_IR_ESTIMATED_BYTES = 16 * 1024 * 1024;
+/** 与 Rust `std::mem::size_of::<IrNode>()` 对齐（40 字节；见 docs/benchmarks-mvp.md）。 */
+export const IR_NODE_ESTIMATED_BYTES = 40;
 
 /**
  * 内存剪贴板：持有一棵已深拷贝的子树及其来源元数据。
@@ -547,7 +553,17 @@ export type CutIrNodeResult =
   | { ok: false; error: string };
 
 export type PasteIrNodeResult =
-  | { ok: true; root: IrNode; insertedPath: string }
+  | {
+      ok: true;
+      root: IrNode;
+      insertedPath: string;
+      /**
+       * V1.2 验收修复：粘贴成功后的剪贴板状态。
+       * `mode === "cut"` 为一次性语义：粘贴成功后返回 `null`（调用方应清空剪贴板），避免同一剪切内容被多次粘贴；
+       * `mode === "copy"` 保留原剪贴板以便连续粘贴。
+       */
+      nextClipboard: IrClipboard | null;
+    }
   | { ok: false; error: string };
 
 export type IrPasteLimitsResult =
@@ -559,33 +575,62 @@ function errorMessageOf(e: unknown): string {
 }
 
 /**
- * 迭代统计节点总数与容器最大嵌套深度（根容器记为第 1 层，与 `validateIrDraftClient` 一致）。
+ * 迭代统计节点总数、容器最大嵌套深度、最坏展开叶子动作数（含 `repeat_times` 乘数）与估算字节数。
+ * 根容器记为第 1 层（与 `validateIrDraftClient` 一致）；估算字节数与 Rust `ProgramValidator`
+ * 对齐：每个节点计 `size_of::<IrNode>()`（40 字节）+ `type_text.text` 的 UTF-8 字节数。
  * 使用显式栈避免深层树递归爆栈。
  */
-export function analyzeIrLimits(root: IrNode): { nodeCount: number; maxContainerDepth: number } {
+export function analyzeIrLimits(root: IrNode): {
+  nodeCount: number;
+  maxContainerDepth: number;
+  expandedLeafActions: number;
+  estimatedBytes: number;
+} {
+  const encoder = new TextEncoder();
   let nodeCount = 0;
   let maxContainerDepth = 0;
-  const stack: { node: IrNode; depth: number }[] = [{ node: root, depth: 1 }];
+  let expandedLeafActions = 0;
+  let estimatedBytes = 0;
+  const stack: { node: IrNode; depth: number; mult: number }[] = [
+    { node: root, depth: 1, mult: 1 },
+  ];
   while (stack.length > 0) {
-    const item = stack.pop() as { node: IrNode; depth: number };
+    const item = stack.pop() as { node: IrNode; depth: number; mult: number };
     nodeCount += 1;
+    const textBytes =
+      item.node.type === "type_text" ? encoder.encode(item.node.text).length : 0;
+    estimatedBytes += IR_NODE_ESTIMATED_BYTES + textBytes;
     if (isContainerNode(item.node)) {
       if (item.depth > maxContainerDepth) maxContainerDepth = item.depth;
+      const nextMult =
+        item.node.type === "repeat_times"
+          ? Math.min(
+              item.mult * Math.max(0, item.node.count),
+              MAX_IR_EXPANDED_LEAF_BUDGET + 1,
+            )
+          : item.mult;
       const steps = item.node.steps;
       for (let i = steps.length - 1; i >= 0; i -= 1) {
-        stack.push({ node: steps[i], depth: item.depth + 1 });
+        stack.push({ node: steps[i], depth: item.depth + 1, mult: nextMult });
       }
+    } else {
+      expandedLeafActions = Math.min(
+        expandedLeafActions + item.mult,
+        MAX_IR_EXPANDED_LEAF_BUDGET + 1,
+      );
     }
   }
-  return { nodeCount, maxContainerDepth };
+  return { nodeCount, maxContainerDepth, expandedLeafActions, estimatedBytes };
 }
 
 /**
- * 粘贴前预检：对候选整棵树校验节点总数 ≤ 50,000 与容器嵌套深度 ≤ 64。
+ * 粘贴前预检：对候选整棵树校验与 Rust `ProgramValidator` 一致的硬限额：
+ * 节点总数 ≤ 50,000、容器嵌套深度 ≤ 64、最坏展开叶子动作数 ≤ 1,000,000、估算体积 ≤ 16 MiB。
  * 纯函数，不修改传入对象；超限时返回可读中文错误。
  */
 export function validatePasteLimits(root: IrNode): IrPasteLimitsResult {
-  const { nodeCount, maxContainerDepth } = analyzeIrLimits(root);
+  const { nodeCount, maxContainerDepth, expandedLeafActions, estimatedBytes } =
+    analyzeIrLimits(root);
   if (nodeCount > MAX_IR_NODES) {
     return {
       ok: false,
@@ -598,6 +643,22 @@ export function validatePasteLimits(root: IrNode): IrPasteLimitsResult {
     return {
       ok: false,
       error: `粘贴后 sequence/repeat_times 嵌套深度 ${maxContainerDepth} 超过 ${MAX_IR_DEPTH} 层上限，已拒绝粘贴`,
+      nodeCount,
+      maxContainerDepth,
+    };
+  }
+  if (expandedLeafActions > MAX_IR_EXPANDED_LEAF_BUDGET) {
+    return {
+      ok: false,
+      error: `粘贴后最坏展开叶子动作数超过预算 ${MAX_IR_EXPANDED_LEAF_BUDGET.toLocaleString("en-US")}（疑似嵌套循环失控），已拒绝粘贴`,
+      nodeCount,
+      maxContainerDepth,
+    };
+  }
+  if (estimatedBytes > MAX_IR_ESTIMATED_BYTES) {
+    return {
+      ok: false,
+      error: `粘贴后编译产物估算大小 ${estimatedBytes.toLocaleString("en-US")} 字节超过上限 16 MiB（${MAX_IR_ESTIMATED_BYTES.toLocaleString("en-US")} 字节），已拒绝粘贴`,
       nodeCount,
       maxContainerDepth,
     };
@@ -699,7 +760,12 @@ export function pasteIrAfter(
   }
   const limits = validatePasteLimits(inserted.root);
   if (!limits.ok) return pasteFailure(limits.error);
-  return { ok: true, root: inserted.root, insertedPath: inserted.path };
+  return {
+    ok: true,
+    root: inserted.root,
+    insertedPath: inserted.path,
+    nextClipboard: clipboard.mode === "cut" ? null : clipboard,
+  };
 }
 
 /**
@@ -739,5 +805,10 @@ export function pasteIrIntoContainer(
   }
   const limits = validatePasteLimits(inserted.root);
   if (!limits.ok) return pasteFailure(limits.error);
-  return { ok: true, root: inserted.root, insertedPath: inserted.path };
+  return {
+    ok: true,
+    root: inserted.root,
+    insertedPath: inserted.path,
+    nextClipboard: clipboard.mode === "cut" ? null : clipboard,
+  };
 }

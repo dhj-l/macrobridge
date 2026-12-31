@@ -5,6 +5,9 @@ import assert from "node:assert/strict";
 const { createMockTransport } = await import("../src/api/mock.ts");
 
 const makeTransport = () => createMockTransport();
+const BS = String.fromCharCode(92);
+const RUN_EXE = "C:" + BS + "Tools" + BS + "App.exe";
+const RUN_OTHER = "C:" + BS + "Tools" + BS + "Other.exe";
 const input = (text) => ({ text });
 const parseOpts = () => ({
   trimWhitespace: false,
@@ -312,4 +315,79 @@ test("update_settings 完整对象更新与 get_settings 一致", async () => {
   const updated = await t.invoke("update_settings", { patch: s });
   assert.equal(updated.maxConcurrentTasks, 5);
   assert.equal((await t.invoke("get_settings", {})).maxConcurrentTasks, 5);
+});
+
+
+test("Mock launch_app 写入路径（保存/应用草稿/重编译）未授权拒绝，授权后可写入", async () => {
+  const t = makeTransport();
+  const before = (await t.invoke("list_macros", {})).length;
+  const saveRun = (text) =>
+    t.invoke("save_macro_candidate", {
+      req: {
+        input: input(text),
+        adapterId: "xmbc.simkeys",
+        options: parseOpts(),
+        item: { candidateKey: "xmbc:main" },
+      },
+    });
+
+  // 未授权（默认关闭 + 空列表）：保存被拒绝且不新增宏
+  await assert.rejects(
+    saveRun("{RUN:C:/Tools/App.exe}"),
+    (err) =>
+      err?.code === "EXTERNAL_LAUNCH_NOT_AUTHORIZED" &&
+      err?.details?.externalLaunchEnabled === false &&
+      err.message.includes(RUN_EXE),
+  );
+  assert.equal((await t.invoke("list_macros", {})).length, before);
+
+  // 授权 + 开启总开关
+  await t.invoke("authorize_external_launch", { path: RUN_EXE });
+  await t.invoke("set_external_launch_enabled", { enabled: true });
+  const m = await saveRun("{RUN:C:/Tools/App.exe}");
+  assert.equal(m.program.root.steps[0].type, "launch_app");
+  assert.equal(m.program.root.steps[0].path, RUN_EXE);
+  assert.equal((await t.invoke("list_macros", {})).length, before + 1);
+
+  // apply_macro_ir_draft：未授权路径拒绝且 revision 不变；已授权路径成功
+  const rev = m.revision;
+  await assert.rejects(
+    t.invoke("apply_macro_ir_draft", {
+      id: m.id,
+      draftIr: {
+        irVersion: 1,
+        root: {
+          type: "sequence",
+          steps: [{ type: "launch_app", path: RUN_OTHER, style: "normal" }],
+        },
+      },
+    }),
+    (err) => err?.code === "EXTERNAL_LAUNCH_NOT_AUTHORIZED" && err?.details?.externalLaunchEnabled === true,
+  );
+  assert.equal((await t.invoke("get_macro", { id: m.id })).revision, rev);
+  const applied = await t.invoke("apply_macro_ir_draft", {
+    id: m.id,
+    draftIr: {
+      irVersion: 1,
+      root: {
+        type: "sequence",
+        steps: [{ type: "launch_app", path: RUN_EXE, style: "hidden" }],
+      },
+    },
+  });
+  assert.equal(applied.revision, rev + 1);
+
+  // recompile_macro_from_xmbc：未授权 RUN 拒绝且 revision 不变；已授权路径成功
+  const rev2 = applied.revision;
+  await assert.rejects(
+    t.invoke("recompile_macro_from_xmbc", { id: m.id, source: "{RUN:C:/Tools/Other.exe}" }),
+    (err) => err?.code === "EXTERNAL_LAUNCH_NOT_AUTHORIZED",
+  );
+  assert.equal((await t.invoke("get_macro", { id: m.id })).revision, rev2);
+  const recompiled = await t.invoke("recompile_macro_from_xmbc", {
+    id: m.id,
+    source: "{RUN:C:/Tools/App.exe}",
+  });
+  assert.equal(recompiled.revision, rev2 + 1);
+  assert.equal(recompiled.program.root.steps[0].path, RUN_EXE);
 });

@@ -137,7 +137,9 @@ const cutNodeTitle = computed(() => {
 const pasteAfterTitle = computed(() => {
   if (!hasClipboard.value) return "剪贴板为空：请先复制或剪切一个节点";
   if (!selectedNode.value) return "所选路径不存在，无法粘贴到其后";
-  return "将剪贴板节点深拷贝后粘贴到所选节点之后（同父级同级插入）";
+  return clipboard.value?.mode === "cut"
+    ? "将剪贴板（剪切，一次性）节点深拷贝后粘贴到所选节点之后（同父级同级插入），成功后清空剪贴板"
+    : "将剪贴板节点深拷贝后粘贴到所选节点之后（同父级同级插入）";
 });
 const pasteIntoTitle = computed(() => {
   if (!hasClipboard.value) return "剪贴板为空：请先复制或剪切一个节点";
@@ -145,7 +147,9 @@ const pasteIntoTitle = computed(() => {
   if (!isSelectedContainer.value) {
     return "所选节点不是容器节点（sequence / repeat_times），无法粘贴进容器";
   }
-  return "将剪贴板节点深拷贝后粘贴到所选容器子步骤末尾";
+  return clipboard.value?.mode === "cut"
+    ? "将剪贴板（剪切，一次性）节点深拷贝后粘贴到所选容器子步骤末尾，成功后清空剪贴板"
+    : "将剪贴板节点深拷贝后粘贴到所选容器子步骤末尾";
 });
 
 function loadNodeFormFromSelection() {
@@ -359,16 +363,24 @@ function doCutNode() {
 }
 
 function doPasteAfter() {
+  const wasCut = clipboard.value?.mode === "cut";
   const res = pasteIrAfter(draftProgram.value.root, clipboard.value, selectedPath.value);
   if (!res.ok) {
     message.error(res.error);
     return;
   }
+  // 剪切剪贴板一次性语义：粘贴成功后清空剪贴板（复制模式保留以便连续粘贴）
+  clipboard.value = res.nextClipboard;
   updateDraftRoot(res.root, res.insertedPath);
-  message.success(`已粘贴到所选节点之后（新路径 ${res.insertedPath}）`);
+  message.success(
+    wasCut
+      ? `已粘贴剪切内容到所选节点之后（新路径 ${res.insertedPath}），剪贴板已清空`
+      : `已粘贴到所选节点之后（新路径 ${res.insertedPath}）`,
+  );
 }
 
 function doPasteIntoContainer() {
+  const wasCut = clipboard.value?.mode === "cut";
   const res = pasteIrIntoContainer(
     draftProgram.value.root,
     clipboard.value,
@@ -378,8 +390,13 @@ function doPasteIntoContainer() {
     message.error(res.error);
     return;
   }
+  clipboard.value = res.nextClipboard;
   updateDraftRoot(res.root, res.insertedPath);
-  message.success(`已粘贴到所选容器末尾（新路径 ${res.insertedPath}）`);
+  message.success(
+    wasCut
+      ? `已粘贴剪切内容到所选容器末尾（新路径 ${res.insertedPath}），剪贴板已清空`
+      : `已粘贴到所选容器末尾（新路径 ${res.insertedPath}）`,
+  );
 }
 
 function doMove(delta: -1 | 1, path?: string) {

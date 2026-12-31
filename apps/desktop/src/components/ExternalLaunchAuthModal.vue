@@ -189,8 +189,8 @@ function formatSize(bytes: number): string {
       <!-- 模式 A：仅需确认开启总开关 -->
       <template v-if="enableOnly">
         <NAlert type="info" :bordered="false">
-          所需路径均已在允许列表中，但「外部程序启动」总开关当前处于关闭状态。开启后宏中的
-          <span class="mono">launch_app</span> 节点才会被允许执行。
+          「外部程序启动」总开关当前处于关闭状态。开启后，宏中已授权路径的
+          <span class="mono">launch_app</span> 节点才会被允许执行；未授权路径仍会被运行时拒绝。
         </NAlert>
         <NCheckbox v-model:checked="acknowledged">
           我已知晓风险：开启后，已授权路径的外部程序会在宏运行时被启动，且不再逐次确认

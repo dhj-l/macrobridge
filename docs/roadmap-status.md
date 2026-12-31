@@ -2,6 +2,7 @@
 
 > 基线：`863b023`（V1.1 + 收尾，Rust 953 passed / 4 ignored、前端 92/92）。
 > 本轮（V1.2 收尾 + V1.1-3 块复制粘贴 + 验收文档）实现提交：`02a3664`。
+> V1.2 验收遗留修复（1 个 P1 + 若干 P2）见提交历史：`commit_xmbc_config_import` 事务内外部启动授权复核与 `config_xml` 候选 Warning 并入、启动队列代次失效、总开关两步确认、Mock 写入路径授权、仅 ASCII 路径比较、粘贴限额与 cut 一次性语义等。
 > 详细设计见各 ADR 与本轮 `docs/adr/0010-v1.2-xmbc-media-browser-and-gated-external-launch.md`。
 
 ## 1. PRD 22 V1.1 状态
@@ -10,7 +11,7 @@
 |---|---|---|---|
 | V1.1-1 | XMBC 2.20.5 完整配置（`XMBCSettings.xml`）导入：方案拆分、绑定映射、未支持报告 | 已完成（历史基线） | 提交 `142d0dc`、`319b3cf` 等；ADR 0008；`crates/app-service/src/xmbc_config.rs`、`tests/xmbc_config_tests.rs`、`crates/source-xmbc/src/config_xml.rs`、fixture `fixtures/xmbc/xml/xmbcsettings-2.20.5-sample.xml` |
 | V1.1-2 | 按应用自动切换方案（进程名/通配规则、手动锁定、默认方案兜底） | 已完成（历史基线） | 提交 `142d0dc`；`crates/app-service/src/auto_switch.rs`、`tests/auto_switch_tests.rs`；前端 `utils/autoSwitch.ts`、`tests/autoSwitch.test.mjs` |
-| V1.1-3 | 步骤编辑器（拖/移/增删/改参、随机延迟节点、本地草稿与 ProgramValidator 预检）；**本轮补齐子树复制/剪切/粘贴** | 已完成（本轮补齐块操作） | 历史：`MacroStepsTab.vue` + `irDraft.ts`；本轮：`irDraft.ts` 新增 `copyIrNodeAtPath`/`cutIrNodeAtPath`/`pasteIrAfter`/`pasteIrIntoContainer`/`analyzeIrLimits`/`validatePasteLimits`（50,000 节点、64 层预检），`tests/utils.test.mjs` 新增 9 项测试；`run `pnpm test:ui` 101/101 通过（基线 92 → 101） |
+| V1.1-3 | 步骤编辑器（拖/移/增删/改参、随机延迟节点、本地草稿与 ProgramValidator 预检）；**本轮补齐子树复制/剪切/粘贴** | 已完成（本轮补齐块操作） | 历史：`MacroStepsTab.vue` + `irDraft.ts`；本轮：`irDraft.ts` 新增 `copyIrNodeAtPath`/`cutIrNodeAtPath`/`pasteIrAfter`/`pasteIrIntoContainer`/`analyzeIrLimits`/`validatePasteLimits`（50,000 节点、64 层、展开叶子 1,000,000、估算体积 16 MiB 预检；剪切粘贴后清空剪贴板的一次性语义），`tests/utils.test.mjs` 从 24 项增至 **37 项（净增 13 项**：块操作/深拷贝/限额/一次性剪切 12 项 + `launch_app` 校验 1 项；原 `createDefaultNode` 测试更新为 17 种类型）；前端 `pnpm test:ui` 由基线 92 项增至 **109 项全部通过** |
 | V1.1-4 | 按键录制器（倒计时/F11/F12/组合键/自身窗口过滤）与按住临时层（Fn 层） | 已完成（历史基线） | 提交 `142d0dc`、`319b3cf`；`crates/app-service/src/recorder.rs`、`runtime_manager.rs`、`tests/recorder_tests.rs`、`tests/layer_tests.rs`；前端 `RecorderModal.vue`、`utils/layers.ts`、`tests/recorder.test.mjs`/`layers.test.mjs` |
 | 收尾 | 开机自启（HKCU Run 对齐 + 回滚）、性能基准探针、急停异步落盘修复 | 已完成（历史基线） | 提交 `142d0dc`、`3471459`、`b89ed59`、`863b023`；`docs/benchmarks-mvp.md`、`crates/app-service/tests/startup_tests.rs` |
 

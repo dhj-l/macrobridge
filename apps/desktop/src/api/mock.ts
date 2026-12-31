@@ -47,8 +47,15 @@ import type {
   TriggerSpec,
   XmbcConfigCommitResultDto,
   XmbcConfigPreviewDto,
+  XmbcPreviewBindingDto,
 } from "../types/api";
 import type { IpcTransport, UnlistenFn } from "./ipc";
+import {
+  asciiLower,
+  collectLaunchAppPaths,
+  externalLaunchPathEquals,
+  isExternalLaunchAuthorized,
+} from "../utils/externalLaunch";
 
 interface CachedImport {
   macroCount: number;
@@ -146,12 +153,8 @@ function normalizeMockExternalLaunchPath(raw: string): string | null {
   const forbidden = ['"', "{", "}", "<", ">", "|", "?", "*", ":"];
   if ([...rest].some((ch) => forbidden.includes(ch) || ch.charCodeAt(0) < 32)) return null;
   const last = segments[segments.length - 1];
-  if (!last.toLowerCase().endsWith(".exe") || last.toLowerCase() === ".exe") return null;
+  if (!asciiLower(last).endsWith(".exe") || asciiLower(last) === ".exe") return null;
   return norm;
-}
-
-function mockLaunchPathEquals(a: string, b: string): boolean {
-  return a.toLowerCase() === b.toLowerCase();
 }
 
 const MOUSE_VK: Record<string, number> = {
@@ -738,6 +741,74 @@ export function createMockTransport(): IpcTransport {
     state.logs.unshift(entry);
     if (state.logs.length > 500) state.logs.length = 500;
     emit("engine://logs", { entries: [entry] });
+  }
+
+  /** V1.2 验收修复：Mock 写入路径（保存/应用草稿/重编译/XMBC 配置导入）与后端一致的授权门控。 */
+  function assertMockExternalLaunchAuthorized(program: IrProgram): void {
+    const paths = collectLaunchAppPaths(program.root);
+    if (paths.length === 0) return;
+    const settings = state.config.settings;
+    const unauthorized: string[] = [];
+    for (const p of paths) {
+      if (
+        !isExternalLaunchAuthorized(settings, p) &&
+        !unauthorized.some((u) => externalLaunchPathEquals(u, p))
+      ) {
+        unauthorized.push(p);
+      }
+    }
+    if (unauthorized.length === 0) return;
+    const reason =
+      settings.externalLaunchEnabled !== true
+        ? "外部程序启动总开关未开启"
+        : "存在未在允许列表中的外部程序路径";
+    throw new ApiRequestError(
+      "EXTERNAL_LAUNCH_NOT_AUTHORIZED",
+      `宏包含 launch_app 外部程序启动节点，但${reason}；请先在设置页「外部程序启动（高风险）」授权对应路径并开启外部程序启动总开关（完成显式两步确认）后再保存或导入（未授权路径：${unauthorized.join("、")}）`,
+      {
+        unauthorizedPaths: unauthorized,
+        externalLaunchEnabled: settings.externalLaunchEnabled === true,
+      },
+    );
+  }
+
+  /** 为 Mock XMBC 配置绑定的 keysSource 构造简化 IR（含 `{RUN*}` 时生成 launch_app）。 */
+  function mockXmbcBindingProgram(keysSource: string): IrProgram {
+    const run = keysSource.match(/\{(RUN(?:HID|MAX|MIN|INA)?):([^}]*)\}/i);
+    if (run) {
+      const normalized = normalizeMockExternalLaunchPath(run[2] ?? "");
+      if (!normalized) {
+        throw new ApiRequestError(
+          "XMBC_RUN_PATH_INVALID",
+          `启动外部程序标签 {${run[1]}} 路径非法（Mock 示例诊断）`,
+        );
+      }
+      const head = run[1].toUpperCase();
+      const style: LaunchStyle =
+        head === "RUNHID"
+          ? "hidden"
+          : head === "RUNMAX"
+            ? "maximized"
+            : head === "RUNMIN"
+              ? "minimized"
+              : head === "RUNINA"
+                ? "noActivate"
+                : "normal";
+      return {
+        irVersion: 1,
+        root: {
+          type: "sequence",
+          steps: [{ type: "launch_app", path: normalized, style }],
+        },
+      };
+    }
+    return {
+      irVersion: 1,
+      root: {
+        type: "sequence",
+        steps: [{ type: "key_tap", key: { kind: "named", name: "A" }, holdMs: null }],
+      },
+    };
   }
 
   function effectiveMaster(): boolean {
@@ -1712,6 +1783,8 @@ export function createMockTransport(): IpcTransport {
           if (!cand || cand.diagnostics.some((d) => d.severity === "error")) {
             throw new ApiRequestError("CANDIDATE_BLOCKED", `候选 ${item.candidateKey} 不存在或包含阻塞错误（事务已全部回滚）`);
           }
+          // V1.2：写入前校验 launch_app 授权（未授权整批拒绝，不写入任何宏）
+          assertMockExternalLaunchAuthorized(cand.program);
           const rawBase = item.name?.trim() || cand.suggestedName;
           let finalName = rawBase;
           let suffix = 2;
@@ -1776,6 +1849,8 @@ export function createMockTransport(): IpcTransport {
             diagnostics: diags,
           });
         }
+        // V1.2：应用草稿前校验 launch_app 授权（未授权旧 revision 保持不变）
+        assertMockExternalLaunchAuthorized({ irVersion: 1, root: draft.root });
         m.program = structuredClone({ irVersion: 1, root: draft.root });
         m.revision += 1;
         pushLog("info", `宏「${m.name}」草稿 IR 已应用，revision=${m.revision}`);
@@ -1798,6 +1873,8 @@ export function createMockTransport(): IpcTransport {
             { diagnostics: outcome.diagnostics },
           );
         }
+        // V1.2：重编译前校验 launch_app 授权（未授权旧 revision 保持不变）
+        assertMockExternalLaunchAuthorized(outcome.candidates[0].program);
         m.program = structuredClone(outcome.candidates[0].program);
         m.sourceText = a.source;
         m.origin.sourceKind = "xmbc";
@@ -2425,7 +2502,7 @@ export function createMockTransport(): IpcTransport {
           fileName,
           fileSizeBytes: 65536,
           warning:
-            "高风险：授权并开启总开关后，任何已保存的宏都可以在不再次确认的情况下启动该程序。仅授权你完全信任且路径固定的 .exe；程序文件被替换/移动后运行时将拒绝启动。",
+            "高风险：授权并开启总开关后，任何已保存的宏都可以在不再次确认的情况下启动该程序。仅授权你完全信任且路径固定的 .exe；程序被移动、删除，或在其路径上被替换为符号链接/重解析点等导致规范化路径变化时，运行时将拒绝启动（仅校验路径与文件属性，不校验文件内容哈希）。",
         };
       }
       case "authorize_external_launch": {
@@ -2438,7 +2515,7 @@ export function createMockTransport(): IpcTransport {
           );
         }
         const list = state.config.settings.externalLaunchAllowedPaths ?? [];
-        if (!list.some((p) => mockLaunchPathEquals(p, normalized))) {
+        if (!list.some((p) => externalLaunchPathEquals(p, normalized))) {
           if (list.length >= 32) {
             throw new ApiRequestError("CONFIG_SCHEMA_INVALID", "外部程序启动允许列表最多 32 条");
           }
@@ -2458,7 +2535,7 @@ export function createMockTransport(): IpcTransport {
         const normalized = normalizeMockExternalLaunchPath(a.path)!;
         const list = state.config.settings.externalLaunchAllowedPaths ?? [];
         state.config.settings.externalLaunchAllowedPaths = list.filter(
-          (p) => !mockLaunchPathEquals(p, normalized),
+          (p) => !externalLaunchPathEquals(p, normalized),
         );
         pushLog("info", `已撤销外部程序启动授权路径（Mock）：${normalized}`);
         return structuredClone(state.config.settings);
@@ -2910,6 +2987,41 @@ export function createMockTransport(): IpcTransport {
             },
           ],
         };
+        // V1.2：路径含 `run`（如 XMBCSettings-RUN.xml）时追加一条含 `{RUN:...}` 的演示绑定，
+        // 用于在浏览器 Mock 中演示「预览 Warning → 未授权拒绝 → 授权后导入成功」完整链路。
+        if (/run/i.test(a.path)) {
+          const exePath = "C:" + BS + "Tools" + BS + "App.exe";
+          const runBinding: XmbcPreviewBindingDto = {
+            key: "app:yuanshen.exe:layer0:RunDemo",
+            button: "XRight",
+            actionCode: 28,
+            desc: "启动外部程序演示",
+            keysSource: `{RUN:${exePath}}`,
+            trigger: "X2",
+            playbackMode: "onPress",
+            blockOriginal: true,
+            macroName: "启动工具",
+            importable: true,
+            disabledInXmbc: false,
+            defaultSelected: true,
+            diagnostics: [
+              {
+                severity: "warning",
+                code: "XMBC_RUN_REQUIRES_AUTHORIZATION",
+                message: `该宏包含 1 个启动外部程序的标签（${exePath}）；保存/导入前需在「设置 → 外部程序启动（高风险）」中显式授权该路径并开启总开关`,
+                suggestion:
+                  "请核对每个 .exe 绝对路径确属你信任的程序；未授权时保存会被拒绝，运行时会再次 fail-closed 复核",
+              },
+            ],
+          };
+          const appProfile = preview.profiles[1];
+          if (appProfile) {
+            appProfile.bindings.push(runBinding);
+            appProfile.macroCount += 1;
+          }
+          preview.summary.bindings += 1;
+          preview.summary.macros += 1;
+        }
         state.xmbcPreviews.set(token, preview);
         return structuredClone(preview);
       }
@@ -2952,6 +3064,10 @@ export function createMockTransport(): IpcTransport {
               ? "没有选中任何可导入的 XMBC 绑定（active=\"false\" 的按钮默认不勾选，请手动勾选后再导入）"
               : "没有选中任何可导入的 XMBC 绑定",
           );
+        }
+        // V1.2 验收修复：写入前对所有待入库绑定的 program 复核外部启动授权，任一未授权整笔拒绝（无任何写入）。
+        for (const x of chosen) {
+          assertMockExternalLaunchAuthorized(mockXmbcBindingProgram(x.binding.keysSource));
         }
         const skippedBindings = allBindings
           .filter((x) => !chosen.includes(x))
@@ -3014,15 +3130,7 @@ export function createMockTransport(): IpcTransport {
                 downgradeNotes: [`来源 XMBC 配置按钮 ${b.button}（${p.name}）`],
               },
               defaults: { clickHoldMs: state.config.settings.clickHoldMs ?? 10 },
-              program: {
-                irVersion: 1,
-                root: {
-                  type: "sequence",
-                  steps: [
-                    { type: "key_tap", key: { kind: "named", name: "A" }, holdMs: null },
-                  ],
-                },
-              },
+              program: mockXmbcBindingProgram(b.keysSource),
               sourceText: b.keysSource,
               executionMode: "staticIr",
             };

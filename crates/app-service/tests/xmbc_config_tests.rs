@@ -543,3 +543,215 @@ fn xmbc_sample_fixture_sha256_is_recorded_and_matches() {
     );
     assert_eq!(bytes.len(), 87655);
 }
+
+// ===== V1.2 验收修复（P1）：XMBC 配置导入不得绕过外部程序启动授权 =====
+
+fn write_temp_exe_local(dir: &std::path::Path, name: &str) -> String {
+    let p = dir.join(name);
+    std::fs::write(&p, b"MZ").expect("write temp exe");
+    p.to_string_lossy().replace('/', "\\")
+}
+
+fn xmbc_xml_with_run(entries: &[(&str, &str)]) -> String {
+    // entries: (按钮标签, RUN 标签路径)
+    let mut buttons = String::new();
+    for (tag, path) in entries {
+        buttons.push_str(&format!(
+            r#"<{tag} action="28" keys="{{RUN:{path}}}" keyaction="2" keyrepeat="0" active="true" blockmouse="true" desc="外部启动" />"#
+        ));
+    }
+    format!(
+        r#"<root>
+          <version major="2" minor="20" revision="5" build="0" />
+          <Layers Number="1" />
+          <Default />
+          <Applications>
+            <Application Name="runapp.exe" Description="外部启动演示" Enabled="true">
+              {buttons}
+            </Application>
+          </Applications>
+        </root>"#
+    )
+}
+
+#[test]
+fn xmbc_run_warning_visible_in_preview_unauthorized_commit_rolls_back_then_succeeds_after_authorization(
+) {
+    let h = start_harness();
+    let exe = write_temp_exe_local(h._dir.path(), "Run Tool.exe");
+    let xml = xmbc_xml_with_run(&[("XLeft", &exe)]);
+    let (_xml_dir, xml_path) = write_temp_xml("run_single.xml", &xml);
+
+    let preview = h
+        .service
+        .preview_xmbc_config_file(xml_path.clone())
+        .unwrap();
+    assert_eq!(preview.summary.bindings, 1);
+    assert_eq!(preview.summary.macros, 1);
+    assert_eq!(
+        preview.summary.blocked, 0,
+        "Warning 不得把绑定标记为不可导入"
+    );
+    let binding = &preview.profiles[1].bindings[0];
+    assert!(
+        binding.importable,
+        "含合法 RUN 路径的绑定应可导入（提交时授权检查）"
+    );
+    assert!(
+        binding
+            .diagnostics
+            .iter()
+            .any(|d| d.code == "XMBC_RUN_REQUIRES_AUTHORIZATION"
+                && d.severity == Severity::Warning
+                && d.message.contains(&exe)),
+        "预览绑定诊断必须包含 XMBC_RUN_REQUIRES_AUTHORIZATION 且列出路径：{:?}",
+        binding.diagnostics
+    );
+    assert!(!binding.diagnostics.iter().any(|d| d.is_error()));
+
+    let profiles_before = h.service.list_profiles().unwrap().profiles.len();
+    let macros_before = h.service.list_macros().unwrap().len();
+    let config_before =
+        std::fs::read(h._dir.path().join("config.json")).expect("config.json before");
+
+    // 未授权直接提交：必须整笔拒绝且不新增任何方案/宏/绑定、不改配置文件
+    let err = h
+        .service
+        .commit_xmbc_config_import(preview.preview_token.clone(), None)
+        .unwrap_err();
+    assert_eq!(
+        err.code,
+        codes::EXTERNAL_LAUNCH_NOT_AUTHORIZED,
+        "err={err:?}"
+    );
+    assert!(
+        err.message.contains(&exe) && err.message.contains("总开关"),
+        "错误消息需指出具体路径与总开关：{}",
+        err.message
+    );
+    let profiles_after = h.service.list_profiles().unwrap().profiles.len();
+    let macros_after = h.service.list_macros().unwrap().len();
+    assert_eq!(profiles_after, profiles_before, "未授权提交不得新增方案");
+    assert_eq!(macros_after, macros_before, "未授权提交不得新增宏");
+    assert_eq!(
+        std::fs::read(h._dir.path().join("config.json")).expect("config.json after"),
+        config_before,
+        "未授权提交不得改写配置文件"
+    );
+    assert!(h.service.list_running_tasks().unwrap().is_empty());
+
+    // 仅授权路径但未开总开关：仍应拒绝（两步缺一不可）
+    h.service.authorize_external_launch(exe.clone()).unwrap();
+    let preview2 = h
+        .service
+        .preview_xmbc_config_file(xml_path.clone())
+        .unwrap();
+    let err2 = h
+        .service
+        .commit_xmbc_config_import(preview2.preview_token.clone(), None)
+        .unwrap_err();
+    assert_eq!(err2.code, codes::EXTERNAL_LAUNCH_NOT_AUTHORIZED);
+    assert_eq!(
+        h.service.list_macros().unwrap().len(),
+        macros_before,
+        "总开关关闭时不得入库"
+    );
+
+    // 开启总开关后重新预览并提交：成功入库，且不真正启动任何程序（external_launcher: None 使用禁用默认）
+    h.service.set_external_launch_enabled(true).unwrap();
+    let preview3 = h
+        .service
+        .preview_xmbc_config_file(xml_path.clone())
+        .unwrap();
+    let res = h
+        .service
+        .commit_xmbc_config_import(preview3.preview_token.clone(), None)
+        .expect("authorized commit succeeds");
+    // 默认导入（selections=None）还会保留 1 个空的 <Default> 占位方案 + 1 个含 RUN 绑定的应用方案
+    assert_eq!(res.imported_profile_ids.len(), 2);
+    assert_eq!(res.imported_macro_ids.len(), 1);
+    assert_eq!(res.imported_binding_count, 1);
+    assert_eq!(
+        h.service.list_profiles().unwrap().profiles.len(),
+        profiles_before + 2
+    );
+    assert_eq!(h.service.list_macros().unwrap().len(), macros_before + 1);
+    let detail = h
+        .service
+        .get_macro(res.imported_macro_ids[0].clone())
+        .unwrap();
+    assert_eq!(detail.origin.adapter_id, "xmbc.config");
+    assert_eq!(
+        core_types::external_launch::collect_launch_app_paths(&detail.program),
+        vec![exe.clone()]
+    );
+    // 导入绝不自动运行宏（不启动外部程序/不产生输入动作）
+    assert!(h.sink.all_actions().is_empty());
+    assert!(h.service.list_running_tasks().unwrap().is_empty());
+}
+
+#[test]
+fn xmbc_multi_binding_one_unauthorized_rejects_whole_commit_atomically() {
+    let h = start_harness();
+    let authorized_exe = write_temp_exe_local(h._dir.path(), "Allowed Tool.exe");
+    let other_exe = write_temp_exe_local(h._dir.path(), "Other Tool.exe");
+    let xml = xmbc_xml_with_run(&[("XLeft", &authorized_exe), ("XRight", &other_exe)]);
+    let (_xml_dir, xml_path) = write_temp_xml("run_multi.xml", &xml);
+
+    // 只授权并开启第一个路径
+    h.service
+        .authorize_external_launch(authorized_exe.clone())
+        .unwrap();
+    h.service.set_external_launch_enabled(true).unwrap();
+
+    let preview = h
+        .service
+        .preview_xmbc_config_file(xml_path.clone())
+        .unwrap();
+    assert_eq!(preview.summary.bindings, 2);
+    assert_eq!(preview.summary.blocked, 0);
+    for b in &preview.profiles[1].bindings {
+        assert!(b
+            .diagnostics
+            .iter()
+            .any(|d| d.code == "XMBC_RUN_REQUIRES_AUTHORIZATION"));
+    }
+    let profiles_before = h.service.list_profiles().unwrap().profiles.len();
+    let macros_before = h.service.list_macros().unwrap().len();
+    let config_before =
+        std::fs::read(h._dir.path().join("config.json")).expect("config.json before");
+
+    let all_keys: Vec<String> = preview
+        .profiles
+        .iter()
+        .flat_map(|p| p.bindings.iter().map(|b| b.key.clone()))
+        .collect();
+    assert_eq!(all_keys.len(), 2);
+
+    // 其中一个绑定含未授权路径：整笔拒绝，一个都不入库
+    let err = h
+        .service
+        .commit_xmbc_config_import(preview.preview_token.clone(), Some(all_keys))
+        .unwrap_err();
+    assert_eq!(err.code, codes::EXTERNAL_LAUNCH_NOT_AUTHORIZED);
+    assert!(err.message.contains(&other_exe), "err={}", err.message);
+    assert!(
+        !err.message.contains(&authorized_exe),
+        "已授权路径不应列为未授权"
+    );
+    assert_eq!(
+        h.service.list_profiles().unwrap().profiles.len(),
+        profiles_before,
+        "多绑定部分未授权时不得新增方案"
+    );
+    assert_eq!(
+        h.service.list_macros().unwrap().len(),
+        macros_before,
+        "多绑定部分未授权时不得新增宏"
+    );
+    assert_eq!(
+        std::fs::read(h._dir.path().join("config.json")).expect("config.json after"),
+        config_before,
+        "整笔回滚不得改写配置"
+    );
+}

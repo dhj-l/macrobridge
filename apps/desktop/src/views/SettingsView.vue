@@ -40,6 +40,7 @@ import {
 } from "../utils/labels";
 import { copyTextToClipboard, isTauriEnv } from "../utils/platform";
 import { openComplianceModal } from "../utils/compliance";
+import { externalMasterSwitchAction } from "../utils/externalLaunch";
 import HotkeyCaptureModal from "../components/HotkeyCaptureModal.vue";
 import ImportBundleModal from "../components/ImportBundleModal.vue";
 import ExternalLaunchAuthModal from "../components/ExternalLaunchAuthModal.vue";
@@ -72,6 +73,9 @@ const simulateLoading = ref(false);
 const externalAuthModalOpen = ref(false);
 const externalAuthPaths = ref<string[]>([]);
 const externalAuthHint = ref("");
+// V1.2 验收修复：开启总开关也必须经两步确认弹窗（先展示风险 → 勾选确认 → 再调用后端）
+const externalEnableModalOpen = ref(false);
+const externalEnableHint = ref("");
 const externalToggling = ref(false);
 const revokingPath = ref<string | null>(null);
 
@@ -327,7 +331,7 @@ function applyExternalLaunchSettings(updated: AppSettings) {
   }
 }
 
-async function toggleExternalEnabled(enabled: boolean) {
+async function setExternalEnabledNow(enabled: boolean) {
   if (externalToggling.value) return;
   externalToggling.value = true;
   try {
@@ -344,6 +348,27 @@ async function toggleExternalEnabled(enabled: boolean) {
   } finally {
     externalToggling.value = false;
   }
+}
+
+/** 总开关交互：开启需两步确认弹窗；关闭可直接执行（立即 fail-closed）。 */
+function onExternalSwitchChange(next: boolean) {
+  if (externalToggling.value) return;
+  const action = externalMasterSwitchAction(externalLaunchEnabled.value, next);
+  if (action === "noop") return;
+  if (action === "confirm-enable") {
+    externalEnableHint.value = `当前已授权路径 ${externalAllowedPaths.value.length} 条。开启后，任何已保存的宏都可在不再次确认的情况下启动这些路径；关闭状态下运行时会拒绝全部 launch_app 节点。`;
+    externalEnableModalOpen.value = true;
+    return;
+  }
+  void setExternalEnabledNow(false);
+}
+
+function onExternalEnableConfirmed(updated: AppSettings) {
+  applyExternalLaunchSettings(updated);
+  externalEnableModalOpen.value = false;
+  message.success(
+    `外部程序启动总开关已开启（已授权路径 ${(updated.externalLaunchAllowedPaths ?? []).length} 条）`,
+  );
 }
 
 function openExternalAuthModal() {
@@ -760,7 +785,7 @@ const hotkeyBasicFields = [
             <NSwitch
               :value="externalLaunchEnabled"
               :loading="externalToggling"
-              @update:value="(v: boolean) => toggleExternalEnabled(v)"
+              @update:value="(v: boolean) => onExternalSwitchChange(v)"
             />
           </div>
         </div>
@@ -768,10 +793,10 @@ const hotkeyBasicFields = [
           <div>
             XMBC <span class="mono">{RUN:...}</span> / <span class="mono">{RUNHID:...}</span> 等标签会编译为
             <span class="mono">launch_app</span> 步骤。默认关闭：必须同时满足总开关开启 + 路径在下方允许列表 +
-            运行时文件仍是未被替换的普通 .exe，才会启动；任一不满足一律拒绝并写日志。
+            运行时仍有该普通 .exe 文件且非符号链接/重解析点、系统规范化路径一致，才会启动；任一不满足一律拒绝并写日志（不校验文件内容哈希）。
           </div>
           <div style="margin-top: 4px">
-            每次新增授权都需「核对完整规范化路径 + 勾选风险确认」两步确认；<span class="mono">{RUNADM:...}</span> 管理员启动永远拒绝；配置包导入/导出不会继承或携带本页授权。
+            开启总开关与每次新增授权都需两步确认（开启：勾选风险确认；授权：核对完整规范化路径 + 勾选风险确认）；<span class="mono">{RUNADM:...}</span> 管理员启动永远拒绝；配置包导入/导出不会继承或携带本页授权。
           </div>
         </NAlert>
         <div class="btn-row" style="margin-top: 10px; align-items: center">
@@ -1026,6 +1051,15 @@ const hotkeyBasicFields = [
       :source-hint="externalAuthHint"
       @update:show="(v: boolean) => (externalAuthModalOpen = v)"
       @authorized="onExternalAuthorized"
+    />
+
+    <ExternalLaunchAuthModal
+      :show="externalEnableModalOpen"
+      :paths="[]"
+      :enable-only="true"
+      :source-hint="externalEnableHint"
+      @update:show="(v: boolean) => (externalEnableModalOpen = v)"
+      @authorized="onExternalEnableConfirmed"
     />
 
     <!-- 配置与日志目录复制指引 -->
