@@ -641,6 +641,7 @@ impl AppService {
             crossbeam_channel::bounded::<HotkeyAction>(raw_hotkey_cap);
         let (eng_hotkey_tx, eng_hotkey_rx) = crossbeam_channel::unbounded::<HotkeyAction>();
         let (flush_tx, flush_rx) = crossbeam_channel::unbounded::<()>();
+        let persist_lock: Arc<Mutex<()>> = Arc::new(Mutex::new(()));
         let (monitor_stop_tx, monitor_stop_rx) = crossbeam_channel::bounded::<()>(1);
 
         // 钩子句柄与全局热键管理器（OS 模式启动真实 Win32 钩子与 RegisterHotKey；测试模式保持 None 走相同桥接/引擎路径）。
@@ -834,6 +835,7 @@ impl AppService {
                 shared_config.clone(),
                 shutdown.clone(),
                 log_hub.clone(),
+                persist_lock.clone(),
             )?,
         ];
 
@@ -872,7 +874,7 @@ impl AppService {
             log_hub,
             shared_config,
             op_lock: Mutex::new(()),
-            persist_lock: Arc::new(Mutex::new(())),
+            persist_lock,
             flush_tx,
             ctrl_tx,
             timer,
@@ -1159,6 +1161,23 @@ impl AppService {
             true,
         )?;
         Ok(())
+    }
+
+    /// 更新运行时标志并唤醒后台配置落盘线程（不阻塞调用方等待磁盘 `sync_all`）。
+    /// 用于急停等延迟敏感路径：输入释放由引擎同步完成，磁盘持久化由 `macrobridge-config-flush`
+    /// 线程按最新配置快照异步完成；退出时 `shutdown()` 会先发送 flush 再 join 该线程确保落盘。
+    fn update_runtime_flag_and_flush_async(&self, update: impl FnOnce(&mut AppConfig)) {
+        let writable = {
+            let mut st = lock_or_poison(&self.shared_config);
+            update(&mut st.config);
+            !st.read_only
+        };
+        if writable {
+            let _ = self.flush_tx.try_send(());
+        } else {
+            self.log_hub
+                .info("只读模式下仅更新运行时状态，跳过磁盘写入");
+        }
     }
 
     fn persist_runtime_flag_best_effort(&self, update: impl FnOnce(&mut AppConfig)) {
@@ -2362,7 +2381,9 @@ impl AppService {
             true,
         )?;
         self.live_test.cancel_active("急停取消了真实测试");
-        self.persist_runtime_flag_best_effort(|c| c.master_enabled = false);
+        // 急停延迟敏感：输入已由引擎同步释放，运行标志的磁盘持久化交给后台落盘线程（与热键急停路径一致），
+        // 不再在返回前同步 save_to_dir/sync_all 阻塞。
+        self.update_runtime_flag_and_flush_async(|c| c.master_enabled = false);
         self.force_disable_mouse_identification("急停");
         cancel_recording_now(
             &self.recorder,
@@ -4259,25 +4280,30 @@ fn spawn_flush_worker(
     shared_config: Arc<Mutex<ConfigState>>,
     shutdown: Arc<AtomicBool>,
     log_hub: Arc<LogHub>,
+    persist_lock: Arc<Mutex<()>>,
 ) -> Result<std::thread::JoinHandle<()>, ApiError> {
     std::thread::Builder::new()
         .name("macrobridge-config-flush".to_string())
         .spawn(move || {
             let mut dirty = false;
             loop {
+                let mut disconnected = false;
                 match rx.recv_timeout(Duration::from_millis(300)) {
                     Ok(()) => {
                         dirty = true;
                         while rx.try_recv().is_ok() {}
                     }
                     Err(crossbeam_channel::RecvTimeoutError::Timeout) => {}
-                    Err(crossbeam_channel::RecvTimeoutError::Disconnected) => break,
+                    Err(crossbeam_channel::RecvTimeoutError::Disconnected) => {
+                        disconnected = true;
+                    }
                 }
-                if shutdown.load(Ordering::Acquire) {
-                    break;
-                }
+                // 先落盘再检查停机标志：`shutdown()` 会先置停机并发送最后一条 flush 再 join 本线程，
+                // 保证最后一条运行时标志（如急停 masterEnabled=false）不会因提前 break 丢失。
                 if dirty {
                     dirty = false;
+                    // 与同步保存路径共用 persist_lock，避免后台快照覆盖更新的同步保存或反之。
+                    let _persist_guard = lock_or_poison(&persist_lock);
                     let snap = {
                         let st = lock_or_poison(&shared_config);
                         if st.read_only {
@@ -4294,6 +4320,9 @@ fn spawn_flush_worker(
                             );
                         }
                     }
+                }
+                if disconnected || shutdown.load(Ordering::Acquire) {
+                    break;
                 }
             }
         })

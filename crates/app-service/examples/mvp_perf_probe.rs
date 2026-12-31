@@ -585,12 +585,18 @@ fn bench_release_and_estop(
 
     // 急停延迟：普通事件洪峰下按急停，直到所有任务取消并发出释放批次（emergency_stop 同步返回）
     let stop_flood = Arc::new(AtomicBool::new(false));
+    let pause_flood = Arc::new(AtomicBool::new(false));
     let flood_stop = stop_flood.clone();
+    let flood_pause = pause_flood.clone();
     let flood_clock = clock.clone();
     let flood_service = Arc::clone(service);
     let flood_thread = std::thread::spawn(move || {
         let mut i = 0u64;
         while !flood_stop.load(Ordering::Relaxed) {
+            if flood_pause.load(Ordering::Relaxed) {
+                std::thread::sleep(Duration::from_millis(1));
+                continue;
+            }
             let is_down = i % 2 == 0;
             let ev = HookEvent::mouse_button(
                 PhysicalMouseButton::Left,
@@ -605,28 +611,44 @@ fn bench_release_and_estop(
     });
     sleep_ms(40);
     let mut estop_samples = Vec::new();
-    for _ in 0..10 {
+    // 100 次样本（PRD 18.1 急停延迟 P95 ≤ 10ms）：10 次样本时 P95 退化为最大值、易被单次调度抖动放大。
+    for iter in 0..100 {
+        // 仅急停计时窗口内施加洪峰：启动/清理阶段短暂暂停洪峰并排空队列，避免队列满载丢弃
+        // 触发 Down/X2 Up 导致任务未启动或 X2 卡在引擎物理按下集（会让后续轮次无法再触发）。
+        pause_flood.store(true, Ordering::Relaxed);
+        sleep_ms(15);
+        // 确保上一轮 X2 松开已被引擎处理（释放队列优先，队列空时不会丢）。
+        service.inject_physical_event(HookEvent::mouse_button(
+            PhysicalMouseButton::X2,
+            false,
+            false,
+            false,
+            clock.now_micros(),
+        ));
+        let x2_mask = 1u8 << PhysicalMouseButton::X2.index();
+        let cleaned = wait_until(Duration::from_secs(1), || {
+            service.runtime_physical_mouse_mask() & x2_mask == 0
+        });
+        assert!(
+            cleaned,
+            "estop cleanup X2 release not processed at iter {iter}"
+        );
         let cursor = sink.len();
-        // 洪峰期间普通队列可能短暂满载导致 try_send 丢弃触发事件：重试注入直到任务真正启动，
-        // 保证每轮急停测量都从「任务运行中」开始（不改变洪峰压力）。
-        let mut started = false;
-        for _ in 0..20 {
-            service.inject_physical_event(HookEvent::mouse_button(
-                PhysicalMouseButton::X2,
-                true,
-                false,
-                false,
-                clock.now_micros(),
-            ));
-            started = wait_until(Duration::from_millis(150), || {
-                let rec = sink.records.lock().unwrap_or_else(|p| p.into_inner());
-                rec[cursor..].iter().any(|(_, a)| key_down_a(a))
-            });
-            if started {
-                break;
-            }
-        }
-        assert!(started, "estop setup task timeout");
+        service.inject_physical_event(HookEvent::mouse_button(
+            PhysicalMouseButton::X2,
+            true,
+            false,
+            false,
+            clock.now_micros(),
+        ));
+        let started = wait_until(Duration::from_secs(2), || {
+            let rec = sink.records.lock().unwrap_or_else(|p| p.into_inner());
+            rec[cursor..].iter().any(|(_, a)| key_down_a(a))
+        });
+        assert!(started, "estop setup task timeout at iter {iter}");
+        // 恢复洪峰并等待普通队列重新填满，再开始急停计时。
+        pause_flood.store(false, Ordering::Relaxed);
+        sleep_ms(30);
         // PRD 口径：急停延迟计时覆盖到「所有任务取消并确认释放批次已发出到 InputSink」。
         let t0 = clock.now_micros();
         service.emergency_stop().expect("emergency stop");
@@ -637,6 +659,9 @@ fn bench_release_and_estop(
         let t1 = clock.now_micros();
         assert!(released, "estop release timeout");
         estop_samples.push((t1 - t0) as f64 / 1000.0);
+        // 急停计时结束后暂停洪峰并等待队列排空，再可靠投递 X2 Up 并恢复总开关。
+        pause_flood.store(true, Ordering::Relaxed);
+        sleep_ms(15);
         service.inject_physical_event(HookEvent::mouse_button(
             PhysicalMouseButton::X2,
             false,
@@ -644,9 +669,15 @@ fn bench_release_and_estop(
             false,
             clock.now_micros(),
         ));
-        // 恢复总开关以清除急停，进行下一轮
+        let cleaned_after = wait_until(Duration::from_secs(1), || {
+            service.runtime_physical_mouse_mask() & x2_mask == 0
+        });
+        assert!(
+            cleaned_after,
+            "estop X2 release cleanup timeout at iter {iter}"
+        );
         service.set_master_enabled(true).expect("recover master");
-        sleep_ms(30);
+        sleep_ms(20);
     }
     stop_flood.store(true, Ordering::Relaxed);
     let _ = flood_thread.join();

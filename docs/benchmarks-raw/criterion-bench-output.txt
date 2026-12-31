@@ -1,33 +1,30 @@
 ﻿engine/compile_program_500_nodes
-                        time:   [57.446 µs 57.681 µs 57.936 µs]
-Found 12 outliers among 100 measurements (12.00%)
-  4 (4.00%) low mild
-  4 (4.00%) high mild
-  4 (4.00%) high severe
-engine/run_onpress_500_node_macro
-                        time:   [78.269 µs 78.948 µs 79.658 µs]
+                        time:   [66.840 µs 67.542 µs 68.317 µs]
 Found 5 outliers among 100 measurements (5.00%)
-  3 (3.00%) high mild
-  2 (2.00%) high severe
-profile_store/validate_1000_macros_100_profiles
-                        time:   [2.3096 ms 2.3255 ms 2.3429 ms]
+  2 (2.00%) high mild
+  3 (3.00%) high severe
+engine/run_onpress_500_node_macro
+                        time:   [77.315 µs 78.302 µs 79.453 µs]
+Found 11 outliers among 100 measurements (11.00%)
+  4 (4.00%) high mild
+  7 (7.00%) high severe
+profile_store/load_from_dir_1000_macros_100_profiles
+                        time:   [33.398 ms 33.835 ms 34.336 ms]
+profile_store/save_to_dir_1000_macros_100_profiles
+                        time:   [78.834 ms 80.338 ms 81.964 ms]
+profile_store/save_to_dir_default_config
+                        time:   [4.2921 ms 4.3699 ms 4.4650 ms]
 Found 1 outliers among 20 measurements (5.00%)
   1 (5.00%) high mild
 profile_store/serialize_pretty_1000_macros_100_profiles
-                        time:   [6.1306 ms 6.1561 ms 6.1831 ms]
-profile_store/save_to_dir_1000_macros_100_profiles
-                        time:   [78.908 ms 80.627 ms 82.503 ms]
-profile_store/load_from_dir_1000_macros_100_profiles
-                        time:   [32.391 ms 32.705 ms 33.116 ms]
+                        time:   [6.1826 ms 6.2153 ms 6.2523 ms]
+Found 2 outliers among 20 measurements (10.00%)
+  2 (10.00%) high mild
+profile_store/validate_1000_macros_100_profiles
+                        time:   [2.0214 ms 2.0476 ms 2.0766 ms]
 Found 1 outliers among 20 measurements (5.00%)
   1 (5.00%) high mild
-profile_store/save_to_dir_default_config
-                        time:   [4.4697 ms 4.5741 ms 4.7022 ms]
-Found 1 outliers among 20 measurements (5.00%)
-  1 (5.00%) high severe
 source_ghub_lua/parse_compile_100kb
-                        time:   [7.1964 ms 7.2634 ms 7.3366 ms]
+                        time:   [7.3200 ms 7.4575 ms 7.5873 ms]
 source_xmbc/parse_compile_100kb
-                        time:   [9.7672 ms 10.473 ms 11.257 ms]
-Found 2 outliers among 20 measurements (10.00%)
-  2 (10.00%) high severe
+                        time:   [9.4033 ms 9.4606 ms 9.5151 ms]

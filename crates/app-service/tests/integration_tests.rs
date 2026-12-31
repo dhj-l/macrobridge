@@ -1,4 +1,4 @@
-﻿//! 阶段 2 `app-service` 集成测试：注入 `MockInputSink` 与临时数据目录，
+//! 阶段 2 `app-service` 集成测试：注入 `MockInputSink` 与临时数据目录，
 //! 不安装真实全局钩子、不执行真实 `SendInput`、不弹 UAC，验证命令主路径、桥接唤醒、路由同步与安全事务。
 
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -850,9 +850,11 @@ fn set_master_enabled_false_and_emergency_stop_release_and_persist() {
     assert!(!st.master_enabled);
     assert_eq!(st.run_state, EngineRunState::EmergencyStopped);
     assert!(h.sink.currently_held_inputs().is_empty());
-    assert_eq!(
-        read_disk_config(h._dir.path())["masterEnabled"],
-        json!(false)
+    // 急停返回不等待磁盘 sync_all（输入释放已同步完成），运行标志由后台配置落盘线程持久化。
+    wait_until(
+        "急停异步持久化 masterEnabled=false 到磁盘",
+        2_000,
+        || read_disk_config(h._dir.path())["masterEnabled"] == json!(false),
     );
 
     // 急停未恢复时真实测试被拒。
