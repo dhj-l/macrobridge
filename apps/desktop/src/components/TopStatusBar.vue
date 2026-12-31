@@ -12,6 +12,7 @@ import {
 import { invokeCommand, toApiError } from "../api";
 import { useEngineStore } from "../stores/engine";
 import { hookStatusInfo } from "../utils/labels";
+import UiIcon from "./UiIcon.vue";
 
 const engineStore = useEngineStore();
 const message = useMessage();
@@ -134,8 +135,23 @@ function onRestartAsAdmin() {
   <header class="top-status-bar">
     <div class="topbar-group">
       <span class="topbar-label">当前方案</span>
+      <NTooltip>
+        <template #trigger>
+          <NButton
+            size="small"
+            quaternary
+            circle
+            :disabled="busy"
+            aria-label="切换到上一套方案"
+            @click="onPrev"
+          >
+            <template #icon><UiIcon name="chevron-left" :size="16" /></template>
+          </NButton>
+        </template>
+        切换到上一套方案
+      </NTooltip>
       <NSelect
-        style="width: 180px"
+        style="width: 170px"
         size="small"
         :value="activeId"
         :options="profileOptions"
@@ -145,17 +161,20 @@ function onRestartAsAdmin() {
       />
       <NTooltip>
         <template #trigger>
-          <NButton size="small" secondary :disabled="busy" @click="onPrev">◀</NButton>
-        </template>
-        切换到上一套方案
-      </NTooltip>
-      <NTooltip>
-        <template #trigger>
-          <NButton size="small" secondary :disabled="busy" @click="onNext">▶</NButton>
+          <NButton
+            size="small"
+            quaternary
+            circle
+            :disabled="busy"
+            aria-label="切换到下一套方案"
+            @click="onNext"
+          >
+            <template #icon><UiIcon name="chevron-right" :size="16" /></template>
+          </NButton>
         </template>
         切换到下一套方案
       </NTooltip>
-      <NTag v-if="activeLayerName" type="info" size="small">
+      <NTag v-if="activeLayerName" type="info" size="small" :bordered="false">
         临时层：{{ activeLayerName }}
       </NTag>
     </div>
@@ -166,12 +185,12 @@ function onRestartAsAdmin() {
       <span class="topbar-label">宏触发总开关</span>
       <NSwitch
         :value="masterOn"
-        size="medium"
+        size="small"
         :loading="busy"
         @update:value="onMasterChange"
       />
       <span class="master-status-text" :class="masterOn ? 'is-on' : 'is-off'">
-        {{ masterOn ? "已启用（宏可触发）" : "已暂停" }}
+        {{ masterOn ? "已启用" : "已暂停" }}
       </span>
       <NTooltip v-if="isEmergency">
         <template #trigger>
@@ -182,14 +201,14 @@ function onRestartAsAdmin() {
     </div>
 
     <div class="topbar-group">
-      <NButton type="error" strong :loading="busy" @click="onEmergency">
-        ■ 紧急停止
+      <NButton type="error" size="small" strong :loading="busy" @click="onEmergency">
+        紧急停止
       </NButton>
     </div>
 
     <div class="topbar-spacer" />
 
-    <div class="topbar-group">
+    <div class="topbar-status">
       <NTooltip>
         <template #trigger>
           <NTag :type="hookInfo.type" size="small" :bordered="false">
@@ -211,7 +230,7 @@ function onRestartAsAdmin() {
       </NTooltip>
 
       <NTag v-if="isAdmin" type="success" size="small" :bordered="false">
-        管理员权限运行
+        管理员权限
       </NTag>
       <template v-else>
         <NTooltip v-if="uiAccess">
@@ -231,10 +250,10 @@ function onRestartAsAdmin() {
             </NTag>
           </template>
           <div style="max-width: 260px; font-size: 12px; line-height: 1.5">
-            未签名或不在 Program Files 目录时 UIAccess 不生效；如需跨权限运行可点「以管理员身份重启」，或按指引安装签名版。
+            未签名或不在 Program Files 目录时 UIAccess 不生效；如需跨权限运行可点「以管理员重启」，或按指引安装签名版。
           </div>
         </NTooltip>
-        <NButton size="tiny" secondary @click="onRestartAsAdmin">以管理员身份重启</NButton>
+        <NButton size="tiny" quaternary @click="onRestartAsAdmin">以管理员重启</NButton>
       </template>
     </div>
   </header>

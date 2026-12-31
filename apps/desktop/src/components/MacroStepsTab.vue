@@ -585,7 +585,7 @@ function onLocateDiagnostic(nodePath: string) {
     </div>
 
     <NAlert type="info" :bordered="false">
-      所有编辑只修改本地草稿 <span class="mono">draftIr</span>，点击「应用修改」并通过后端 Schema 与 ProgramValidator 校验后才递增 revision 并原子替换运行时缓存；失败时旧版本继续可用，草稿不会被清空。根路径为 <span class="mono">""</span>，子节点路径为 <span class="mono">"0"</span>、<span class="mono">"2.0"</span>。
+      所有编辑先保存在草稿中，点击「应用修改」并通过校验后才会生效；应用失败时旧版本继续可用，草稿保留。根路径为 <span class="mono">""</span>，子节点路径为 <span class="mono">"0"</span>、<span class="mono">"2.0"</span>。
     </NAlert>
 
     <NAlert

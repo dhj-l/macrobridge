@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, onMounted, ref, watch } from "vue";
-import { NAlert, NButton, NEmpty, NSelect, NSwitch, NTag, useDialog, useMessage } from "naive-ui";
+import { NButton, NSelect, NSwitch, NTag, useDialog, useMessage } from "naive-ui";
 import {
   invokeCommand,
   toApiError,
@@ -23,11 +23,11 @@ const dialog = useDialog();
 
 const levelFilter = ref<"all" | LogLevel>("all");
 const levelOptions = [
-  { label: "全部级别（详细模式关闭时隐藏 debug）", value: "all" },
-  { label: "仅错误 error", value: "error" },
-  { label: "仅警告 warning", value: "warning" },
-  { label: "仅信息 info", value: "info" },
-  { label: "仅调试 debug", value: "debug" },
+  { label: "全部级别", value: "all" },
+  { label: "仅错误", value: "error" },
+  { label: "仅警告", value: "warning" },
+  { label: "仅信息", value: "info" },
+  { label: "仅调试", value: "debug" },
 ];
 
 const detailedMode = ref(false);
@@ -182,57 +182,60 @@ function detailedRemainText(): string {
 </script>
 
 <template>
-  <div class="stack">
-    <div class="page-header" style="margin-bottom: 0">
-      <div>
+  <div class="page page--scroll">
+    <div class="page-header">
+      <div class="page-heading">
         <h1 class="page-title">运行监控</h1>
         <p class="page-subtitle">
-          实时查看正在执行的宏任务与会话、引擎限流统计与内存日志；任务事件经 10Hz（100ms）节流合并刷新。
+          实时查看正在执行的宏任务、限流统计与运行日志。
         </p>
       </div>
     </div>
 
-    <!-- 实时统计卡片 -->
-    <div class="stats-grid">
-      <div class="stat-card">
-        <div class="stat-label">当前活动任务数 / 并发上限</div>
-        <div class="stat-value">
+    <!-- 实时统计条 -->
+    <div class="stat-strip">
+      <div class="stat-cell">
+        <div class="stat-cell-label">活动任务 / 并发上限</div>
+        <div class="stat-cell-value">
           {{ engineStore.engineStatus?.activeTaskCount ?? runningTasks.length }}
-          <span class="muted" style="font-size: 16px; font-weight: 400">
-            / {{ engineStore.engineStatus?.maxConcurrentTasks ?? engineStore.tasksMaxConcurrent }}
-          </span>
+          <small>/ {{ engineStore.engineStatus?.maxConcurrentTasks ?? engineStore.tasksMaxConcurrent }}</small>
         </div>
       </div>
-      <div class="stat-card">
-        <div class="stat-label">今日触发次数</div>
-        <div class="stat-value">{{ engineStore.engineStatus?.todayTriggerCount ?? 0 }}</div>
+      <div class="stat-cell">
+        <div class="stat-cell-label">今日触发次数</div>
+        <div class="stat-cell-value">{{ engineStore.engineStatus?.todayTriggerCount ?? 0 }}</div>
       </div>
-      <div class="stat-card">
-        <div class="stat-label">被安全限流次数</div>
-        <div class="stat-value" :class="{ 'text-danger': (engineStore.engineStatus?.rateLimitedCount ?? 0) > 0 }">
+      <div class="stat-cell">
+        <div class="stat-cell-label">被安全限流次数</div>
+        <div class="stat-cell-value" :class="{ 'text-danger': (engineStore.engineStatus?.rateLimitedCount ?? 0) > 0 }">
           {{ engineStore.engineStatus?.rateLimitedCount ?? 0 }}
         </div>
       </div>
-      <div class="stat-card">
-        <div class="stat-label">自触发过滤事件数</div>
-        <div class="stat-value">{{ engineStore.engineStatus?.selfInjectedFilteredCount ?? 0 }}</div>
+      <div class="stat-cell">
+        <div class="stat-cell-label">自触发过滤事件数</div>
+        <div class="stat-cell-value">{{ engineStore.engineStatus?.selfInjectedFilteredCount ?? 0 }}</div>
       </div>
     </div>
 
     <!-- 运行中任务 -->
     <div class="panel">
-      <div class="panel-header">
-        <h2 class="panel-title">正在运行的任务 / 会话（{{ runningTasks.length }}）</h2>
+      <div class="monitor-panel-head">
+        <div>
+          <h2 class="panel-title" style="margin: 0">
+            正在运行的任务
+            <span class="pane-sub">{{ runningTasks.length }}</span>
+          </h2>
+          <p class="panel-sub">停止任务会立即取消执行并释放它持有的按键。</p>
+        </div>
         <NButton size="small" secondary @click="refreshTasksAndStatus">立即刷新</NButton>
       </div>
-      <NAlert type="info" :bordered="false" style="margin-bottom: 10px">
-        本列表来自 <span class="mono">list_running_tasks</span> 与节流后的 <span class="mono">engine://tasks-changed</span> 快照。
-        浏览器 Mock 下可先开启顶部总开关，然后到「宏库 → Tab D」发起真实测试，或在「设置与自检 → 按键自检」开启自检并点击模拟动作触发绑定任务，再在此点击「停止此任务」验证单独取消与释放。
-      </NAlert>
 
-      <NEmpty v-if="runningTasks.length === 0" description="当前没有正在运行的宏任务" />
+      <div v-if="runningTasks.length === 0" class="monitor-empty">
+        <strong>当前没有正在运行的宏任务</strong>
+        在「方案配置」中开启顶部的宏触发总开关，并按下已绑定的按键即可触发；任务会实时显示在这里。
+      </div>
 
-      <div v-else class="table-wrap">
+      <div v-else class="table-wrap" style="max-height: 320px">
         <table class="data-table">
           <thead>
             <tr>
@@ -240,7 +243,7 @@ function detailedRemainText(): string {
               <th>所属方案</th>
               <th>触发器</th>
               <th>模式</th>
-              <th>已运行时长</th>
+              <th>已运行</th>
               <th>轮数 / 步数</th>
               <th>操作</th>
             </tr>
@@ -260,7 +263,7 @@ function detailedRemainText(): string {
               <td class="mono">{{ formatDurationMs(displayElapsed(t)) }}</td>
               <td class="mono">{{ t.roundCount }} 轮 / {{ t.stepCount }} 步</td>
               <td>
-                <NButton size="small" type="error" secondary @click="stopTask(t)">停止此任务</NButton>
+                <NButton size="small" type="error" secondary @click="stopTask(t)">停止任务</NButton>
               </td>
             </tr>
           </tbody>
@@ -270,24 +273,28 @@ function detailedRemainText(): string {
 
     <!-- 日志 -->
     <div class="panel">
-      <div class="panel-header">
-        <h2 class="panel-title">最近运行 / 错误日志（{{ filteredLogs.length }} / 最多保留 500 条）</h2>
-        <div class="btn-row">
-          <NSelect v-model:value="levelFilter" size="small" style="width: 250px" :options="levelOptions" />
+      <div class="monitor-panel-head">
+        <div>
+          <h2 class="panel-title" style="margin: 0">
+            运行日志
+            <span class="pane-sub">{{ filteredLogs.length }} / 500 条</span>
+          </h2>
+          <p class="panel-sub">最近运行与错误记录；默认隐藏调试级别。</p>
+        </div>
+        <div class="log-toolbar">
+          <NSelect v-model:value="levelFilter" size="small" style="width: 150px" :options="levelOptions" />
           <NButton size="small" secondary @click="clearLogs">清空显示</NButton>
         </div>
       </div>
 
-      <div class="panel" style="padding: 10px 12px; background: #f8fafc; box-shadow: none; margin-bottom: 10px">
-        <div class="row-between">
-          <div>
-            <strong class="small-text">详细诊断模式</strong>
-            <span class="muted small-text">（默认关闭；开启前弹出隐私警告，最长 5 分钟自动关闭）</span>
-          </div>
-          <div class="tag-row">
-            <span v-if="detailedMode" class="text-warning small-text">剩余 {{ detailedRemainText() }} 自动关闭</span>
-            <NSwitch :value="detailedMode" size="small" @update:value="onDetailedSwitch" />
-          </div>
+      <div class="subcard row-between" style="margin-bottom: 12px">
+        <div>
+          <strong class="small-text">详细诊断模式</strong>
+          <span class="muted small-text"> · 开启前提示隐私风险，最长 5 分钟自动关闭</span>
+        </div>
+        <div class="tag-row">
+          <span v-if="detailedMode" class="text-warning small-text">剩余 {{ detailedRemainText() }} 自动关闭</span>
+          <NSwitch :value="detailedMode" size="small" @update:value="onDetailedSwitch" />
         </div>
       </div>
 
@@ -295,12 +302,12 @@ function detailedRemainText(): string {
         暂无匹配的内存日志
       </div>
 
-      <div v-else class="table-wrap" style="max-height: 400px">
+      <div v-else class="table-wrap" style="max-height: 380px">
         <table class="data-table">
           <thead>
             <tr>
               <th style="width: 90px">时间</th>
-              <th style="width: 70px">级别</th>
+              <th style="width: 72px">级别</th>
               <th v-if="detailedMode" style="width: 170px">代码标识</th>
               <th>日志消息</th>
               <th v-if="detailedMode" style="width: 90px">seq</th>
@@ -322,8 +329,8 @@ function detailedRemainText(): string {
         </table>
       </div>
 
-      <div class="muted small-text" style="margin-top: 10px">
-        隐私说明：默认不记录 <span class="mono">type_text</span> 的用户键入文本明文（仅记录 <span class="mono">&lt;type_text len=N&gt;</span> 长度摘要）；高频连点不逐条写日志，按秒聚合；IPC 日志推送按最多每 200ms 或累计 50 条批量发送。磁盘滚动日志独立保存（最多 5 个文件 × 5 MiB）。
+      <div class="log-privacy">
+        隐私说明：默认不记录 <span class="mono">type_text</span> 的用户键入文本明文（仅记录长度摘要）；高频连点按秒聚合；磁盘滚动日志独立保存（最多 5 个文件 × 5 MiB）。
       </div>
     </div>
   </div>

@@ -279,21 +279,21 @@ const history = computed(() => engineStore.getObservations(props.macro.id));
         </div>
       </div>
       <div class="muted small-text">
-        在引擎纯 DryRun 推演器上按虚拟时间轴推演动作顺序；开启「忽略等待时间」时展示时间轴 timeMs 跳过 Delay 等待，同时保留 virtualTimeMs 供计算时间偏移。
+        按时间轴推演动作顺序，不会发送任何真实的键鼠输入。开启「忽略等待时间」可跳过延时步骤，快速查看动作结果。
       </div>
 
       <template v-if="trace">
         <div class="stats-grid" style="margin-top: 12px">
           <div class="stat-card">
-            <div class="stat-label">动作总数（actionCount）</div>
+            <div class="stat-label">动作总数</div>
             <div class="stat-value">{{ trace.actionCount }}</div>
           </div>
           <div class="stat-card">
-            <div class="stat-label">原始虚拟时长（virtualDurationMs）</div>
+            <div class="stat-label">虚拟总时长</div>
             <div class="stat-value">{{ trace.virtualDurationMs }} ms</div>
           </div>
           <div class="stat-card">
-            <div class="stat-label">展示时长（displayDurationMs）</div>
+            <div class="stat-label">展示时长</div>
             <div class="stat-value">{{ trace.displayDurationMs }} ms</div>
           </div>
           <div class="stat-card">
@@ -304,10 +304,10 @@ const history = computed(() => engineStore.getObservations(props.macro.id));
 
         <div class="tag-row" style="margin-top: 8px">
           <NTag size="small" :type="trace.completed ? 'success' : 'warning'" :bordered="false">
-            completed = {{ trace.completed }}
+            {{ trace.completed ? "推演完成" : "推演未完成" }}
           </NTag>
           <NTag size="small" :type="trace.truncated ? 'error' : 'default'" :bordered="false">
-            truncated = {{ trace.truncated }}
+            {{ trace.truncated ? "已截断展示" : "完整展示" }}
           </NTag>
           <span v-if="trace.skipDelays" class="muted small-text">已压缩 Delay 等待（见下方时间偏移标注）</span>
         </div>
@@ -425,7 +425,7 @@ const history = computed(() => engineStore.getObservations(props.macro.id));
         <h3 class="panel-title">最近运行摘要（最多 50 条）</h3>
       </div>
       <div class="muted small-text" style="margin-bottom: 8px">
-        来源说明：MacroDetailDto 未包含历史运行记录字段，契约也无历史查询 IPC。以下摘要由本前端会话实时观测汇总（本机发起的 Dry Run、真实测试结果，以及通过 engine://tasks-changed 观察到的任务结束生命周期），刷新页面后清空。
+        以下摘要来自本次打开软件期间观察到的运行记录（模拟预览、真实测试与任务结束事件），刷新页面后清空。
       </div>
 
       <NEmpty v-if="history.length === 0" description="暂无本宏运行观测记录，可先执行上方模拟预览或真实测试" />

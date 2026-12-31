@@ -11,7 +11,6 @@ import {
   NRadio,
   NRadioGroup,
   NTag,
-  NTooltip,
   useDialog,
   useMessage,
 } from "naive-ui";
@@ -44,6 +43,7 @@ import MouseSlotCard from "../components/MouseSlotCard.vue";
 import MouseKeyIndicator from "../components/MouseKeyIndicator.vue";
 import BindingEditorModal from "../components/BindingEditorModal.vue";
 import HotkeyCaptureModal from "../components/HotkeyCaptureModal.vue";
+import UiIcon from "../components/UiIcon.vue";
 
 const router = useRouter();
 const engineStore = useEngineStore();
@@ -79,8 +79,6 @@ const viewedIndex = computed(() =>
     : -1,
 );
 
-const editName = ref("");
-const editNotes = ref("");
 const renameModalOpen = ref(false);
 const renameModalName = ref("");
 const renameModalNotes = ref("");
@@ -300,8 +298,6 @@ const keyboardBindings = computed(() =>
 );
 
 function syncEditFields(p: Profile | null) {
-  editName.value = p?.name ?? "";
-  editNotes.value = p?.notes ?? "";
   syncRuleInputs(p);
 }
 
@@ -668,479 +664,444 @@ async function unbindLayerBinding(layer: ProfileLayer, b: Binding) {
 </script>
 
 <template>
-  <div ref="pageRootEl" class="profiles-page">
+  <div ref="pageRootEl" class="page page--fixed profiles-page">
     <div class="page-header">
-      <div>
+      <div class="page-heading">
         <h1 class="page-title">方案配置</h1>
         <p class="page-subtitle">
-          方案是一组“触发器 → 宏 + 播放策略”的规则集合；任一时刻只有一套方案处于激活运行状态，修改非激活方案不影响当前触发。
+          每套方案是一组「按键 → 宏」的绑定。任一时刻只有一套方案生效，切换后立即按新方案触发。
         </p>
       </div>
     </div>
 
-    <NAlert type="info" :bordered="false" style="margin-bottom: 14px">
-      方案共享宏库中的宏本体：修改某个宏的正文会影响所有引用它的方案。想让某方案独立改宏，可先在宏库中“复制宏副本”再更换绑定。
-    </NAlert>
-
     <div class="two-pane-layout">
-      <!-- 左栏：方案列表 -->
-      <div class="stack" style="gap: 10px">
-        <div class="panel" style="padding: 12px">
-          <div class="panel-header">
-            <h2 class="panel-title">方案列表（{{ sortedProfiles.length }}/100）</h2>
-          </div>
-          <div v-if="sortedProfiles.length === 0" class="muted" style="padding: 16px 0; text-align: center">
+      <!-- 左栏：方案列表（固定常驻、独立滚动） -->
+      <aside class="pane profile-list-pane">
+        <div class="pane-head">
+          <h2 class="pane-title">我的方案 <span class="pane-sub">{{ sortedProfiles.length }} 套</span></h2>
+        </div>
+        <div class="pane-body">
+          <div
+            v-if="sortedProfiles.length === 0"
+            class="muted"
+            style="padding: 16px 0; text-align: center"
+          >
             正在加载方案…
           </div>
-          <div class="list-stack" style="max-height: 380px">
-            <div
-              v-for="p in sortedProfiles"
-              :key="p.id"
-              class="list-item-card"
-              :class="{ 'is-selected': viewedProfile?.id === p.id }"
-              @click="selectProfile(p)"
-            >
-              <div class="row-between">
-                <strong style="font-size: 13px">{{ p.name }}</strong>
-                <NTag v-if="p.id === activeProfileId" size="tiny" type="success">当前激活</NTag>
-              </div>
-              <div class="row-between" style="margin-top: 6px">
-                <span class="muted">绑定 {{ p.bindings.length }} 条 · 序号 {{ p.order + 1 }}</span>
-                <NButton
-                  v-if="p.id !== activeProfileId"
-                  size="tiny"
-                  quaternary
-                  type="primary"
-                  @click.stop="activateProfile(p.id)"
-                >
-                  设为激活
-                </NButton>
-              </div>
+          <div
+            v-for="p in sortedProfiles"
+            :key="p.id"
+            class="profile-item"
+            :class="{ 'is-selected': viewedProfile?.id === p.id }"
+            @click="selectProfile(p)"
+          >
+            <div class="profile-item-top">
+              <span class="profile-name">{{ p.name }}</span>
+              <span v-if="p.id === activeProfileId" class="active-pill">启用中</span>
             </div>
+            <div class="profile-item-meta">绑定 {{ p.bindings.length }} 条</div>
           </div>
-
-          <div class="btn-row" style="margin-top: 12px">
-            <NButton size="small" type="primary" secondary @click="createModalOpen = true">
-              ＋ 新建
-            </NButton>
-            <NButton size="small" secondary :disabled="!viewedProfile || busy" @click="duplicateViewed">
+        </div>
+        <div class="pane-foot profile-actions">
+          <NButton size="small" type="primary" block @click="createModalOpen = true">
+            <template #icon><UiIcon name="plus" :size="15" /></template>
+            新建方案
+          </NButton>
+          <div class="profile-actions-row">
+            <NButton size="tiny" quaternary :disabled="!viewedProfile || busy" @click="duplicateViewed">
               复制
             </NButton>
-            <NButton size="small" secondary :disabled="!viewedProfile || busy" @click="openRenameModal">
-              重命名/备注
-            </NButton>
-            <NTooltip>
-              <template #trigger>
-                <span>
-                  <NButton
-                    size="small"
-                    secondary
-                    type="error"
-                    :disabled="!viewedProfile || sortedProfiles.length <= 1 || busy"
-                    @click="confirmDeleteViewed"
-                  >
-                    删除
-                  </NButton>
-                </span>
-              </template>
-              {{ sortedProfiles.length <= 1 ? "至少需要保留一套方案" : "删除选中的方案（不删宏本体）" }}
-            </NTooltip>
-          </div>
-          <div class="btn-row" style="margin-top: 8px">
-            <NButton size="small" quaternary :disabled="viewedIndex <= 0 || busy" @click="moveViewed(-1)">
-              ↑ 上移
+            <NButton size="tiny" quaternary :disabled="!viewedProfile || busy" @click="openRenameModal">
+              编辑资料
             </NButton>
             <NButton
-              size="small"
+              size="tiny"
               quaternary
+              :disabled="!viewedProfile || sortedProfiles.length <= 1 || busy"
+              @click="confirmDeleteViewed"
+            >
+              删除
+            </NButton>
+            <span class="flex-spacer" />
+            <NButton
+              size="tiny"
+              quaternary
+              title="上移"
+              aria-label="方案上移"
+              :disabled="viewedIndex <= 0 || busy"
+              @click="moveViewed(-1)"
+            >
+              <template #icon><UiIcon name="chevron-up" :size="14" /></template>
+            </NButton>
+            <NButton
+              size="tiny"
+              quaternary
+              title="下移"
+              aria-label="方案下移"
               :disabled="viewedIndex < 0 || viewedIndex >= sortedProfiles.length - 1 || busy"
               @click="moveViewed(1)"
             >
-              ↓ 下移
-            </NButton>
-            <span class="muted small-text">顺序决定 Ctrl+Alt+P/N 切换顺序</span>
-          </div>
-        </div>
-      </div>
-
-      <!-- 主区：查看/编辑方案 -->
-      <div v-if="viewedProfile" class="stack">
-        <div class="panel" style="padding: 10px 12px">
-          <div class="row-between" style="flex-wrap: wrap; gap: 8px">
-            <div class="tag-row" style="flex-wrap: wrap; gap: 6px">
-              <strong class="small-text">按应用自动切换</strong>
-              <NTag size="tiny" :type="autoSwitchSummary.enabled ? 'success' : 'default'">
-                {{ autoSwitchSummary.enabled ? "已启用" : "已禁用" }}
-              </NTag>
-              <NTag v-if="autoSwitchSummary.locked" size="tiny" type="warning">
-                手动锁定剩余：{{ autoSwitchSummary.lockText }}
-              </NTag>
-              <span class="muted small-text" style="word-break: break-all">
-                前台：{{ autoSwitchSummary.foregroundText }} · 命中：{{ autoSwitchSummary.matchedText }}
-              </span>
-            </div>
-            <NButton
-              v-if="autoSwitchSummary.locked"
-              size="tiny"
-              type="warning"
-              secondary
-              :loading="busy"
-              @click="unlockAutoSwitch"
-            >
-              解除锁定
+              <template #icon><UiIcon name="chevron-down" :size="14" /></template>
             </NButton>
           </div>
         </div>
+      </aside>
 
-        <div class="panel">
-          <div class="panel-header">
-            <div class="tag-row">
-              <h2 class="panel-title" style="font-size: 17px">{{ viewedProfile.name }}</h2>
-              <NTag v-if="viewedProfile.id === activeProfileId" type="success" size="small">
-                当前激活运行方案
-              </NTag>
-              <NTag v-else type="warning" size="small">
-                正在查看 / 编辑（非当前激活方案）
-              </NTag>
-              <NTag v-if="activeLayerName" type="info" size="small">
-                当前生效层：{{ activeLayerName }}
-              </NTag>
+      <!-- 右栏：方案详情（独立滚动，不影响左侧列表） -->
+      <section v-if="viewedProfile" class="pane profile-detail-pane">
+        <div class="pane-body profile-detail-scroll">
+          <div class="profile-hero">
+            <div class="profile-hero-main">
+              <div class="profile-hero-title">
+                <h2>{{ viewedProfile.name }}</h2>
+                <span v-if="viewedProfile.id === activeProfileId" class="pill pill-success">当前生效</span>
+                <span v-else class="pill pill-neutral">仅查看 · 未启用</span>
+                <span v-if="activeLayerName" class="pill pill-info">当前按键层：{{ activeLayerName }}</span>
+              </div>
+              <p class="profile-notes" :class="{ 'is-empty': !viewedProfile.notes }">
+                {{ viewedProfile.notes || "暂无备注说明" }}
+              </p>
+              <p class="profile-hero-hint">
+                方案共享宏库中的宏本体，修改某个宏会影响所有引用它的方案。
+              </p>
             </div>
-            <NButton
-              v-if="viewedProfile.id !== activeProfileId"
-              size="small"
-              type="primary"
-              :loading="busy"
-              @click="activateProfile(viewedProfile.id)"
-            >
-              切换到此方案运行
-            </NButton>
-          </div>
-
-          <div class="form-row">
-            <span class="small-text muted" style="width: 60px">名称</span>
-            <NInput
-              v-model:value="editName"
-              style="width: 240px"
-              placeholder="方案名称"
-            />
-            <span class="small-text muted">备注</span>
-            <NInput
-              v-model:value="editNotes"
-              style="flex: 1; min-width: 180px"
-              placeholder="用途说明（可选）"
-            />
-            <NButton
-              size="small"
-              type="primary"
-              secondary
-              :loading="busy"
-              @click="saveRename(editName, editNotes)"
-            >
-              保存名称与备注
-            </NButton>
-          </div>
-
-          <div
-            style="
-              margin-top: 10px;
-              background: #f8fafc;
-              border-radius: 8px;
-              padding: 10px 12px;
-            "
-          >
-            <div class="row-between" style="margin-bottom: 6px; flex-wrap: wrap; gap: 6px">
-              <strong class="small-text">按应用自动切换（当前方案规则）</strong>
-              <span class="muted small-text">
-                进程名/通配（* ?，大小写不敏感，可用 || 分隔多个）；优先级：手动锁定 &gt; 指定应用规则 &gt; 默认方案
-              </span>
-            </div>
-            <div class="field-block" style="margin-bottom: 8px">
-              <div class="field-label">进程名 / 通配模式（每行或逗号分隔，如 yuanshen.exe、game*.exe）</div>
-              <NInput
-                v-model:value="ruleProcessNamesInput"
-                type="textarea"
-                :autosize="{ minRows: 2, maxRows: 4 }"
-                placeholder="例如：yuanshen.exe&#10;game*.exe || chrome.exe"
-              />
-            </div>
-            <div class="field-block" style="margin-bottom: 8px">
-              <div class="field-label">排除路径子串（前台 exe 完整路径包含任一子串则不匹配，大小写不敏感）</div>
-              <NInput
-                v-model:value="ruleExcludePathsInput"
-                type="textarea"
-                :autosize="{ minRows: 2, maxRows: 4 }"
-                placeholder="例如：D:\SteamLibrary"
-              />
-            </div>
-            <div class="btn-row">
+            <div class="profile-hero-actions">
+              <NButton size="small" secondary @click="openRenameModal">编辑资料</NButton>
               <NButton
+                v-if="viewedProfile.id !== activeProfileId"
                 size="small"
                 type="primary"
-                secondary
                 :loading="busy"
-                @click="saveAutoSwitchRule"
+                @click="activateProfile(viewedProfile.id)"
               >
-                保存自动切换规则
-              </NButton>
-              <span class="muted small-text">保存后后台监听线程立即重新评估；自动切换不会抢焦点或改变总开关/急停状态</span>
-            </div>
-          </div>
-
-          <div
-            style="
-              margin-top: 10px;
-              background: #f8fafc;
-              border-radius: 8px;
-              padding: 10px 12px;
-            "
-          >
-            <div class="row-between">
-              <div class="small-text">
-                <span class="muted">方案切换热键：</span>
-                上一套 <span class="kbd-badge">{{ hotkeyComboLabel(engineStore.settings?.hotkeys.prevProfile) }}</span>
-                下一套 <span class="kbd-badge" style="margin-left: 4px">{{ hotkeyComboLabel(engineStore.settings?.hotkeys.nextProfile) }}</span>
-                <span class="muted" style="margin-left: 10px">直达 1～3：</span>
-                <span class="mono">
-                  {{ hotkeyComboLabel(engineStore.settings?.hotkeys.directProfiles[0]) }} /
-                  {{ hotkeyComboLabel(engineStore.settings?.hotkeys.directProfiles[1]) }} /
-                  {{ hotkeyComboLabel(engineStore.settings?.hotkeys.directProfiles[2]) }}
-                </span>
-              </div>
-              <NButton size="tiny" quaternary type="primary" @click="router.push('/settings')">
-                前往设置修改 →
+                切换到此方案
               </NButton>
             </div>
           </div>
-        </div>
 
-        <!-- 常用鼠标槽位 -->
-        <div class="panel">
-          <div class="panel-header">
-            <h2 class="panel-title">常用鼠标槽位</h2>
-            <span class="muted">默认只展示侧键与中键，避免误改左/右键</span>
-          </div>
-          <MouseKeyIndicator
-            :profile="viewedProfile"
-            :macros="engineStore.macros"
-            @configure="onIndicatorConfigure"
-            @flash-card="onIndicatorFlash"
-            @ident-mode="onIdentModeChange"
-          />
-          <div class="slot-grid">
-            <MouseSlotCard
-              title="X1（后退侧键）"
-              button="X1"
-              :binding="bindingForMouse('X1')"
-              :macros="engineStore.macros"
-              :press-flash="slotFlash.X1"
-              :ref="(el) => setSlotCardRef('X1', el)"
-              @configure="openSlotEditor('X1')"
-              @unbind="bindingForMouse('X1') && unbind(bindingForMouse('X1')!)"
-              @edit-macro="editMacroJump"
-            />
-            <MouseSlotCard
-              title="X2（前进侧键）"
-              button="X2"
-              :binding="bindingForMouse('X2')"
-              :macros="engineStore.macros"
-              :press-flash="slotFlash.X2"
-              :ref="(el) => setSlotCardRef('X2', el)"
-              @configure="openSlotEditor('X2')"
-              @unbind="bindingForMouse('X2') && unbind(bindingForMouse('X2')!)"
-              @edit-macro="editMacroJump"
-            />
-            <MouseSlotCard
-              title="中键（Middle）"
-              button="Middle"
-              :binding="bindingForMouse('Middle')"
-              :macros="engineStore.macros"
-              :press-flash="slotFlash.Middle"
-              :ref="(el) => setSlotCardRef('Middle', el)"
-              @configure="openSlotEditor('Middle')"
-              @unbind="bindingForMouse('Middle') && unbind(bindingForMouse('Middle')!)"
-              @edit-macro="editMacroJump"
-            />
-          </div>
-
-          <NCollapse v-model:expanded-names="advancedNames" style="margin-top: 12px">
-            <NCollapseItem name="advanced" title="高级鼠标槽位：左键 / 右键（⚠ 防误触警示）">
-              <NAlert type="warning" :bordered="false" style="margin-bottom: 10px">
-                ⚠ 左键与右键是 Windows 日常操作的核心按键。若给左/右键绑定宏并开启「拦截原键」，正常点击行为将被接管。建议优先使用侧键/中键或键盘热键；如已拦截左/右键，可随时关闭顶部总开关恢复鼠标。
-              </NAlert>
-              <div class="slot-grid">
-                <MouseSlotCard
-                  title="左键（Left）· 谨慎"
-                  button="Left"
-                  :binding="bindingForMouse('Left')"
-                  :macros="engineStore.macros"
-                  danger
-                  :press-flash="slotFlash.Left"
-                  :ref="(el) => setSlotCardRef('Left', el)"
-                  @configure="openSlotEditor('Left')"
-                  @unbind="bindingForMouse('Left') && unbind(bindingForMouse('Left')!)"
-                  @edit-macro="editMacroJump"
-                />
-                <MouseSlotCard
-                  title="右键（Right）· 谨慎"
-                  button="Right"
-                  :binding="bindingForMouse('Right')"
-                  :macros="engineStore.macros"
-                  danger
-                  :press-flash="slotFlash.Right"
-                  :ref="(el) => setSlotCardRef('Right', el)"
-                  @configure="openSlotEditor('Right')"
-                  @unbind="bindingForMouse('Right') && unbind(bindingForMouse('Right')!)"
-                  @edit-macro="editMacroJump"
-                />
+          <!-- 常用：鼠标按键 -->
+          <section class="section">
+            <div class="section-head">
+              <div>
+                <h3 class="section-title"><UiIcon name="mouse" :size="16" /> 鼠标按键</h3>
+                <p class="section-desc">
+                  点击卡片或上方鼠标图示即可绑定宏。默认只列出侧键与中键，避免误改左、右键。
+                </p>
               </div>
-            </NCollapseItem>
-          </NCollapse>
-        </div>
+            </div>
 
-        <!-- 键盘热键绑定 -->
-        <div class="panel">
-          <div class="panel-header">
-            <h2 class="panel-title">键盘组合热键绑定（{{ keyboardBindings.length }}）</h2>
-            <NButton type="primary" size="small" @click="startAddKeyboardBinding">
-              ＋ 添加键盘组合热键绑定
-            </NButton>
-          </div>
-          <p class="muted" style="margin-top: 0">
-            也适用于把鼠标厂商驱动里第 6 个及以后的侧键映射为某个键盘组合（如 Ctrl+Shift+F8）后，用该键盘组合作为触发器。
-          </p>
+            <MouseKeyIndicator
+              :profile="viewedProfile"
+              :macros="engineStore.macros"
+              @configure="onIndicatorConfigure"
+              @flash-card="onIndicatorFlash"
+              @ident-mode="onIdentModeChange"
+            />
 
-          <div v-if="keyboardBindings.length > 0" class="table-wrap" style="max-height: 300px">
-            <table class="data-table">
-              <thead>
-                <tr>
-                  <th>触发组合</th>
-                  <th>模式</th>
-                  <th>执行宏</th>
-                  <th>拦截原键</th>
-                  <th>操作</th>
-                </tr>
-              </thead>
-              <tbody>
-                <tr v-for="b in keyboardBindings" :key="b.id">
-                  <td><span class="kbd-badge">{{ triggerLabel(b.trigger) }}</span></td>
-                  <td>{{ PLAYBACK_MODE_LABELS[b.mode] }}</td>
-                  <td>{{ bindingSummary(b) }}</td>
-                  <td>
-                    <NTag size="tiny" :type="b.blockOriginal ? 'warning' : 'default'" :bordered="false">
-                      {{ b.blockOriginal ? "是" : "否" }}
-                    </NTag>
-                  </td>
-                  <td>
-                    <div class="btn-row">
-                      <NButton size="tiny" secondary @click="openEditExisting(b)">编辑</NButton>
-                      <NButton size="tiny" type="error" secondary @click="unbind(b)">解绑</NButton>
-                    </div>
-                  </td>
-                </tr>
-              </tbody>
-            </table>
-          </div>
-          <div v-else class="muted" style="padding: 14px 0">当前方案还没有键盘组合热键绑定。</div>
-        </div>
+            <div class="slot-grid">
+              <MouseSlotCard
+                title="X1（后退侧键）"
+                button="X1"
+                :binding="bindingForMouse('X1')"
+                :macros="engineStore.macros"
+                :press-flash="slotFlash.X1"
+                :ref="(el) => setSlotCardRef('X1', el)"
+                @configure="openSlotEditor('X1')"
+                @unbind="bindingForMouse('X1') && unbind(bindingForMouse('X1')!)"
+                @edit-macro="editMacroJump"
+              />
+              <MouseSlotCard
+                title="X2（前进侧键）"
+                button="X2"
+                :binding="bindingForMouse('X2')"
+                :macros="engineStore.macros"
+                :press-flash="slotFlash.X2"
+                :ref="(el) => setSlotCardRef('X2', el)"
+                @configure="openSlotEditor('X2')"
+                @unbind="bindingForMouse('X2') && unbind(bindingForMouse('X2')!)"
+                @edit-macro="editMacroJump"
+              />
+              <MouseSlotCard
+                title="中键（Middle）"
+                button="Middle"
+                :binding="bindingForMouse('Middle')"
+                :macros="engineStore.macros"
+                :press-flash="slotFlash.Middle"
+                :ref="(el) => setSlotCardRef('Middle', el)"
+                @configure="openSlotEditor('Middle')"
+                @unbind="bindingForMouse('Middle') && unbind(bindingForMouse('Middle')!)"
+                @edit-macro="editMacroJump"
+              />
+            </div>
 
-        <!-- 阶段 4：按住临时层（Fn 层） -->
-        <div class="panel">
-          <div class="panel-header">
-            <h2 class="panel-title">按住临时层（Fn 层）（{{ layers.length }}/{{ MAX_LAYERS_PER_PROFILE }}）</h2>
-            <NButton
-              size="small"
-              type="primary"
-              :disabled="!viewedProfile || layers.length >= MAX_LAYERS_PER_PROFILE || busy"
-              @click="openLayerCreate"
-            >
-              ＋ 新建临时层
-            </NButton>
-          </div>
-          <p class="muted" style="margin-top: 0">
-            按住层触发键（仅支持鼠标中键/X1/X2）期间临时启用该层绑定：命中层内绑定的触发器按层内规则执行，未覆盖的触发器沿用基础绑定；松开层触发键恢复基础绑定，并取消该层发起的按住循环/开关切换任务（基础层任务不受影响）。层触发键自身始终拦截且成对释放，不传给系统。
-          </p>
-          <div v-if="layers.length === 0" class="muted" style="padding: 10px 0">
-            当前方案还没有按住临时层。可按需创建（如「Fn 层」），把临时按键映射集中放在层内。
-          </div>
-          <div v-else class="stack" style="gap: 10px">
-            <div
-              v-for="layer in layers"
-              :key="layer.id"
-              style="border: 1px solid #e2e8f0; border-radius: 8px; padding: 10px 12px"
-            >
-              <div class="row-between" style="flex-wrap: wrap; gap: 8px">
-                <div class="tag-row" style="flex-wrap: wrap; gap: 6px">
-                  <strong>{{ layer.name }}</strong>
-                  <NTag size="tiny" type="info" :bordered="false">
-                    按住 {{ triggerLabel(layer.holdTrigger) }} 生效
-                  </NTag>
-                  <NTag size="tiny" :bordered="false">
-                    层内绑定 {{ layerBindings(layer).length }} 条
-                  </NTag>
-                  <NTag
-                    v-if="engineStore.engineStatus?.activeLayerId === layer.id"
-                    size="tiny"
-                    type="success"
+            <NCollapse v-model:expanded-names="advancedNames" class="collapse-list">
+              <NCollapseItem name="advanced" title="高级：左键 / 右键绑定（日常按键，谨慎修改）">
+                <NAlert type="warning" :bordered="false" style="margin-bottom: 12px">
+                  左键与右键是 Windows 日常操作的核心按键。若绑定宏并开启「拦截原键」，正常点击会被接管。建议优先使用侧键、中键或键盘热键；已拦截时可随时关闭顶部总开关恢复鼠标。
+                </NAlert>
+                <div class="slot-grid">
+                  <MouseSlotCard
+                    title="左键（Left）· 谨慎"
+                    button="Left"
+                    :binding="bindingForMouse('Left')"
+                    :macros="engineStore.macros"
+                    danger
+                    :press-flash="slotFlash.Left"
+                    :ref="(el) => setSlotCardRef('Left', el)"
+                    @configure="openSlotEditor('Left')"
+                    @unbind="bindingForMouse('Left') && unbind(bindingForMouse('Left')!)"
+                    @edit-macro="editMacroJump"
+                  />
+                  <MouseSlotCard
+                    title="右键（Right）· 谨慎"
+                    button="Right"
+                    :binding="bindingForMouse('Right')"
+                    :macros="engineStore.macros"
+                    danger
+                    :press-flash="slotFlash.Right"
+                    :ref="(el) => setSlotCardRef('Right', el)"
+                    @configure="openSlotEditor('Right')"
+                    @unbind="bindingForMouse('Right') && unbind(bindingForMouse('Right')!)"
+                    @edit-macro="editMacroJump"
+                  />
+                </div>
+              </NCollapseItem>
+            </NCollapse>
+          </section>
+
+          <!-- 更多设置：折叠收纳不常用功能 -->
+          <section class="section">
+            <div class="section-head">
+              <div>
+                <h3 class="section-title"><UiIcon name="layers" :size="16" /> 更多设置</h3>
+                <p class="section-desc">按需展开。日常使用通常只需配置上面的鼠标按键。</p>
+              </div>
+            </div>
+
+            <NCollapse class="collapse-list">
+              <NCollapseItem name="keyboard" :title="`键盘热键绑定（${keyboardBindings.length}）`">
+                <div class="row-between" style="margin-bottom: 10px">
+                  <span class="muted">
+                    可用于键盘组合键，也可配合鼠标驱动把扩展侧键映射为组合键后作为触发器。
+                  </span>
+                  <NButton type="primary" size="small" @click="startAddKeyboardBinding">
+                    <template #icon><UiIcon name="plus" :size="14" /></template>
+                    添加键盘热键
+                  </NButton>
+                </div>
+                <div v-if="keyboardBindings.length > 0" class="table-wrap" style="max-height: 260px">
+                  <table class="data-table">
+                    <thead>
+                      <tr>
+                        <th>触发组合</th>
+                        <th>模式</th>
+                        <th>执行宏</th>
+                        <th>拦截原键</th>
+                        <th>操作</th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      <tr v-for="b in keyboardBindings" :key="b.id">
+                        <td><span class="kbd-badge">{{ triggerLabel(b.trigger) }}</span></td>
+                        <td>{{ PLAYBACK_MODE_LABELS[b.mode] }}</td>
+                        <td>{{ bindingSummary(b) }}</td>
+                        <td>
+                          <NTag size="tiny" :type="b.blockOriginal ? 'warning' : 'default'" :bordered="false">
+                            {{ b.blockOriginal ? "是" : "否" }}
+                          </NTag>
+                        </td>
+                        <td>
+                          <div class="btn-row">
+                            <NButton size="tiny" secondary @click="openEditExisting(b)">编辑</NButton>
+                            <NButton size="tiny" type="error" secondary @click="unbind(b)">解绑</NButton>
+                          </div>
+                        </td>
+                      </tr>
+                    </tbody>
+                  </table>
+                </div>
+                <div v-else class="muted" style="padding: 4px 0">
+                  当前方案还没有键盘热键绑定。
+                </div>
+              </NCollapseItem>
+
+              <NCollapseItem name="layers" :title="`按住临时层（${layers.length}/${MAX_LAYERS_PER_PROFILE}）`">
+                <div class="row-between" style="margin-bottom: 10px">
+                  <span class="muted">
+                    按住层触发键（仅支持鼠标中键 / X1 / X2）期间临时启用层内绑定，松开后恢复基础绑定。
+                  </span>
+                  <NButton
+                    size="small"
+                    type="primary"
+                    :disabled="!viewedProfile || layers.length >= MAX_LAYERS_PER_PROFILE || busy"
+                    @click="openLayerCreate"
                   >
-                    当前生效
-                  </NTag>
+                    <template #icon><UiIcon name="plus" :size="14" /></template>
+                    新建临时层
+                  </NButton>
+                </div>
+                <div v-if="layers.length === 0" class="muted" style="padding: 4px 0">
+                  当前方案还没有按住临时层，可按需创建（例如「Fn 层」）。
+                </div>
+                <div v-else class="stack" style="gap: 10px">
+                  <div v-for="layer in layers" :key="layer.id" class="subcard">
+                    <div class="row-between" style="gap: 8px">
+                      <div class="tag-row" style="gap: 6px">
+                        <strong style="font-size: 13px">{{ layer.name }}</strong>
+                        <NTag size="tiny" type="info" :bordered="false">
+                          按住 {{ triggerLabel(layer.holdTrigger) }} 生效
+                        </NTag>
+                        <NTag size="tiny" :bordered="false">
+                          层内绑定 {{ layerBindings(layer).length }} 条
+                        </NTag>
+                        <NTag
+                          v-if="engineStore.engineStatus?.activeLayerId === layer.id"
+                          size="tiny"
+                          type="success"
+                        >
+                          当前生效
+                        </NTag>
+                      </div>
+                      <div class="btn-row">
+                        <NButton size="tiny" type="primary" secondary @click="openLayerBindingNew(layer)">
+                          ＋ 添加层内绑定
+                        </NButton>
+                        <NButton size="tiny" secondary @click="openLayerEdit(layer)">编辑层</NButton>
+                        <NButton size="tiny" type="error" secondary @click="confirmDeleteLayer(layer)">
+                          删除层
+                        </NButton>
+                      </div>
+                    </div>
+                    <div v-if="layerBindings(layer).length > 0" class="table-wrap" style="margin-top: 8px">
+                      <table class="data-table">
+                        <thead>
+                          <tr>
+                            <th>触发组合</th>
+                            <th>模式</th>
+                            <th>执行宏</th>
+                            <th>拦截原键</th>
+                            <th>操作</th>
+                          </tr>
+                        </thead>
+                        <tbody>
+                          <tr v-for="b in layerBindings(layer)" :key="b.id">
+                            <td><span class="kbd-badge">{{ triggerLabel(b.trigger) }}</span></td>
+                            <td>{{ PLAYBACK_MODE_LABELS[b.mode] }}</td>
+                            <td>{{ bindingSummary(b) }}</td>
+                            <td>
+                              <NTag size="tiny" :type="b.blockOriginal ? 'warning' : 'default'" :bordered="false">
+                                {{ b.blockOriginal ? "是" : "否" }}
+                              </NTag>
+                            </td>
+                            <td>
+                              <div class="btn-row">
+                                <NButton size="tiny" secondary @click="openLayerBindingEdit(layer, b)">
+                                  编辑
+                                </NButton>
+                                <NButton size="tiny" type="error" secondary @click="unbindLayerBinding(layer, b)">
+                                  解绑
+                                </NButton>
+                              </div>
+                            </td>
+                          </tr>
+                        </tbody>
+                      </table>
+                    </div>
+                    <div v-else class="muted small-text" style="margin-top: 8px">
+                      该层还没有绑定；按住层触发键时所有触发器回退基础绑定。
+                    </div>
+                  </div>
+                </div>
+              </NCollapseItem>
+
+              <NCollapseItem name="autoswitch" title="按应用自动切换">
+                <div class="row-between" style="margin-bottom: 12px">
+                  <div class="tag-row">
+                    <NTag size="small" :type="autoSwitchSummary.enabled ? 'success' : 'default'" :bordered="false">
+                      {{ autoSwitchSummary.enabled ? "已启用" : "已禁用" }}
+                    </NTag>
+                    <NTag v-if="autoSwitchSummary.locked" size="small" type="warning" :bordered="false">
+                      手动锁定剩余：{{ autoSwitchSummary.lockText }}
+                    </NTag>
+                    <span class="muted">
+                      前台：{{ autoSwitchSummary.foregroundText }} · 命中：{{ autoSwitchSummary.matchedText }}
+                    </span>
+                  </div>
+                  <NButton
+                    v-if="autoSwitchSummary.locked"
+                    size="tiny"
+                    type="warning"
+                    secondary
+                    :loading="busy"
+                    @click="unlockAutoSwitch"
+                  >
+                    解除锁定
+                  </NButton>
+                </div>
+                <p class="muted" style="margin: 0 0 12px">
+                  为当前方案设置进程名规则。优先级：手动锁定 &gt; 指定应用规则 &gt; 默认方案；自动切换不会抢焦点，也不会改变总开关或急停状态。
+                </p>
+                <div class="field-block">
+                  <div class="field-label">进程名 / 通配模式</div>
+                  <NInput
+                    v-model:value="ruleProcessNamesInput"
+                    type="textarea"
+                    :autosize="{ minRows: 2, maxRows: 4 }"
+                    placeholder="每行一个，例如：yuanshen.exe&#10;game*.exe"
+                  />
+                  <div class="muted" style="margin-top: 4px">
+                    大小写不敏感，支持 * 和 ? 通配符，可用 || 分隔多个。
+                  </div>
+                </div>
+                <div class="field-block">
+                  <div class="field-label">排除路径子串（可选）</div>
+                  <NInput
+                    v-model:value="ruleExcludePathsInput"
+                    type="textarea"
+                    :autosize="{ minRows: 2, maxRows: 4 }"
+                    placeholder="例如：D:\SteamLibrary"
+                  />
+                  <div class="muted" style="margin-top: 4px">
+                    前台程序完整路径包含任一子串时不匹配本方案。
+                  </div>
                 </div>
                 <div class="btn-row">
-                  <NButton size="tiny" type="primary" secondary @click="openLayerBindingNew(layer)">
-                    ＋ 添加层内绑定
+                  <NButton size="small" type="primary" secondary :loading="busy" @click="saveAutoSwitchRule">
+                    保存规则
                   </NButton>
-                  <NButton size="tiny" secondary @click="openLayerEdit(layer)">编辑层</NButton>
-                  <NButton size="tiny" type="error" secondary @click="confirmDeleteLayer(layer)">
-                    删除层
+                  <span class="muted">保存后立即重新评估当前前台应用。</span>
+                </div>
+              </NCollapseItem>
+
+              <NCollapseItem name="hotkeys" title="方案切换热键">
+                <div class="subcard">
+                  <div class="kv-row" style="margin-bottom: 8px">
+                    <span class="kv-key">上一套 / 下一套</span>
+                    <span class="kv-val">
+                      <span class="kbd-badge">{{ hotkeyComboLabel(engineStore.settings?.hotkeys.prevProfile) }}</span>
+                      <span class="kbd-badge" style="margin-left: 4px">{{ hotkeyComboLabel(engineStore.settings?.hotkeys.nextProfile) }}</span>
+                    </span>
+                  </div>
+                  <div class="kv-row" style="margin-bottom: 10px">
+                    <span class="kv-key">直达方案 1～3</span>
+                    <span class="kv-val">
+                      <span class="kbd-badge">{{ hotkeyComboLabel(engineStore.settings?.hotkeys.directProfiles[0]) }}</span>
+                      <span class="kbd-badge" style="margin-left: 4px">{{ hotkeyComboLabel(engineStore.settings?.hotkeys.directProfiles[1]) }}</span>
+                      <span class="kbd-badge" style="margin-left: 4px">{{ hotkeyComboLabel(engineStore.settings?.hotkeys.directProfiles[2]) }}</span>
+                    </span>
+                  </div>
+                  <NButton size="tiny" quaternary type="primary" @click="router.push('/settings')">
+                    前往设置修改热键 →
                   </NButton>
                 </div>
-              </div>
-              <div v-if="layerBindings(layer).length > 0" class="table-wrap" style="margin-top: 8px">
-                <table class="data-table">
-                  <thead>
-                    <tr>
-                      <th>触发组合</th>
-                      <th>模式</th>
-                      <th>执行宏</th>
-                      <th>拦截原键</th>
-                      <th>操作</th>
-                    </tr>
-                  </thead>
-                  <tbody>
-                    <tr v-for="b in layerBindings(layer)" :key="b.id">
-                      <td><span class="kbd-badge">{{ triggerLabel(b.trigger) }}</span></td>
-                      <td>{{ PLAYBACK_MODE_LABELS[b.mode] }}</td>
-                      <td>{{ bindingSummary(b) }}</td>
-                      <td>
-                        <NTag size="tiny" :type="b.blockOriginal ? 'warning' : 'default'" :bordered="false">
-                          {{ b.blockOriginal ? "是" : "否" }}
-                        </NTag>
-                      </td>
-                      <td>
-                        <div class="btn-row">
-                          <NButton size="tiny" secondary @click="openLayerBindingEdit(layer, b)">
-                            编辑
-                          </NButton>
-                          <NButton size="tiny" type="error" secondary @click="unbindLayerBinding(layer, b)">
-                            解绑
-                          </NButton>
-                        </div>
-                      </td>
-                    </tr>
-                  </tbody>
-                </table>
-              </div>
-              <div v-else class="muted small-text" style="margin-top: 8px">
-                该层还没有绑定；按住该层触发键时所有触发器回退基础绑定。
-              </div>
-            </div>
-          </div>
+              </NCollapseItem>
+            </NCollapse>
+          </section>
         </div>
-      </div>
+      </section>
 
-      <div v-else class="panel">
-        <div class="muted">暂无方案数据，请确认后端连接后重试。</div>
+      <div v-else class="pane">
+        <div class="pane-body muted">暂无方案数据，请确认后端连接后重试。</div>
       </div>
     </div>
 
@@ -1180,7 +1141,7 @@ async function unbindLayerBinding(layer: ProfileLayer, b: Binding) {
     <NModal
       :show="renameModalOpen"
       preset="card"
-      title="重命名方案与备注"
+      title="编辑方案资料"
       style="width: 420px"
       @update:show="(v: boolean) => (renameModalOpen = v)"
     >
@@ -1191,7 +1152,7 @@ async function unbindLayerBinding(layer: ProfileLayer, b: Binding) {
         </div>
         <div>
           <div class="field-label">备注</div>
-          <NInput v-model:value="renameModalNotes" type="textarea" placeholder="备注说明" />
+          <NInput v-model:value="renameModalNotes" type="textarea" placeholder="用途说明（可选）" />
         </div>
         <div class="btn-row" style="justify-content: flex-end">
           <NButton secondary @click="renameModalOpen = false">取消</NButton>

@@ -338,7 +338,7 @@ function onSlotClick(button: PhysicalMouseButton): void {
       <div class="mkf-ident-text">
         <span class="mkf-ident-label">屏蔽鼠标默认行为（仅识别按键，不触发宏）</span>
         <span class="mkf-ident-hint">
-          仅当 MacroBridge 窗口在前台且停留在本页时屏蔽右键 / 中键 / X1 / X2 的默认行为：不弹右键菜单、不触发浏览器前进后退或中键滚动，也绝不会触发已绑定的宏；切到其他应用、窗口失焦或最小化会自动恢复正常；左键保持正常方便点界面。
+          仅在本窗口位于前台且停留在本页时生效：右键 / 中键 / X1 / X2 只识别不触发，左键保持正常。离开本页或切到其他应用会自动恢复。
         </span>
       </div>
       <NSwitch
@@ -385,13 +385,13 @@ function onSlotClick(button: PhysicalMouseButton): void {
           >
             <path class="mkf-shape" d="M 96 148 L 96 86 Q 100 46 162 43 L 162 148 Z" />
             <rect class="mkf-hit" x="94" y="46" width="68" height="104" />
-            <text class="mkf-text-main" x="129" y="88" text-anchor="middle" font-size="16">左键</text>
-            <text class="mkf-text-sub" x="129" y="105" text-anchor="middle" font-size="11.5">Left</text>
+            <text class="mkf-text-main" x="129" y="86" text-anchor="middle" font-size="13">左键</text>
+            <text class="mkf-text-sub" x="129" y="100" text-anchor="middle" font-size="9.5">Left</text>
             <template v-if="slotBindings.Left">
-              <rect class="mkf-badge-bg" x="106" y="115" width="46" height="19" rx="9.5" />
-              <text class="mkf-badge-text" x="129" y="128.5" text-anchor="middle" font-size="12">已绑</text>
+              <rect class="mkf-badge-bg" x="109" y="109" width="40" height="17" rx="8.5" />
+              <text class="mkf-badge-text" x="129" y="121" text-anchor="middle" font-size="10.5">已绑</text>
             </template>
-            <text v-else class="mkf-text-sub" x="129" y="129" text-anchor="middle" font-size="12.5">未绑定</text>
+            <text v-else class="mkf-text-sub" x="129" y="121" text-anchor="middle" font-size="10">未绑定</text>
           </g>
 
           <g
@@ -407,13 +407,13 @@ function onSlotClick(button: PhysicalMouseButton): void {
           >
             <path class="mkf-shape" d="M 234 148 L 234 86 Q 230 46 168 43 L 168 148 Z" />
             <rect class="mkf-hit" x="168" y="46" width="68" height="104" />
-            <text class="mkf-text-main" x="201" y="88" text-anchor="middle" font-size="16">右键</text>
-            <text class="mkf-text-sub" x="201" y="105" text-anchor="middle" font-size="11.5">Right</text>
+            <text class="mkf-text-main" x="201" y="86" text-anchor="middle" font-size="13">右键</text>
+            <text class="mkf-text-sub" x="201" y="100" text-anchor="middle" font-size="9.5">Right</text>
             <template v-if="slotBindings.Right">
-              <rect class="mkf-badge-bg" x="178" y="115" width="46" height="19" rx="9.5" />
-              <text class="mkf-badge-text" x="201" y="128.5" text-anchor="middle" font-size="12">已绑</text>
+              <rect class="mkf-badge-bg" x="181" y="109" width="40" height="17" rx="8.5" />
+              <text class="mkf-badge-text" x="201" y="121" text-anchor="middle" font-size="10.5">已绑</text>
             </template>
-            <text v-else class="mkf-text-sub" x="201" y="129" text-anchor="middle" font-size="12.5">未绑定</text>
+            <text v-else class="mkf-text-sub" x="201" y="121" text-anchor="middle" font-size="10">未绑定</text>
           </g>
 
           <g
@@ -429,14 +429,14 @@ function onSlotClick(button: PhysicalMouseButton): void {
           >
             <rect class="mkf-shape" x="147" y="46" width="36" height="78" rx="18" />
             <rect class="mkf-hit" x="139" y="44" width="52" height="82" />
-            <line class="mkf-wheel-line" x1="157" y1="58" x2="173" y2="58" />
-            <line class="mkf-wheel-line" x1="157" y1="64" x2="173" y2="64" />
-            <text class="mkf-text-main" x="165" y="85" text-anchor="middle" font-size="13.5">中键</text>
+            <line class="mkf-wheel-line" x1="157" y1="55" x2="173" y2="55" />
+            <line class="mkf-wheel-line" x1="157" y1="61" x2="173" y2="61" />
+            <text class="mkf-text-main" x="165" y="82" text-anchor="middle" font-size="11">中键</text>
             <template v-if="slotBindings.Middle">
-              <rect class="mkf-badge-bg" x="147" y="92" width="36" height="17" rx="8.5" />
-              <text class="mkf-badge-text" x="165" y="104.5" text-anchor="middle" font-size="10.5">已绑</text>
+              <rect class="mkf-badge-bg" x="148" y="92" width="34" height="16" rx="8" />
+              <text class="mkf-badge-text" x="165" y="103.5" text-anchor="middle" font-size="9.5">已绑</text>
             </template>
-            <text v-else class="mkf-text-sub" x="165" y="104" text-anchor="middle" font-size="10.5">未绑定</text>
+            <text v-else class="mkf-text-sub" x="165" y="103.5" text-anchor="middle" font-size="9.5">未绑定</text>
           </g>
 
           <text class="mkf-caption" x="165" y="314" text-anchor="middle">顶视图（前部朝上）</text>
@@ -556,16 +556,13 @@ function onSlotClick(button: PhysicalMouseButton): void {
         </div>
 
         <div class="mkf-hints small-text muted">
-          <div>· 滚轮、键盘按键与鼠标移动不在 5 个标准槽位内，不会点亮图示位置。</div>
-          <div>· 只响应真实物理鼠标按键；宏自身模拟点击与第三方注入默认忽略。</div>
-          <div>· 宏软件在后台时按鼠标同样会高亮（底层为全局低级鼠标钩子）。</div>
+          <div>· 点击图上位置可直接打开绑定配置；已有绑定时进入编辑。</div>
           <div v-if="identEnabled">
-            · 识别模式已开启（仅本窗口在前台且停留在本页时生效）：右键 / 中键 / X1 / X2 只高亮，不传给系统也不触发宏；切到其他应用会自动恢复默认行为；左键保持正常方便点界面。离开本页或超过 20 秒未续期会自动恢复，切换方案/总开关后会关闭识别模式需手动重新开启。
+            · 识别模式已开启：右键 / 中键 / X1 / X2 只高亮不触发；离开本页或超过 20 秒未操作会自动恢复。
           </div>
           <div v-else>
-            · 旁路观察，不改变宏是否执行：顶栏宏触发总开关为「启用」时，按下已绑定按键仍会正常触发宏。
+            · 仅旁路观察，不改变宏是否执行；总开关为「已启用」时按下已绑定按键仍会正常触发。
           </div>
-          <div>· 点击图上位置可直接打开绑定配置；已有绑定时进入编辑。</div>
         </div>
 
         <div class="mkf-master-row">
@@ -577,7 +574,7 @@ function onSlotClick(button: PhysicalMouseButton): void {
             :loading="pausingMaster"
             @click="pauseMasterForRecognition"
           >
-            暂时暂停宏触发以便安全识别
+            暂停宏触发以安全识别
           </NButton>
           <span v-if="!masterOn" class="muted small-text">宏触发总开关当前已关闭，可安全识别。</span>
           <span v-else-if="pausedForRecognition" class="muted small-text">
@@ -591,11 +588,11 @@ function onSlotClick(button: PhysicalMouseButton): void {
 
 <style scoped>
 .mkf-card {
-  margin-bottom: 12px;
-  padding: 12px 14px;
-  border: 1px solid #bfdbfe;
-  border-radius: 10px;
-  background: linear-gradient(180deg, #eff6ff 0%, #ffffff 55%);
+  margin-bottom: 0;
+  padding: 14px 16px;
+  border: 1px solid var(--border, #e4e7ec);
+  border-radius: 12px;
+  background: #fbfcfd;
 }
 
 .mkf-header {
@@ -604,20 +601,20 @@ function onSlotClick(button: PhysicalMouseButton): void {
   justify-content: space-between;
   gap: 12px;
   flex-wrap: wrap;
-  margin-bottom: 8px;
+  margin-bottom: 10px;
 }
 
 .mkf-title {
   margin: 0;
-  font-size: 14px;
-  font-weight: 700;
-  color: #0f172a;
+  font-size: 13px;
+  font-weight: 650;
+  color: var(--ink-900, #14171c);
 }
 
 .mkf-subtitle {
   margin: 3px 0 0;
-  font-size: 12px;
-  color: #64748b;
+  font-size: 11.5px;
+  color: var(--ink-500, #6b7280);
 }
 
 .mkf-header-controls {
@@ -629,7 +626,7 @@ function onSlotClick(button: PhysicalMouseButton): void {
 
 .mkf-switch-label {
   font-size: 12px;
-  color: #475569;
+  color: var(--ink-600, #4b5260);
 }
 
 .mkf-ident-row {
@@ -638,11 +635,11 @@ function onSlotClick(button: PhysicalMouseButton): void {
   justify-content: space-between;
   gap: 10px;
   flex-wrap: wrap;
-  margin-bottom: 8px;
-  padding: 8px 10px;
-  border: 1px solid #bae6fd;
-  border-radius: 8px;
-  background: #f0f9ff;
+  margin-bottom: 10px;
+  padding: 8px 12px;
+  border: 1px solid var(--border-soft, #edf0f3);
+  border-radius: 10px;
+  background: #ffffff;
 }
 
 .mkf-ident-text {
@@ -654,46 +651,46 @@ function onSlotClick(button: PhysicalMouseButton): void {
 }
 
 .mkf-ident-label {
-  font-size: 12.5px;
+  font-size: 12px;
   font-weight: 600;
-  color: #0c4a6e;
+  color: var(--ink-800, #1f242b);
 }
 
 .mkf-ident-hint {
   font-size: 11.5px;
-  line-height: 1.5;
-  color: #475569;
+  line-height: 1.55;
+  color: var(--ink-500, #6b7280);
 }
 
 .mkf-disabled-note {
   margin-bottom: 8px;
-  padding: 6px 10px;
-  border-radius: 6px;
-  background: #f1f5f9;
-  color: #64748b;
+  padding: 7px 10px;
+  border-radius: 8px;
+  background: #f4f5f7;
+  color: var(--ink-500, #6b7280);
   font-size: 12px;
 }
 
 .mkf-ident-note {
   margin-bottom: 8px;
-  padding: 6px 10px;
-  border-radius: 6px;
-  background: #fef3c7;
-  color: #92400e;
+  padding: 7px 10px;
+  border-radius: 8px;
+  background: #fff7ed;
+  color: #9a3412;
   font-size: 12px;
 }
 
 .mkf-body {
   display: flex;
   align-items: flex-start;
-  gap: 14px;
+  gap: 16px;
   flex-wrap: wrap;
 }
 
 .mkf-svg-wrap {
   flex: 1 1 380px;
   min-width: 0;
-  max-width: 620px;
+  max-width: 560px;
 }
 
 .mkf-svg {
@@ -704,8 +701,8 @@ function onSlotClick(button: PhysicalMouseButton): void {
 }
 
 .mkf-body-shape {
-  fill: #f8fafc;
-  stroke: #cbd5e1;
+  fill: #f4f6f8;
+  stroke: #d5dae1;
   stroke-width: 1.4;
 }
 
@@ -721,8 +718,8 @@ function onSlotClick(button: PhysicalMouseButton): void {
 }
 
 .mkf-shape {
-  fill: #f1f5f9;
-  stroke: #94a3b8;
+  fill: #ffffff;
+  stroke: #b9c2cd;
   stroke-width: 1.6;
   stroke-dasharray: 5 4;
   transition:
@@ -735,43 +732,43 @@ function onSlotClick(button: PhysicalMouseButton): void {
 }
 
 .mkf-slot.is-bound .mkf-shape {
-  fill: #dbeafe;
-  stroke: #2563eb;
+  fill: #d9efeb;
+  stroke: var(--accent, #0f766e);
   stroke-width: 2;
   stroke-dasharray: none;
 }
 
 .mkf-slot.is-hovered .mkf-shape {
-  stroke: #3b82f6;
-  filter: drop-shadow(0 0 4px rgba(59, 130, 246, 0.35));
+  stroke: var(--accent-hover, #14857b);
+  filter: drop-shadow(0 0 4px rgba(15, 118, 110, 0.28));
 }
 
 .mkf-slot.is-highlighted .mkf-shape {
-  fill: #3b82f6;
-  stroke: #1d4ed8;
+  fill: var(--accent, #0f766e);
+  stroke: var(--accent-strong, #0b5f58);
   stroke-width: 2.4;
   stroke-dasharray: none;
-  filter: drop-shadow(0 0 10px rgba(37, 99, 235, 0.75));
+  filter: drop-shadow(0 0 10px rgba(15, 118, 110, 0.55));
 }
 
 .mkf-slot.is-pressed .mkf-shape {
-  fill: #2563eb;
+  fill: var(--accent-strong, #0b5f58);
   transform: scale(0.97) translateY(1px);
 }
 
 .mkf-text-main {
-  fill: #0f172a;
+  fill: #1f242b;
   font-weight: 600;
   pointer-events: none;
 }
 
 .mkf-text-sub {
-  fill: #64748b;
+  fill: #6b7280;
   pointer-events: none;
 }
 
 .mkf-badge-bg {
-  fill: #2563eb;
+  fill: var(--accent, #0f766e);
   pointer-events: none;
 }
 
@@ -786,7 +783,7 @@ function onSlotClick(button: PhysicalMouseButton): void {
 }
 
 .mkf-slot.is-highlighted .mkf-text-sub {
-  fill: #dbeafe;
+  fill: #d9efeb;
 }
 
 .mkf-slot.is-highlighted .mkf-badge-bg {
@@ -794,59 +791,59 @@ function onSlotClick(button: PhysicalMouseButton): void {
 }
 
 .mkf-slot.is-highlighted .mkf-badge-text {
-  fill: #1d4ed8;
+  fill: var(--accent-strong, #0b5f58);
 }
 
 .mkf-wheel-line {
-  stroke: #94a3b8;
+  stroke: #9aa3af;
   stroke-width: 1.4;
   stroke-linecap: round;
   pointer-events: none;
 }
 
 .mkf-slot.is-highlighted .mkf-wheel-line {
-  stroke: #dbeafe;
+  stroke: #d9efeb;
 }
 
 .mkf-leader {
-  stroke: #94a3b8;
+  stroke: #b0b8c3;
   stroke-width: 1.2;
   stroke-dasharray: 3 3;
   pointer-events: none;
 }
 
 .mkf-caption {
-  fill: #94a3b8;
+  fill: #8f97a3;
   font-size: 11.5px;
 }
 
 .mkf-caption-strong {
-  fill: #64748b;
+  fill: #6b7280;
   font-size: 12px;
   font-weight: 600;
 }
 
 .mkf-side {
-  flex: 1 1 210px;
-  min-width: 200px;
+  flex: 1 1 220px;
+  min-width: 210px;
   display: flex;
   flex-direction: column;
   gap: 8px;
 }
 
 .mkf-last {
-  padding: 6px 10px;
+  padding: 7px 10px;
   border-radius: 8px;
-  background: #eff6ff;
-  border: 1px solid #bfdbfe;
-  color: #1e3a8a;
+  background: var(--accent-soft, #e7f4f1);
+  border: 1px solid rgba(15, 118, 110, 0.16);
+  color: #0b5f58;
 }
 
 .mkf-info-panel {
-  padding: 8px 10px;
-  border-radius: 8px;
+  padding: 10px 12px;
+  border-radius: 10px;
   background: #ffffff;
-  border: 1px solid #e2e8f0;
+  border: 1px solid var(--border, #e4e7ec);
   display: flex;
   flex-direction: column;
   gap: 4px;
@@ -854,15 +851,15 @@ function onSlotClick(button: PhysicalMouseButton): void {
 
 .mkf-info-title {
   font-size: 13px;
-  font-weight: 700;
-  color: #0f172a;
+  font-weight: 650;
+  color: var(--ink-900, #14171c);
   margin-bottom: 2px;
 }
 
 .mkf-hints {
   display: flex;
   flex-direction: column;
-  gap: 2px;
+  gap: 3px;
   line-height: 1.55;
 }
 

@@ -4,6 +4,7 @@ import { useRoute, useRouter } from "vue-router";
 import {
   NAlert,
   NButton,
+  NDropdown,
   NEmpty,
   NInput,
   NSelect,
@@ -30,6 +31,7 @@ import MacroSourceTab from "../components/MacroSourceTab.vue";
 import MacroStepsTab from "../components/MacroStepsTab.vue";
 import MacroXmbcTab from "../components/MacroXmbcTab.vue";
 import MacroTestTab from "../components/MacroTestTab.vue";
+import UiIcon from "../components/UiIcon.vue";
 
 const route = useRoute();
 const router = useRouter();
@@ -60,6 +62,18 @@ const locateNonce = ref(0);
 const importBundleOpen = ref(false);
 const xmbcConfigImportOpen = ref(false);
 const recorderOpen = ref(false);
+
+const moreImportOptions = [
+  { label: "配置包导入（预览合并）", key: "bundle" },
+  { label: "导入 XMBC 配置（XMBCSettings.xml）", key: "xmbc" },
+  { label: "按键录制（录制为宏）", key: "record" },
+];
+
+function onMoreImportSelect(key: string) {
+  if (key === "bundle") importBundleOpen.value = true;
+  else if (key === "xmbc") xmbcConfigImportOpen.value = true;
+  else if (key === "record") recorderOpen.value = true;
+}
 
 function onXmbcConfigImported() {
   void engineStore.refreshMacros();
@@ -275,72 +289,41 @@ async function doDeleteMacro(unbindReferences: boolean) {
 </script>
 
 <template>
-  <div>
+  <div class="page page--fixed">
     <div class="page-header">
-      <div>
+      <div class="page-heading">
         <h1 class="page-title">宏库</h1>
         <p class="page-subtitle">
-          宏是可复用的 IR 动作序列，不与固定按键绑定；导入宏后可在任意方案的鼠标侧键或键盘热键上绑定。
+          宏是可复用的动作序列，不绑定固定按键；导入后在「方案配置」里绑定到鼠标按键或键盘热键即可使用。
         </p>
       </div>
     </div>
 
     <div class="macro-pane-layout">
       <!-- 左栏：宏列表 -->
-      <div class="panel" style="padding: 12px">
-        <div class="field-block">
-          <NInput
-            v-model:value="searchText"
-            size="small"
-            clearable
-            placeholder="搜索宏名称 / 备注"
+      <aside class="pane macro-list-pane">
+        <div class="pane-head">
+          <h2 class="pane-title">
+            宏列表
+            <span class="pane-sub">{{ filteredMacros.length }} 个</span>
+          </h2>
+          <NButton size="small" type="primary" @click="enterImportMode('', 'auto', false)">
+            <template #icon><UiIcon name="plus" :size="15" /></template>
+            导入
+          </NButton>
+        </div>
+        <div class="pane-tools">
+          <NInput v-model:value="searchText" size="small" clearable placeholder="搜索宏名称 / 备注">
+            <template #prefix><UiIcon name="search" :size="14" /></template>
+          </NInput>
+          <NSelect v-model:value="sourceFilter" size="small" :options="sourceFilterOptions" />
+        </div>
+        <div class="pane-body">
+          <NEmpty
+            v-if="filteredMacros.length === 0"
+            description="没有匹配的宏"
+            style="padding: 28px 0"
           />
-        </div>
-        <div class="field-block">
-          <NSelect
-            v-model:value="sourceFilter"
-            size="small"
-            :options="sourceFilterOptions"
-          />
-        </div>
-
-        <div class="stack" style="gap: 6px; margin-bottom: 10px">
-          <div class="btn-row">
-            <NButton
-              type="primary"
-              size="small"
-              style="flex: 1; min-width: 0"
-              @click="enterImportMode('', 'auto', false)"
-            >
-              导入 / 粘贴
-            </NButton>
-            <NButton
-              size="small"
-              secondary
-              style="flex: 1; min-width: 0"
-              @click="enterImportMode('{LMB}', 'xmbc.simkeys', true)"
-            >
-              新建手动宏
-            </NButton>
-          </div>
-          <NButton size="small" secondary block @click="importBundleOpen = true">
-            配置包导入（预览合并）
-          </NButton>
-          <NButton size="small" secondary block @click="xmbcConfigImportOpen = true">
-            导入 XMBC 配置（XMBCSettings.xml）
-          </NButton>
-          <NButton size="small" secondary block @click="recorderOpen = true">
-            按键录制（录制为宏）
-          </NButton>
-        </div>
-
-        <div class="row-between" style="margin-bottom: 6px">
-          <span class="muted small-text">共 {{ filteredMacros.length }} 个宏（库上限 1000）</span>
-        </div>
-
-        <NEmpty v-if="filteredMacros.length === 0" description="没有匹配的宏，可点击上方「导入 / 粘贴」添加" />
-
-        <div class="list-stack" style="max-height: 540px">
           <div
             v-for="m in filteredMacros"
             :key="m.id"
@@ -348,175 +331,204 @@ async function doDeleteMacro(unbindReferences: boolean) {
             :class="{ 'is-selected': mode === 'detail' && selectedMacroId === m.id }"
             @click="onSelectMacroInList(m.id)"
           >
-            <div class="row-between">
-              <strong style="font-size: 13px; word-break: break-all">{{ m.name }}</strong>
-              <div class="tag-row" style="gap: 4px; flex-shrink: 0">
-                <NTag
-                  v-if="m.executionMode === 'luaRuntime'"
-                  size="tiny"
-                  type="warning"
-                  :bordered="false"
-                >
-                  沙箱运行时
-                </NTag>
-                <NTag size="tiny" :type="macroTypeTagType(m.sourceKind)" :bordered="false">
-                  {{ sourceKindLabel(m.sourceKind) }}
-                </NTag>
-              </div>
+            <div class="row-between" style="gap: 6px">
+              <strong class="macro-name">{{ m.name }}</strong>
             </div>
-            <div class="muted small-text" style="margin-top: 4px">
-              <template v-if="m.executionMode === 'luaRuntime'">Lua 5.1 运行时脚本（按事件执行）</template>
-              <template v-else>{{ m.nodeCount }} 节点</template>
-              · 被引用 {{ m.referenceCount }} 次 · r{{ m.revision }}
+            <div class="macro-item-meta">
+              <span v-if="m.executionMode === 'luaRuntime'">Lua 运行时</span>
+              <span v-else>{{ m.nodeCount }} 节点</span>
+              <span> · 被引用 {{ m.referenceCount }} 次</span>
+              <span> · r{{ m.revision }}</span>
+            </div>
+            <div class="tag-row" style="margin-top: 6px">
+              <NTag
+                v-if="m.executionMode === 'luaRuntime'"
+                size="tiny"
+                type="warning"
+                :bordered="false"
+              >
+                沙箱运行时
+              </NTag>
+              <NTag size="tiny" :type="macroTypeTagType(m.sourceKind)" :bordered="false">
+                {{ sourceKindLabel(m.sourceKind) }}
+              </NTag>
             </div>
           </div>
         </div>
-      </div>
+        <div class="pane-foot macro-foot">
+          <NButton size="small" secondary block @click="enterImportMode('{LMB}', 'xmbc.simkeys', true)">
+            新建手动宏
+          </NButton>
+          <NDropdown :options="moreImportOptions" trigger="click" @select="onMoreImportSelect">
+            <NButton size="small" quaternary block>更多导入方式</NButton>
+          </NDropdown>
+        </div>
+      </aside>
 
-      <!-- 右栏：详情 4 个 Tab -->
-      <div class="panel">
-        <!-- 导入模式顶部引导 -->
-        <template v-if="mode === 'import'">
-          <div class="row-between" style="margin-bottom: 10px">
-            <h2 class="panel-title" style="font-size: 16px">导入新宏 / 源码解析预览</h2>
+      <!-- 右栏：详情 / 导入 -->
+      <section class="pane macro-detail-pane">
+        <div class="pane-body macro-detail-scroll">
+          <!-- 导入模式头部 -->
+          <div v-if="mode === 'import'" class="detail-head">
+            <div class="detail-head-main">
+              <h2 class="detail-title">导入新宏</h2>
+              <p class="section-desc">
+                粘贴源码并解析预览，确认后保存到宏库。预览不会运行，也不会改动现有宏。
+              </p>
+            </div>
           </div>
-          <NAlert v-if="manualTemplateHint" type="info" title="新建手动宏的引导（通过基础模板导入后自由编辑）" :bordered="false" style="margin-bottom: 12px">
-            当前契约未提供“空白创建手动宏”命令。我们已为您在下方预填基础模板 <span class="mono">{LMB}</span> 并指定 XMBC SimKeys 适配器：
-            <strong>先点击「解析预览」并导入此基础模板，再进入「步骤编辑」自由增删、移动、修改任意动作</strong>。
-            也可以直接在「Tab C · XMBC 预览」编辑 XMBC 文本后点击重新编译。
-          </NAlert>
-          <NAlert v-else type="info" :bordered="false" style="margin-bottom: 12px">
-            解析预览不持久化、不运行。Lua 脚本可拆分为多个按键分支候选，勾选需要的分支一次导入（1 条走单条命令，≥2 条走批量事务命令）。
-          </NAlert>
-        </template>
 
-        <!-- 详情头部 -->
-        <template v-else-if="macroDetail">
-          <div class="panel-header" style="margin-bottom: 8px">
-            <div class="tag-row">
-              <h2 class="panel-title" style="font-size: 18px">{{ macroDetail.name }}</h2>
-              <NTag v-if="isRuntimeMacro" size="small" type="warning">
-                G HUB Lua 运行时脚本（沙箱）
-              </NTag>
-              <NTag size="small" type="info">revision {{ macroDetail.revision }}</NTag>
-              <NTooltip>
-                <template #trigger>
-                  <NTag size="small" :type="macroDetail.referenceCount > 0 ? 'warning' : 'default'">
-                    被引用 {{ macroDetail.referenceCount }} 次
+          <NAlert
+            v-if="mode === 'import' && manualTemplateHint"
+            type="info"
+            title="新建手动宏：已预填基础模板"
+            :bordered="false"
+            style="margin-bottom: 12px"
+          >
+            下方已预填基础模板 <span class="mono">{LMB}</span> 并指定 XMBC SimKeys 适配器。先点击「解析预览」导入该模板，再进入「步骤编辑」自由增删、修改动作。
+          </NAlert>
+
+          <!-- 详情模式头部 -->
+          <template v-else-if="mode === 'detail' && macroDetail">
+            <div class="detail-head">
+              <div class="detail-head-main">
+                <div class="detail-title-row">
+                  <h2 class="detail-title">{{ macroDetail.name }}</h2>
+                  <NTag v-if="isRuntimeMacro" size="small" type="warning" :bordered="false">
+                    Lua 运行时
                   </NTag>
-                </template>
-                <div style="max-width: 260px">
-                  {{
-                    macroDetail.referencingProfileNames.length > 0
-                      ? "引用它的方案：" + macroDetail.referencingProfileNames.join("、")
-                      : "当前未被任何方案引用"
-                  }}
+                  <NTag size="small" type="info" :bordered="false">
+                    revision {{ macroDetail.revision }}
+                  </NTag>
+                  <NTooltip>
+                    <template #trigger>
+                      <NTag size="small" :type="macroDetail.referenceCount > 0 ? 'warning' : 'default'" :bordered="false">
+                        被引用 {{ macroDetail.referenceCount }} 次
+                      </NTag>
+                    </template>
+                    <div style="max-width: 260px">
+                      {{
+                        macroDetail.referencingProfileNames.length > 0
+                          ? "引用它的方案：" + macroDetail.referencingProfileNames.join("、")
+                          : "当前未被任何方案引用"
+                      }}
+                    </div>
+                  </NTooltip>
                 </div>
-              </NTooltip>
+                <p class="section-desc">
+                  <template v-if="isRuntimeMacro">Lua 5.1 沙箱运行时，按事件动态执行，不转换为静态 IR</template>
+                  <template v-else>IR 版本 v{{ macroDetail.irVersion }} · 节点数 {{ macroDetail.nodeCount }}</template>
+                </p>
+              </div>
+              <div class="btn-row">
+                <NButton size="small" secondary :loading="mutating" @click="duplicateCurrentMacro">
+                  复制副本
+                </NButton>
+                <NButton size="small" type="error" secondary :loading="mutating" @click="doDeleteMacro(false)">
+                  删除
+                </NButton>
+              </div>
             </div>
-            <div class="btn-row">
-              <NButton size="small" secondary :loading="mutating" @click="duplicateCurrentMacro">
-                复制宏副本
-              </NButton>
-              <NButton size="small" type="error" secondary :loading="mutating" @click="doDeleteMacro(false)">
-                删除宏
+
+            <div class="detail-rename-row">
+              <NInput
+                v-model:value="renameName"
+                size="small"
+                style="width: 280px"
+                placeholder="宏名称（≤128 字符）"
+                @keyup.enter="renameCurrentMacro"
+              />
+              <NButton size="small" secondary :loading="mutating" @click="renameCurrentMacro">
+                重命名
               </NButton>
             </div>
+          </template>
+
+          <div v-if="detailLoading" class="muted" style="padding: 24px; text-align: center">
+            正在加载宏详情…
           </div>
 
-          <div class="form-row" style="margin-bottom: 10px">
-            <NInput v-model:value="renameName" size="small" style="width: 280px" placeholder="宏名称（≤128 字符）" />
-            <NButton size="small" secondary :loading="mutating" @click="renameCurrentMacro">重命名</NButton>
-            <span class="muted small-text">
-              <template v-if="isRuntimeMacro">Lua 5.1 沙箱运行时（按事件动态执行，不转换为静态 IR）</template>
-              <template v-else>IR 版本 v{{ macroDetail.irVersion }} · 节点数 {{ macroDetail.nodeCount }}</template>
-            </span>
-          </div>
-        </template>
+          <NTabs v-else v-model:value="activeTab" type="line" animated>
+            <NTabPane name="source" tab="源码与导入" display-directive="show:lazy">
+              <MacroSourceTab
+                :key="sourcePanelKey"
+                :macro="mode === 'detail' ? macroDetail : null"
+                :initial-source="sourcePresetText"
+                :initial-adapter-mode="sourcePresetAdapter"
+                :has-draft-changes="draftDirty"
+                :adapters="engineStore.adapters"
+                @imported="engineStore.refreshMacros()"
+                @recompiled="onMacroUpdated"
+                @select-macro="(id) => selectMacroById(id, 'steps')"
+              />
+            </NTabPane>
 
-        <div v-if="detailLoading" class="muted" style="padding: 24px; text-align: center">正在加载宏详情…</div>
+            <NTabPane name="steps" tab="步骤编辑" display-directive="show:lazy">
+              <NAlert
+                v-if="isRuntimeMacro"
+                type="info"
+                title="沙箱运行时脚本不支持静态步骤编辑"
+                :bordered="false"
+              >
+                该宏为 G HUB Lua 运行时脚本（Lua 5.1 隔离沙箱），按 OnEvent 事件动态执行，不转换为静态 IR。
+                请在「方案配置」中绑定触发键（如 X1/X2）后真机触发验证；脚本 OutputLogMessage 输出会显示在「运行监控」。
+              </NAlert>
+              <MacroStepsTab
+                v-else-if="mode === 'detail' && macroDetail"
+                :key="'steps-' + macroDetail.id"
+                :macro="macroDetail"
+                :locate-path="locateNodePath"
+                :locate-nonce="locateNonce"
+                @update:dirty="(v: boolean) => (draftDirty = v)"
+                @applied="onMacroUpdated"
+              />
+              <NEmpty
+                v-else
+                description="当前处于导入模式，请先在左侧选择一个已导入的宏"
+                style="padding: 32px 0"
+              />
+            </NTabPane>
 
-        <NTabs v-else v-model:value="activeTab" type="line" animated>
-          <NTabPane name="source" tab="Tab A · 源码与导入" display-directive="show:lazy">
-            <MacroSourceTab
-              :key="sourcePanelKey"
-              :macro="mode === 'detail' ? macroDetail : null"
-              :initial-source="sourcePresetText"
-              :initial-adapter-mode="sourcePresetAdapter"
-              :has-draft-changes="draftDirty"
-              :adapters="engineStore.adapters"
-              @imported="engineStore.refreshMacros()"
-              @recompiled="onMacroUpdated"
-              @select-macro="(id) => selectMacroById(id, 'steps')"
-            />
-          </NTabPane>
+            <NTabPane name="xmbc" tab="XMBC 预览" display-directive="show:lazy">
+              <NAlert
+                v-if="isRuntimeMacro"
+                type="info"
+                title="沙箱运行时脚本不支持 XMBC 导出"
+                :bordered="false"
+              >
+                该宏按事件动态执行（含状态机/动态循环等），不是固定线性指令，无法无损导出为 XMBC 文本。
+              </NAlert>
+              <MacroXmbcTab
+                v-else-if="mode === 'detail' && macroDetail"
+                :key="'xmbc-' + macroDetail.id"
+                :macro="macroDetail"
+                :has-draft-changes="draftDirty"
+                @recompiled="onMacroUpdated"
+                @locate-node="onLocateNode"
+              />
+              <NEmpty v-else description="请先在左侧选择一个已导入的宏" style="padding: 32px 0" />
+            </NTabPane>
 
-          <NTabPane name="steps" tab="Tab B · 步骤编辑" display-directive="show:lazy">
-            <NAlert
-              v-if="isRuntimeMacro"
-              type="info"
-              title="沙箱运行时脚本不支持静态步骤编辑"
-              :bordered="false"
-            >
-              该宏为 G HUB Lua 运行时脚本（Lua 5.1 隔离沙箱），按 OnEvent 事件动态执行，不转换为静态 IR。
-              请在「方案配置」中绑定触发键（如 X1/X2）后真机触发验证；脚本 OutputLogMessage 输出会显示在「运行监控」。
-            </NAlert>
-            <MacroStepsTab
-              v-else-if="mode === 'detail' && macroDetail"
-              :key="'steps-' + macroDetail.id"
-              :macro="macroDetail"
-              :locate-path="locateNodePath"
-              :locate-nonce="locateNonce"
-              @update:dirty="(v: boolean) => (draftDirty = v)"
-              @applied="onMacroUpdated"
-            />
-            <NEmpty v-else description="当前处于源码导入模式，请先选择一个已导入的宏或在 Tab A 导入候选" style="padding: 32px 0">
-              <template #extra>
-                <NButton size="small" secondary @click="activeTab = 'source'">前往 Tab A 导入宏</NButton>
-              </template>
-            </NEmpty>
-          </NTabPane>
-
-          <NTabPane name="xmbc" tab="Tab C · XMBC 预览与导出" display-directive="show:lazy">
-            <NAlert
-              v-if="isRuntimeMacro"
-              type="info"
-              title="沙箱运行时脚本不支持 XMBC 导出"
-              :bordered="false"
-            >
-              该宏按事件动态执行（含状态机/动态循环等），不是固定线性指令，无法无损导出为 XMBC 文本；
-              尝试导出会返回明确的不可用说明。
-            </NAlert>
-            <MacroXmbcTab
-              v-else-if="mode === 'detail' && macroDetail"
-              :key="'xmbc-' + macroDetail.id"
-              :macro="macroDetail"
-              :has-draft-changes="draftDirty"
-              @recompiled="onMacroUpdated"
-              @locate-node="onLocateNode"
-            />
-            <NEmpty v-else description="请先选择一个已导入的宏以查看 XMBC 导出预览" style="padding: 32px 0" />
-          </NTabPane>
-
-          <NTabPane name="test" tab="Tab D · 测试与运行记录" display-directive="show:lazy">
-            <NAlert
-              v-if="isRuntimeMacro"
-              type="info"
-              title="运行时脚本请通过绑定触发键在目标窗口真机验证"
-              :bordered="false"
-            >
-              沙箱运行时脚本依赖真实物理按键状态与 OnEvent 事件流，无法静态 DryRun 推演，也不支持真实测试倒计时；
-              请在「方案配置」绑定 X1/X2 等触发键后，开启总开关在目标窗口直接触发验证。
-            </NAlert>
-            <MacroTestTab
-              v-else-if="mode === 'detail' && macroDetail"
-              :key="'test-' + macroDetail.id"
-              :macro="macroDetail"
-            />
-            <NEmpty v-else description="请先选择一个已导入的宏以执行 Dry Run 或真实测试" style="padding: 32px 0" />
-          </NTabPane>
-        </NTabs>
-      </div>
+            <NTabPane name="test" tab="测试与记录" display-directive="show:lazy">
+              <NAlert
+                v-if="isRuntimeMacro"
+                type="info"
+                title="运行时脚本请通过绑定触发键在目标窗口真机验证"
+                :bordered="false"
+              >
+                沙箱运行时脚本依赖真实物理按键状态与 OnEvent 事件流，无法静态 DryRun 推演；
+                请在「方案配置」绑定 X1/X2 等触发键后，开启总开关在目标窗口直接触发验证。
+              </NAlert>
+              <MacroTestTab
+                v-else-if="mode === 'detail' && macroDetail"
+                :key="'test-' + macroDetail.id"
+                :macro="macroDetail"
+              />
+              <NEmpty v-else description="请先在左侧选择一个已导入的宏" style="padding: 32px 0" />
+            </NTabPane>
+          </NTabs>
+        </div>
+      </section>
     </div>
 
     <ImportBundleModal

@@ -418,7 +418,7 @@ async function saveBinding() {
               padding: 9px 12px;
               margin-bottom: 8px;
             "
-            :style="form.mode === m ? { borderColor: '#2563eb', background: '#eff6ff' } : {}"
+            :style="form.mode === m ? { borderColor: '#0f766e', background: '#e7f4f1' } : {}"
           >
             <NRadio :value="m">
               <div>

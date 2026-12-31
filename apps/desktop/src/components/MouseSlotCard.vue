@@ -97,11 +97,9 @@ const primaryMacroId = computed(() => {
     </template>
 
     <template v-else>
-      <div class="muted" style="padding: 8px 0">
-        当前槽位未分配宏。绑定后按下物理按键即可触发宏。
-      </div>
+      <div class="muted" style="padding: 2px 0 6px">按下此键不会触发任何宏。</div>
       <div>
-        <NButton size="small" secondary @click="emit('configure')">+ 配置此按键</NButton>
+        <NButton size="small" secondary type="primary" @click="emit('configure')">＋ 绑定宏</NButton>
       </div>
     </template>
   </div>

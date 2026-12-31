@@ -9,6 +9,7 @@ import {
   complianceModalVisible,
 } from "../utils/compliance";
 import TopStatusBar from "./TopStatusBar.vue";
+import UiIcon from "./UiIcon.vue";
 
 const engineStore = useEngineStore();
 const message = useMessage();
@@ -16,11 +17,19 @@ const message = useMessage();
 const dontShowAgain = ref(true);
 const recovering = ref(false);
 
-const navItems = [
-  { to: "/profiles", label: "方案配置", icon: "▦" },
-  { to: "/macros", label: "宏库", icon: "❖" },
-  { to: "/monitor", label: "运行监控", icon: "◉" },
-  { to: "/settings", label: "设置与自检", icon: "⚙" },
+const navGroups = [
+  {
+    label: "工作台",
+    items: [
+      { to: "/profiles", label: "方案配置", icon: "profiles" },
+      { to: "/macros", label: "宏库", icon: "macros" },
+      { to: "/monitor", label: "运行监控", icon: "monitor" },
+    ],
+  },
+  {
+    label: "系统",
+    items: [{ to: "/settings", label: "设置与自检", icon: "settings" }],
+  },
 ];
 
 const isEmergency = computed(
@@ -32,6 +41,19 @@ const isEmergency = computed(
 const isRateLimited = computed(
   () => engineStore.engineStatus?.runState === "rateLimited",
 );
+
+const masterOn = computed(
+  () =>
+    engineStore.engineStatus?.masterEnabled ??
+    engineStore.profilesMasterEnabled ??
+    false,
+);
+
+const engineStateLabel = computed(() => {
+  if (isEmergency.value) return "已触发紧急停止";
+  if (isRateLimited.value) return "保护停机中";
+  return masterOn.value ? "宏已启用" : "宏已暂停";
+});
 
 onMounted(() => {
   void engineStore.init();
@@ -64,24 +86,54 @@ async function recoverMaster() {
   <div class="app-shell">
     <aside class="app-sidebar">
       <div class="sidebar-brand">
-        <div class="sidebar-title">MacroBridge</div>
-        <div class="sidebar-subtitle">跨品牌鼠标宏兼容与执行</div>
+        <div class="brand-mark">
+          <svg
+            viewBox="0 0 24 24"
+            width="19"
+            height="19"
+            fill="none"
+            stroke="currentColor"
+            stroke-width="2"
+            stroke-linecap="round"
+            stroke-linejoin="round"
+            aria-hidden="true"
+          >
+            <rect x="7" y="3" width="10" height="18" rx="5" />
+            <path d="M12 3v7" />
+          </svg>
+        </div>
+        <div>
+          <div class="sidebar-title">MacroBridge</div>
+          <div class="sidebar-subtitle">鼠标宏工作台</div>
+        </div>
       </div>
       <nav class="sidebar-nav">
-        <RouterLink
-          v-for="item in navItems"
-          :key="item.to"
-          :to="item.to"
-          class="nav-item"
-        >
-          <span class="nav-icon">{{ item.icon }}</span>
-          <span>{{ item.label }}</span>
-        </RouterLink>
+        <div v-for="group in navGroups" :key="group.label" class="nav-group">
+          <div class="nav-group-label">{{ group.label }}</div>
+          <RouterLink
+            v-for="item in group.items"
+            :key="item.to"
+            :to="item.to"
+            class="nav-item"
+            :title="item.label"
+          >
+            <span class="nav-icon"><UiIcon :name="item.icon" :size="17" /></span>
+            <span class="nav-label">{{ item.label }}</span>
+          </RouterLink>
+        </div>
       </nav>
       <div class="sidebar-footer">
-        <div>v0.1.0 · MVP</div>
-        <div>本地运行 · 无遥测上报</div>
-        <div>宏导入不自动运行</div>
+        <div class="sidebar-status">
+          <span
+            class="status-dot"
+            :class="{
+              'is-on': masterOn && !isEmergency && !isRateLimited,
+              'is-danger': isEmergency || isRateLimited,
+            }"
+          />
+          <span>{{ engineStateLabel }}</span>
+        </div>
+        <div>v0.1.0 · 本地运行 · 无遥测</div>
       </div>
     </aside>
 
@@ -133,27 +185,28 @@ async function recoverMaster() {
     <NModal
       :show="complianceModalVisible"
       preset="card"
-      title="欢迎使用 MacroBridge — 合规与安全使用提示"
+      title="欢迎使用 MacroBridge · 合规与安全使用提示"
       style="width: 580px; max-width: 92vw"
       :mask-closable="false"
       :closable="false"
     >
-      <div class="stack" style="gap: 12px">
-        <NAlert type="info" :bordered="false">
-          本软件完全在本地运行，监听键鼠仅用于在您按下触发键时执行宏，不上传任何数据，无云同步、无账号、无遥测。
-        </NAlert>
-        <div style="line-height: 1.75; font-size: 13px">
-          <p style="margin: 0 0 8px">
+      <div class="stack" style="gap: 14px">
+        <div class="note-strip">
+          <UiIcon name="info" :size="15" />
+          <span>本软件完全在本地运行，监听键鼠仅用于在您按下触发键时执行宏，不上传任何数据，无云同步、无账号、无遥测。</span>
+        </div>
+        <div style="line-height: 1.75; font-size: 13px; color: var(--ink-700)">
+          <p style="margin: 0 0 10px">
             <strong>1. 在线游戏与封号风险：</strong>在在线游戏（尤其是 VALORANT、CS2、三角洲等带反作弊的竞技游戏）中使用宏可能违反游戏服务条款并导致封号，后果由使用者自负。本软件面向办公效率与允许宏的单机环境，<strong>不提供任何绕过反作弊的功能</strong>。
           </p>
-          <p style="margin: 0 0 8px">
+          <p style="margin: 0 0 10px">
             <strong>2. MVP 安全边界：</strong>不写入鼠标板载固件、不安装内核过滤驱动、不注入游戏进程或读写游戏内存、不做找图找色、不执行任意 Lua 代码或外部程序。所有宏导入后均需手动绑定且不会自动运行。
           </p>
           <p style="margin: 0">
             <strong>3. 紧急停止：</strong>默认急停热键为 <span class="kbd-badge">Ctrl + Alt + Shift + F12</span>，也可随时点击顶部红色「紧急停止」按钮，立即停止全部宏并释放所有持有的按键。
           </p>
         </div>
-        <div class="row-between" style="margin-top: 4px">
+        <div class="row-between" style="margin-top: 2px">
           <NCheckbox v-model:checked="dontShowAgain">不再显示（记录于本地浏览器存储）</NCheckbox>
           <NButton type="primary" @click="confirmCompliance">我已了解</NButton>
         </div>

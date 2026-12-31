@@ -41,7 +41,7 @@ function onLocClick(d: Diagnostic) {
           v-if="locText(d)"
           class="small-text"
           :style="{
-            color: '#2563eb',
+            color: '#0f766e',
             cursor: d.nodePath != null ? 'pointer' : 'default',
             textDecoration: d.nodePath != null ? 'underline' : 'none',
           }"
@@ -52,7 +52,7 @@ function onLocClick(d: Diagnostic) {
       </div>
       <div style="margin-top: 4px; line-height: 1.55">{{ d.message }}</div>
       <pre v-if="!compact && d.sourceExcerpt" class="excerpt-pre">{{ d.sourceExcerpt }}</pre>
-      <div v-if="d.suggestion" class="small-text" style="margin-top: 4px; color: #1d4ed8">
+      <div v-if="d.suggestion" class="small-text" style="margin-top: 4px; color: #0b5f58">
         建议：{{ d.suggestion }}
       </div>
       <div v-if="d.suggestedFix" class="small-text muted" style="margin-top: 2px">
