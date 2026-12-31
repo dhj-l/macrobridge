@@ -62,6 +62,28 @@ pub(crate) fn virtual_screen_metrics() -> (i32, i32, i32, i32) {
     }
 }
 
+/// 当前进程内存快照（WorkingSetSize, PagefileUsage）。仅用于性能基准/诊断，失败返回 None。
+pub(crate) fn current_process_memory() -> Option<(u64, u64)> {
+    use windows::Win32::System::ProcessStatus::{GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS};
+
+    let mut counters = PROCESS_MEMORY_COUNTERS {
+        cb: std::mem::size_of::<PROCESS_MEMORY_COUNTERS>() as u32,
+        ..Default::default()
+    };
+    // SAFETY: GetCurrentProcess 返回当前进程伪句柄（无需关闭）；counters 指向栈上有效结构体，
+    // 且 cb 已按结构体大小初始化，GetProcessMemoryInfo 成功时填充该结构体。
+    let ok =
+        unsafe { GetProcessMemoryInfo(GetCurrentProcess(), &mut counters, counters.cb).is_ok() };
+    if ok {
+        Some((
+            counters.WorkingSetSize as u64,
+            counters.PagefileUsage as u64,
+        ))
+    } else {
+        None
+    }
+}
+
 pub(crate) fn is_process_elevated() -> bool {
     // SAFETY: GetCurrentProcess 返回当前进程的伪句柄常量，调用本身无副作用且无需关闭。
     let process = unsafe { GetCurrentProcess() };

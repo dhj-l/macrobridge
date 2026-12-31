@@ -798,7 +798,9 @@ const hotkeyBasicFields = [
               <span class="setting-label">登录 Windows 时自动启动（launchAtStartup）</span>
               <NSwitch v-model:value="settingsDraft.launchAtStartup" />
             </div>
-            <span class="setting-desc">默认关闭。修改后需点击「保存全部设置」生效。</span>
+            <span class="setting-desc">
+              默认关闭。开启后把带双引号的当前程序全路径写入当前用户启动项（HKCU\Software\Microsoft\Windows\CurrentVersion\Run，值名 MacroBridge，不带参数），登录 Windows 时自动启动；关闭则移除该启动项。修改后需点击「保存全部设置」生效；建议安装在稳定路径（如 Program Files），避免移动程序后启动项失效。
+            </span>
           </div>
           <div class="setting-item">
             <div class="row-between">

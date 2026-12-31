@@ -48,10 +48,14 @@ windows = { version = "0.101.0", features = [
     "Win32_UI_HiDpi",
     "Win32_Media",
     "Win32_System_SystemServices",
+    "Win32_System_Registry",
+    "Win32_System_ProcessStatus",
 ] }
 uuid = { version = "1.30.0", features = ["v4", "v7", "serde"] }
 tempfile = "3.27.0"
 proptest = "1.12.0"
+# 阶段 5 新增：性能基准（仅 dev-dependency / bench 使用，不影响普通 cargo test 与发布产物）。
+criterion = { version = "0.5", default-features = false, features = ["cargo_bench_support"] }
 tracing = "0.1.45"
 tracing-appender = "0.2.6"
 tauri = { version = "2.13.1", features = ["tray-icon", "image-png", "image-ico"] }

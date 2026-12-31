@@ -1,4 +1,4 @@
-//! 阶段 4 按住临时层（Fn 层）集成测试：层 CRUD / 层内绑定作用域 / 路由热更新 / 引擎真实事件流。
+﻿//! 阶段 4 按住临时层（Fn 层）集成测试：层 CRUD / 层内绑定作用域 / 路由热更新 / 引擎真实事件流。
 //!
 //! 全部使用 `MockInputSink` 与 `enable_os_hooks=false`，绝不触碰真实 OS 键鼠。
 
@@ -42,6 +42,7 @@ fn new_harness() -> Harness {
         runtime_test_options: None,
         foreground_provider: None,
         auto_switch_lock_override: None,
+        startup_item_writer: None,
     })
     .expect("start app-service");
     Harness { service, sink, dir }

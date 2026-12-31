@@ -15,3 +15,8 @@ core-types = { path = "../core-types" }
 # 阶段 1 Agent C 需要 proptest / serde_json 时仅加入 [dev-dependencies] 并使用 .workspace = true。
 [dev-dependencies]
 serde_json.workspace = true
+criterion.workspace = true
+
+[[bench]]
+name = "interpreter"
+harness = false

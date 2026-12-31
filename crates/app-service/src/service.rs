@@ -42,6 +42,7 @@ use win_platform::channels::{create_hook_event_queues, CONTROL_CHANNEL_CAPACITY}
 use win_platform::hook::{deliver_hook_event, HookHandle, HookSenderSet, IdentForegroundGate};
 use win_platform::hotkey::{find_hotkey_conflicts, GlobalHotkeyManager, HotkeyAction};
 use win_platform::send_input_backend::{release_stuck_common_inputs, WinSendInputBackend};
+use win_platform::startup::{StartupItemWriter, WinStartupItemWriter};
 use win_platform::timer::HighResWaitTimer;
 
 use crate::adapter_registry::AdapterRegistry;
@@ -84,6 +85,8 @@ pub struct AppServiceOptions {
     pub foreground_provider: Option<Arc<dyn ForegroundProvider>>,
     /// 阶段 1：测试用覆盖手动锁定持续时长（生产为 `None` 使用 `manualLockMinutes`）。
     pub auto_switch_lock_override: Option<Duration>,
+    /// 阶段 5：开机启动项写入器（生产为 `WinStartupItemWriter`；测试注入 Mock 或 `None` 绝不触碰真实注册表）。
+    pub startup_item_writer: Option<Arc<dyn StartupItemWriter>>,
 }
 
 impl AppServiceOptions {
@@ -106,6 +109,7 @@ impl AppServiceOptions {
             runtime_test_options: None,
             foreground_provider: None,
             auto_switch_lock_override: None,
+            startup_item_writer: Some(Arc::new(WinStartupItemWriter)),
         }
     }
 }
@@ -151,6 +155,8 @@ pub struct AppService {
     auto_switch_lock_override: Option<Duration>,
     recorder: Arc<Mutex<Recorder>>,
     recorder_barrier_tx: Sender<Sender<()>>,
+    /// 阶段 5：开机启动项写入器（`None` 仅用于测试，表示不触碰真实注册表）。
+    startup_writer: Option<Arc<dyn StartupItemWriter>>,
 }
 
 fn lock_or_poison<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
@@ -826,10 +832,12 @@ impl AppService {
             auto_switch_lock_override: options.auto_switch_lock_override,
             recorder,
             recorder_barrier_tx,
+            startup_writer: options.startup_item_writer,
         });
 
         let _ = ready_rx.recv_timeout(Duration::from_secs(5));
         service.runtime_manager.sync_active_profile();
+        service.reconcile_startup_item_on_start();
         {
             let weak = Arc::downgrade(&service);
             if let Ok(handle) = std::thread::Builder::new()
@@ -852,6 +860,54 @@ impl AppService {
 
     pub fn data_dir(&self) -> &Path {
         &self.data_dir
+    }
+
+    /// 按 `launch_at_startup` 同步系统启动项：true 写入带引号当前 exe 路径，false 移除该值。
+    /// 测试注入 `None` 时为空操作；失败返回写入器/路径获取错误（调用方负责回滚或记录 Warning）。
+    fn apply_startup_item(
+        writer: Option<&dyn StartupItemWriter>,
+        enabled: bool,
+    ) -> Result<(), ApiError> {
+        let Some(writer) = writer else {
+            return Ok(());
+        };
+        if enabled {
+            let command = win_platform::startup::current_exe_command()?;
+            writer.enable(&command)
+        } else {
+            writer.disable()
+        }
+    }
+
+    /// 应用启动时 best-effort 对齐开机启动项：只读模式跳过；失败仅写 Warning，不阻塞启动。
+    fn reconcile_startup_item_on_start(&self) {
+        let Some(writer) = self.startup_writer.as_deref() else {
+            return;
+        };
+        let (desired, read_only) = {
+            let st = lock_or_poison(&self.shared_config);
+            (st.config.settings.launch_at_startup, st.read_only)
+        };
+        if read_only {
+            self.log_hub.warn(
+                Some(codes::CONFIG_READ_ONLY),
+                "配置处于只读模式，跳过开机启动项对齐",
+            );
+            return;
+        }
+        match Self::apply_startup_item(Some(writer), desired) {
+            Ok(()) => {
+                if desired {
+                    self.log_hub.info(
+                        "已按当前设置对齐开机启动项（HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Run\\MacroBridge）",
+                    );
+                }
+            }
+            Err(e) => self.log_hub.warn(
+                Some(&e.code),
+                format!("开机启动项对齐失败（不影响本次启动）：{}", e.message),
+            ),
+        }
     }
 
     pub fn is_read_only(&self) -> bool {
@@ -2064,6 +2120,10 @@ impl AppService {
         source: ProfileSwitchSource,
     ) -> Result<EngineStatusDto, ApiError> {
         let _op = lock_or_poison(&self.op_lock);
+        // 手动切换期间持有自动切换评估锁：防止评估线程在「引擎已切到新方案但手动锁定尚未写入」
+        // 的窗口内按旧前台进程反向切回（与 auto_switch_evaluate_once 串行化）。
+        let _manual_eval_guard = (source != ProfileSwitchSource::Auto)
+            .then(|| lock_or_poison(&self.auto_switch.eval_lock));
         let routing = {
             let st = lock_or_poison(&self.shared_config);
             let profile = st.profile_by_id(id).ok_or_else(|| {
@@ -2388,25 +2448,41 @@ impl AppService {
             return Err(ApiError::from_diagnostics(diags));
         }
 
+        // 阶段 5：开机自启仅在 launchAtStartup 变化时同步写入/移除 HKCU Run 启动项；
+        // 失败立即返回明确错误，内存配置与磁盘配置保持旧值（draft 未提交）。
+        let old_launch = draft.settings.launch_at_startup;
+        let startup_changed = old_launch != patch.launch_at_startup;
+        if startup_changed {
+            Self::apply_startup_item(self.startup_writer.as_deref(), patch.launch_at_startup)?;
+        }
+
         // 先更新 OS 全局热键（内部失败会尽力恢复旧热键），成功后再原子落盘配置。
         // 热键未变化时跳过 OS 重注册：避免启动时已跳过的冲突热键导致普通设置保存失败。
-        let current_hotkeys = draft.settings.hotkeys.clone();
-        update_os_hotkeys_if_changed(&current_hotkeys, &patch.hotkeys, |hk| {
-            let mgr = lock_or_poison(&self.hotkey_mgr);
-            match mgr.as_ref() {
-                Some(m) => m.update_hotkeys(hk),
-                None => Ok(()),
-            }
-        })?;
+        let commit_result: Result<(), ApiError> = (|| {
+            let current_hotkeys = draft.settings.hotkeys.clone();
+            update_os_hotkeys_if_changed(&current_hotkeys, &patch.hotkeys, |hk| {
+                let mgr = lock_or_poison(&self.hotkey_mgr);
+                match mgr.as_ref() {
+                    Some(m) => m.update_hotkeys(hk),
+                    None => Ok(()),
+                }
+            })?;
 
-        draft.settings = patch.clone();
-        let errs = filter_error_diags(draft.validate(true));
-        if !errs.is_empty() {
-            return Err(ApiError::from_diagnostics(errs));
-        }
-        {
+            draft.settings = patch.clone();
+            let errs = filter_error_diags(draft.validate(true));
+            if !errs.is_empty() {
+                return Err(ApiError::from_diagnostics(errs));
+            }
             let _pg = lock_or_poison(&self.persist_lock);
             profile_store::save_to_dir(&self.data_dir, &draft)?;
+            Ok(())
+        })();
+        if let Err(e) = commit_result {
+            // 后续步骤失败时尽力把已改动的系统启动项恢复为旧值。
+            if startup_changed {
+                let _ = Self::apply_startup_item(self.startup_writer.as_deref(), old_launch);
+            }
+            return Err(e);
         }
         {
             let mut st = lock_or_poison(&self.shared_config);

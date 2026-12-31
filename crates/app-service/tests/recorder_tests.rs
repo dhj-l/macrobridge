@@ -1,4 +1,4 @@
-//! 阶段 3 V1.1-4：按键录制器集成测试（MockClock + inject_physical_event，绝不触碰真实 OS 键鼠）。
+﻿//! 阶段 3 V1.1-4：按键录制器集成测试（MockClock + inject_physical_event，绝不触碰真实 OS 键鼠）。
 
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -40,6 +40,7 @@ fn start_harness(base_ms: u64) -> Harness {
         runtime_test_options: None,
         foreground_provider: None,
         auto_switch_lock_override: None,
+        startup_item_writer: None,
     })
     .expect("start app-service");
     Harness {

@@ -631,6 +631,14 @@ const unlisten = await listenEvent(EVENT_NAMES.profileChanged, (p) => {
 - **运行时路由与引擎**：`RuntimeRoutingTable` 新增 `layers: Vec<RuntimeLayerRoute>`（`layerId`/`layerName`/`holdButton`/`mouseRoutes`/`keyboardRoutes`），`RuntimeRoute` 新增 `layerId`；`from_profile(_with_runtime)` 构建基础路由与各层 overlay 路由。钩子同步路径 `SuppressionState` 跟踪当前按住的层触发键（同一时间仅一层，已有层按住时再按另一层触发键被忽略但仍吞掉并成对清理）；层触发键在 `triggersEnabled` 时**始终吞掉**并成对闭合掩码；普通触发器命中当前层绑定按层绑定 `blockOriginal` 决定，未覆盖时回退基础绑定；`clear_all_suppression` 同时清空层状态。引擎按事件流维护 `active_layer`（绑定 `profile_generation`），层内任务记录 `layerId`（`RunningTaskDto.layerId`）；`EngineStatusDto` 新增可选 `activeLayerId`/`activeLayerName`（`EngineRuntimeStats` 同名字段）。`OnPress`/`HoldRepeat`/`Toggle`/`PressReleasePair` 在层内沿用基础语义并按 `(layerId, trigger)` 隔离任务；**松开层触发键**时清空层状态、取消该层发起的 `HoldRepeat`/`Toggle` 任务（`CancelledByRelease`）并释放账本，基础层已运行任务不受影响，随后把其它仍按住的物理键加入释放屏障直到其物理松开才允许重新触发；切方案、急停、总开关关闭、路由热更新（层增删/改绑）均清空层状态并安全释放；`AppService` 在层 CRUD/层内绑定变更后热更新路由、清空钩子吞键状态并同步沙箱运行时；沙箱运行时宏绑定同样支持放在层内。
 - **前端**：方案配置页新增「按住临时层（Fn 层）」区域（层列表/新建/编辑/删除、层触发键仅中键/X1/X2、每层层内绑定列表复用 `BindingEditorModal` 支持 layer 作用域、`utils/layers.ts` 纯校验与冲突列表）；顶栏与方案页显示当前生效层徽章；Mock 实现全部层命令与作用域校验；`tests/layers.test.mjs` 覆盖工具函数与 Mock 流程。
 
+#### 阶段 5 增补：开机自启接线与性能基准（MVP 收尾）
+
+- **契约与命令数量不变（56 个命令）**：`update_settings` 语义增强——当 `launchAtStartup` 相对当前配置发生变化时，先同步系统启动项（true：写 `HKCU\Software\Microsoft\Windows\CurrentVersion\Run` 值名 `MacroBridge`，数据为带双引号的当前可执行文件全路径 `"<exe>"`、不带参数；false：删除该值），再更新热键/落盘配置；同步失败立即返回 `CONFIG_IO_FAILED` 且内存与磁盘设置保持旧值（`draft` 未提交，已改动的热键/启动项尽力回滚）。`launchAtStartup` 未变化时不重复写注册表；只读配置模式在入口处返回 `CONFIG_READ_ONLY`，不触碰系统启动项。
+- **启动对齐**：`AppService::start` 在服务就绪后按当前 `launchAtStartup` 做一次 best-effort 对齐（true 写入/更新、false 移除）；只读模式跳过并记 `CONFIG_READ_ONLY` Warning；对齐失败仅写 Warning 日志，不阻塞启动。
+- **win-platform 新模块 `startup`**：`RUN_KEY_PATH`/`RUN_VALUE_NAME` 常量、纯函数 `format_run_command`（校验绝对路径、拒绝空/双引号/NUL/相对路径，返回 `"<exe>"`）、`validate_run_command`、`current_exe_command`、`StartupItemWriter` trait（`enable`/`disable`）与生产实现 `WinStartupItemWriter`；注册表读写封装在 `win32/registry.rs`（`#![allow(unsafe_code)]` + 每处 `// SAFETY:` 中文说明，失败返回错误码不 panic）；真实注册表往返测试标 `#[ignore]`，自动测试通过 trait Mock 验证且绝不触碰真实注册表。
+- **前端**：设置页 `launchAtStartup` 文案改为真实行为说明（HKCU Run 值名 `MacroBridge`、带引号当前 exe 全路径、不带参数、关闭移除、建议安装稳定路径如 Program Files）。
+- **性能基准**：新增 Criterion 基准 `source-xmbc/benches/parse_100kb.rs`、`source-ghub-lua/benches/parse_100kb.rs`、`engine/benches/interpreter.rs`、`profile-store/benches/config_io.rs`，以及独立端到端探针 `app-service/examples/mvp_perf_probe.rs`（QpcClock 统计 P50/P95/P99）；实测结果与未覆盖项见 `docs/benchmarks-mvp.md`。基准仅作为 dev-dependency/bench/example，不进入普通 `cargo test` 与发布产物。
+
 ---
 
 ## 8. 错误码总表
@@ -704,8 +712,8 @@ const unlisten = await listenEvent(EVENT_NAMES.profileChanged, (p) => {
 - 基础：`serde 1.0.230`（features `derive`，`core-types` 另加 `rc`）、`serde_json 1.0.157`、`schemars 1.2.3`（`default-features=false, features=["derive","std"]`）、`sha2 0.11.3`、`encoding_rs 0.8.44`。
 - 解析：`full_moon 3.2.0`（`default-features = false`，**不加** `lua52`/`luau`）。
 - 运行时（阶段 0 新增，ADR 0009）：`mlua 0.11.6`（`default-features = false, features = ["lua51", "vendored"]`，Lua 5.1 语义，仅 `ghub-lua-runtime` 与 `app-service` 使用）。
-- 平台/并发：`windows 0.101.0`、`arc-swap 1.9.5`、`crossbeam-channel 0.5.17`（注意 crate 导入名为 `arc_swap`）。
-- 存储/测试：`uuid 1.30.0`（`v4`, `v7`, `serde`）、`tempfile 3.27.0`（dev）、`proptest 1.12.0`（dev；如 Agent C 需要跑场景 JSON 解析也可加 `serde_json` dev-dep）。
+- 平台/并发：`windows 0.101.0`（阶段 5 增补 features `Win32_System_Registry`、`Win32_System_ProcessStatus`）、`arc-swap 1.9.5`、`crossbeam-channel 0.5.17`（注意 crate 导入名为 `arc_swap`）。
+- 存储/测试：`uuid 1.30.0`（`v4`, `v7`, `serde`）、`tempfile 3.27.0`（dev）、`proptest 1.12.0`（dev；如 Agent C 需要跑场景 JSON 解析也可加 `serde_json` dev-dep）、`criterion 0.5.1`（阶段 5 dev/bench，`default-features=false, features=["cargo_bench_support"]`）。
 - 日志/桌面壳（阶段 2 按需引入）：`tracing 0.1.45`、`tracing-appender 0.2.6`、`tauri 2.13.1`（features `tray-icon`, `image-png`, `image-ico`）、`tauri-build 2.8.1`、`tauri-plugin-dialog 2.9.0`。
 - 前端（`apps/desktop/package.json` 已精确锁版本）：`vue 3.5.48`、`pinia 3.0.4`、`vue-router 4.6.5`、`naive-ui 2.45.3`（**PRD 6.1 组件库已选定 Naive UI 并锁定版本，禁止再引入 Element Plus 或第二套组件库**）、`@tauri-apps/api 2.13.0`、`@tauri-apps/plugin-dialog 2.9.0`、`vite 7.3.8`、`@vitejs/plugin-vue 6.1.2`、`typescript 5.9.3`、`vue-tsc 3.4.5`、`@tauri-apps/cli 2.13.1`；根 devDependency `json-schema-to-typescript 17.0.2`。
 

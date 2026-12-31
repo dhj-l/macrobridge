@@ -107,6 +107,7 @@ fn start_harness(dir: tempfile::TempDir) -> Harness {
         runtime_test_options: None,
         foreground_provider: None,
         auto_switch_lock_override: None,
+        startup_item_writer: None,
     })
     .expect("start app-service with mock sink");
     Harness {
@@ -1771,6 +1772,7 @@ fn engine_status_snapshot_passes_through_ui_access_flag() {
         runtime_test_options: None,
         foreground_provider: None,
         auto_switch_lock_override: None,
+        startup_item_writer: None,
     })
     .unwrap();
     assert!(service.get_engine_status().unwrap().ui_access);
@@ -2115,6 +2117,7 @@ fn logs_never_contain_type_text_plaintext_and_batch_events_flow() {
         runtime_test_options: None,
         foreground_provider: None,
         auto_switch_lock_override: None,
+        startup_item_writer: None,
     })
     .unwrap();
     let secret = "机密密码敏感字符测试";

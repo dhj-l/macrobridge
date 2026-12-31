@@ -5,6 +5,7 @@ pub(crate) mod foreground;
 pub(crate) mod hooks;
 pub(crate) mod hotkey;
 pub(crate) mod msg;
+pub(crate) mod registry;
 pub(crate) mod send;
 pub(crate) mod sysinfo;
 pub(crate) mod timer;

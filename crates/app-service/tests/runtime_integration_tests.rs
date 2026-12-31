@@ -1,4 +1,4 @@
-//! 阶段 0 沙箱运行时集成测试：真实 G102_Standard_113.lua 导入 → 保存 → 绑定 X1/X2 → 虚拟时钟驱动
+﻿//! 阶段 0 沙箱运行时集成测试：真实 G102_Standard_113.lua 导入 → 保存 → 绑定 X1/X2 → 虚拟时钟驱动
 //! 执行 → 计数/时长/日志/无卡键；松开停止、急停、总开关关闭、切方案、脚本错误全部释放账本。
 //!
 //! 全部使用 `MockInputSink` 与 `enable_os_hooks=false`，绝不触碰真实 OS 键鼠。
@@ -66,6 +66,7 @@ fn start_harness_with(
         runtime_test_options: Some(runtime_test_options),
         foreground_provider: None,
         auto_switch_lock_override: None,
+        startup_item_writer: None,
     })
     .expect("start app-service");
     *service_slot.lock().unwrap() = Some(service.clone());

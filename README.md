@@ -2,18 +2,20 @@
 
 MacroBridge 是一款 Windows x64 本地桌面工具，用于把 **XMBC SimKeys 文本** 与 **罗技 G HUB Lua 文本** 中的安全静态子集统一编译为受限 IR（中间表示），再由软件内部状态机解释执行，从而实现跨品牌的鼠标宏复用。
 
-它**不执行任何外部代码、不创建 Lua 虚拟机、不提供驱动或反作弊绕过能力**；所有解析、校验与执行均在严格的静态白名单与安全边界内完成。
+它**不执行任何外部程序或驱动级代码、不提供反作弊绕过能力**：XMBC / G HUB Lua 默认只做静态解析并编译为受限 IR；仅对静态无法表达的 G HUB Lua 脚本提供内置隔离 Lua 5.1 沙箱运行时（禁用 io/os/package/debug/require/load 等能力，只开放白名单键鼠 API、内存与时长上限、可随时取消），所有解析、校验与执行均在严格的安全边界内完成。
 
 - 发布版本与安装包：[GitHub Releases](https://github.com/dhj-l/macrobridge/releases)
 - 许可证：[MIT](LICENSE)
 
 ## 主要功能
 
-- **多来源宏导入**：解析 XMBC SimKeys 与 G HUB Lua（安全静态子集），生成统一 IR；对不支持的语法明确报错，不静默忽略或伪造结果。
-- **宏库管理**：宏列表与详情、步骤预览、诊断信息、XMBC 导出与回编译、宏试运行。
-- **方案配置**：鼠标按键槽位与触发绑定（含单次、按住循环、按下/松开配对等模式），支持热键、按键识别模式（点击物理鼠标键直接录入，左键永不屏蔽，识别期间只投递自测事件、不触发宏）。
+- **多来源宏导入**：解析 XMBC SimKeys 与 G HUB Lua（安全静态子集），生成统一 IR；对静态无法表达的 G HUB Lua 脚本提供隔离 Lua 5.1 沙箱运行时模式（ADR 0009）；支持导入 XMBC 2.20.5 完整配置文件（`XMBCSettings.xml`）并按层拆分为方案；对不支持的语法明确报错，不静默忽略或伪造结果。
+- **宏库管理**：宏列表与详情、步骤预览、诊断信息、XMBC 导出与回编译、宏试运行、按键录制为宏（自动合并连击、忽略系统热键与注入事件）。
+- **方案配置**：鼠标按键槽位与触发绑定（含单次、按住循环、按下/松开配对、开关切换等模式），支持热键、按键识别模式（点击物理鼠标键直接录入，左键永不屏蔽，识别期间只投递自测事件、不触发宏）、按住临时层（Fn 层，层触发键仅鼠标中键/X1/X2，松开即恢复并安全取消层内循环任务）。
+- **按应用自动切换**：按前台进程名/通配规则自动切换方案（手动切换后默认锁定 30 分钟可解除，不抢焦点、不改变总开关/急停）。
 - **运行控制与监控**：总开关（默认 `Ctrl+Alt+M`）、急停（默认 `Ctrl+Alt+Shift+F12`）、实时任务状态、运行日志与自检。
 - **本地数据管理**：方案/宏配置原子写入、Schema 版本校验、配置包导入导出。
+- **开机自启（设置页 `launchAtStartup`）**：开启后把带双引号的当前可执行文件全路径（`"<exe>"`，不带参数）写入 `HKCU\Software\Microsoft\Windows\CurrentVersion\Run` 值名 `MacroBridge`，关闭时移除该值；保存失败会回滚并保持旧设置，只读配置模式禁止修改系统启动项，启动时按当前设置 best-effort 对齐（失败仅记 Warning 不阻塞启动）。建议安装在稳定路径（如 Program Files），避免移动程序后启动项失效。
 
 ## 技术架构
 
@@ -21,7 +23,8 @@ MacroBridge 是一款 Windows x64 本地桌面工具，用于把 **XMBC SimKeys 
 |---|---|
 | `crates/core-types` | 领域模型、受限 IR、键表与扫描码、错误码、IPC 契约与 Schema 定义 |
 | `crates/source-xmbc` | XMBC SimKeys 解析与导出（白名单标签，禁用危险标签如 `{RUN:...}`） |
-| `crates/source-ghub-lua` | G HUB Lua 静态子集解析（仅 AST 静态分析，不创建 Lua VM） |
+| `crates/source-ghub-lua` | G HUB Lua 静态子集解析（AST 静态分析）与运行时降级判定 |
+| `crates/ghub-lua-runtime` | G HUB Lua 隔离沙箱运行时（内置 Lua 5.1，白名单键鼠 API、禁用 io/os/package/load 等，带内存/时长上限与取消检查） |
 | `crates/engine` | 纯状态机执行引擎（不直接调用系统输入 API，不阻塞等待） |
 | `crates/win-platform` | Windows 低层钩子、`SendInput`、全局热键、高精度定时器等平台能力 |
 | `crates/profile-store` | 配置存储、原子写盘、导入预览与配置包合并 |

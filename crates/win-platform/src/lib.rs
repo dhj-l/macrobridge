@@ -21,6 +21,7 @@ pub mod permissions;
 pub mod routing;
 pub mod send_input_backend;
 pub mod single_instance;
+pub mod startup;
 pub mod suppression;
 pub mod timer;
 pub mod win32_info;
@@ -30,3 +31,21 @@ mod win_str;
 
 pub const EXTRA_INFO_MAGIC: u64 = core_types::SELF_INJECT_EXTRA_INFO_MAGIC;
 pub const WHEEL_DELTA: i32 = 120;
+
+/// 当前进程内存快照（供性能基准与诊断输出使用；采集失败返回 `None`）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ProcessMemorySnapshot {
+    pub working_set_bytes: u64,
+    /// 提交内存（PagefileUsage / PrivateUsage 口径）。
+    pub private_bytes: u64,
+}
+
+/// 读取当前进程工作集与提交内存。
+pub fn process_memory_snapshot() -> Option<ProcessMemorySnapshot> {
+    win32::sysinfo::current_process_memory().map(|(working_set_bytes, private_bytes)| {
+        ProcessMemorySnapshot {
+            working_set_bytes,
+            private_bytes,
+        }
+    })
+}

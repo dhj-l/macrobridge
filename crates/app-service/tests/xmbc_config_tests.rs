@@ -1,4 +1,4 @@
-//! 阶段 2 V1.1-1：真实 XMBCSettings.xml（2.20.5）导入预览与事务性提交集成测试。
+﻿//! 阶段 2 V1.1-1：真实 XMBCSettings.xml（2.20.5）导入预览与事务性提交集成测试。
 
 use std::sync::Arc;
 
@@ -35,6 +35,7 @@ fn start_harness() -> Harness {
         runtime_test_options: None,
         foreground_provider: None,
         auto_switch_lock_override: None,
+        startup_item_writer: None,
     })
     .expect("start app-service");
     Harness {

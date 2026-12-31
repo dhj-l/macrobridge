@@ -1,4 +1,4 @@
-//! 阶段 1 按应用自动切换方案集成测试：Mock 前台源 + MockInputSink，绝不真读桌面。
+﻿//! 阶段 1 按应用自动切换方案集成测试：Mock 前台源 + MockInputSink，绝不真读桌面。
 
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -73,6 +73,7 @@ fn start_harness(
         runtime_test_options: None,
         foreground_provider: Some(provider),
         auto_switch_lock_override: lock_override,
+        startup_item_writer: None,
     })
     .expect("start app-service");
     Harness {

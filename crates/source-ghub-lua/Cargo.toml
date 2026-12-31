@@ -17,3 +17,8 @@ full_moon.workspace = true
 serde_json.workspace = true
 proptest.workspace = true
 tempfile.workspace = true
+criterion.workspace = true
+
+[[bench]]
+name = "parse_100kb"
+harness = false
