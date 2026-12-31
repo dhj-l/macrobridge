@@ -549,7 +549,12 @@ fn xmbc_sample_fixture_sha256_is_recorded_and_matches() {
 fn write_temp_exe_local(dir: &std::path::Path, name: &str) -> String {
     let p = dir.join(name);
     std::fs::write(&p, b"MZ").expect("write temp exe");
-    p.to_string_lossy().replace('/', "\\")
+    // CI runner 的 %TEMP% 含 8.3 短路径（RUNNER~1），统一 canonicalize 为长路径以通过 canonical 一致性校验。
+    let canonical = std::fs::canonicalize(&p).expect("canonicalize temp exe");
+    let canonical_text = canonical.to_string_lossy().into_owned();
+    canonical_text
+        .trim_start_matches(r"\\?\")
+        .replace('/', "\\")
 }
 
 fn xmbc_xml_with_run(entries: &[(&str, &str)]) -> String {
