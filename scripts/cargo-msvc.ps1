@@ -1,4 +1,4 @@
-# 在 PowerShell 下加载 VS 2022 C++ Build Tools 环境后执行 cargo（透传全部原始参数到 cargo，不做参数名绑定）。
+﻿# 在 PowerShell 下加载 VS 2022 C++ Build Tools 环境后执行 cargo（透传全部原始参数到 cargo，不做参数名绑定）。
 # 用法：
 #   powershell -NoProfile -ExecutionPolicy Bypass -File scripts/cargo-msvc.ps1 test -p core-types
 param()
