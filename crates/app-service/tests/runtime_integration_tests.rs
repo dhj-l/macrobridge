@@ -956,14 +956,22 @@ end
     wait_until("runtime session registered", 2_000, || {
         h.service.runtime_active_session_count() == 1
     });
+    let cancel_log = "沙箱运行时脚本「顶层死循环脚本」在加载阶段被取消，会话已结束";
     // 顶层死循环已被 hook 看管：取消后必须立即结束会话并回收线程，绝不能挂住进程。
     std::thread::sleep(Duration::from_millis(80));
     let started = Instant::now();
     h.service.emergency_stop().unwrap();
-    wait_until("顶层死循环会话被取消并回收", 800, || {
-        h.service.runtime_active_session_count() == 0
-            && h.service.runtime_deactivating_session_count() == 0
-    });
+    // 急停会同步把会话移出 active map，但「加载阶段被取消」日志由脚本线程退出加载时写出；
+    // 因此必须等待线程真实结束（deactivating 计数归零由线程收尾移除）且取消日志已落定后再断言。
+    wait_until(
+        "顶层死循环会话被取消、线程退出且取消日志已落定",
+        800,
+        || {
+            h.service.runtime_active_session_count() == 0
+                && h.service.runtime_deactivating_session_count() == 0
+                && recent_log_text(&h.service).contains(cancel_log)
+        },
+    );
     assert!(
         started.elapsed() < Duration::from_millis(400),
         "顶层死循环取消耗时过长：{:?}",
@@ -972,10 +980,7 @@ end
     let logs = recent_log_text(&h.service);
     // 精确断言顶层加载被取消的专用日志，避免被任意 LUA_RUNTIME 日志误判通过；
     // 同时排除「加载失败/顶层超时」等其它路径日志。
-    assert!(
-        logs.contains("沙箱运行时脚本「顶层死循环脚本」在加载阶段被取消，会话已结束"),
-        "logs={logs}"
-    );
+    assert!(logs.contains(cancel_log), "logs={logs}");
     assert!(!logs.contains("LUA_RUNTIME_LOAD_FAILED"), "logs={logs}");
     assert!(!logs.contains("LUA_RUNTIME_TIME_LIMIT"), "logs={logs}");
     assert!(!logs.contains("顶层代码执行超过时长上限"), "logs={logs}");

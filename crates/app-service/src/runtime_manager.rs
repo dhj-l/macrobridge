@@ -248,16 +248,22 @@ impl RuntimeManager {
             let keys: Vec<String> = map.keys().cloned().collect();
             keys.into_iter().filter_map(|k| map.remove(&k)).collect()
         };
-        let deactivating: Vec<Arc<SessionEntry>> = {
+        // 与普通停用一致：被硬取消的会话立即进入 `deactivating` 追踪列表，直到脚本线程真正退出
+        // （`remove_session_entry`）才移除；这样 `deactivating_session_count()` 在急停返回后反映的是
+        // 尚未结束的脚本线程而不是提前清零，调用方/测试可据此等待线程真实结束。
+        let to_signal: Vec<Arc<SessionEntry>> = {
             let mut list = lock_or_recover(&self.deactivating);
-            std::mem::take(&mut *list)
+            for entry in &entries {
+                if !list.iter().any(|e| e.session_id == entry.session_id) {
+                    list.push(Arc::clone(entry));
+                }
+            }
+            list.clone()
         };
-        let mut count = 0;
-        for entry in entries.iter().chain(deactivating.iter()) {
+        for entry in &to_signal {
             self.signal_hard_stop(entry, reason);
-            count += 1;
         }
-        count
+        to_signal.len()
     }
 
     /// 停止指定会话 ID（供 `stop_task` 使用）。

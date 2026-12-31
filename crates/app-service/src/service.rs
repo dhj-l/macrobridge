@@ -1118,11 +1118,11 @@ impl AppService {
         if !errs.is_empty() {
             return Err(ApiError::from_diagnostics(errs));
         }
+        // 持 `persist_lock` 完成「写盘 + 发布到 shared_config」：防止后台 flush 在写盘后、更新内存前
+        // 取得锁并读到旧配置，把刚写入的新配置覆盖回旧值（统一锁顺序：persist_lock → shared_config）。
         {
             let _pg = lock_or_poison(&self.persist_lock);
             profile_store::save_to_dir(&self.data_dir, &draft)?;
-        }
-        {
             let mut st = lock_or_poison(&self.shared_config);
             st.config = draft.clone();
             st.rebuild_compiled(true)?;
@@ -1181,16 +1181,19 @@ impl AppService {
     }
 
     fn persist_runtime_flag_best_effort(&self, update: impl FnOnce(&mut AppConfig)) {
-        let mut snapshot = None;
-        {
+        // 统一锁顺序：先取 persist_lock，再在锁内修改 shared_config 并克隆最新快照写盘。
+        // 避免「先克隆旧快照、等锁期间后台 flush 已写入新配置、随后把旧快照写回」造成更新丢失。
+        let _pg = lock_or_poison(&self.persist_lock);
+        let snapshot = {
             let mut st = lock_or_poison(&self.shared_config);
             update(&mut st.config);
-            if !st.read_only {
-                snapshot = Some(st.config.clone());
+            if st.read_only {
+                None
+            } else {
+                Some(st.config.clone())
             }
-        }
+        };
         if let Some(cfg) = snapshot {
-            let _pg = lock_or_poison(&self.persist_lock);
             if let Err(e) = profile_store::save_to_dir(&self.data_dir, &cfg) {
                 self.log_hub.warn(
                     Some(&e.code),
@@ -2659,8 +2662,12 @@ impl AppService {
             if !errs.is_empty() {
                 return Err(ApiError::from_diagnostics(errs));
             }
+            // 持 persist_lock 同时完成写盘与内存发布，避免后台 flush 在两步之间读取旧配置覆盖新值。
             let _pg = lock_or_poison(&self.persist_lock);
             profile_store::save_to_dir(&self.data_dir, &draft)?;
+            let mut st = lock_or_poison(&self.shared_config);
+            st.config = draft.clone();
+            st.routing_epoch = st.routing_epoch.wrapping_add(1);
             Ok(())
         })();
         if let Err(e) = commit_result {
@@ -2669,11 +2676,6 @@ impl AppService {
                 let _ = Self::apply_startup_item(self.startup_writer.as_deref(), old_launch);
             }
             return Err(e);
-        }
-        {
-            let mut st = lock_or_poison(&self.shared_config);
-            st.config = draft;
-            st.routing_epoch = st.routing_epoch.wrapping_add(1);
         }
         send_ctrl_and_wait(
             &self.ctrl_tx,
@@ -3477,10 +3479,9 @@ impl AppService {
         let active_changed = next.active_profile_id != previous_active;
 
         {
+            // 写盘与内存发布同持 persist_lock，防止后台 flush 在中间窗口读到旧配置覆盖新值。
             let _pg = lock_or_poison(&self.persist_lock);
             profile_store::save_to_dir(&self.data_dir, &next)?;
-        }
-        {
             let mut st = lock_or_poison(&self.shared_config);
             st.config = next.clone();
             st.rebuild_compiled(true)?;
@@ -4812,5 +4813,126 @@ mod tests {
             &HookEvent::keyboard(0xA4, 0x38, false, false, false, false, 5),
         );
         assert_eq!(mods, (false, false, false, false));
+    }
+
+    fn start_test_service() -> (Arc<AppService>, tempfile::TempDir) {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let service = AppService::start(AppServiceOptions {
+            data_dir: dir.path().to_path_buf(),
+            input_sink: None,
+            enable_os_hooks: false,
+            enable_os_hotkeys: false,
+            enable_disk_logging: false,
+            clock: None,
+            event_sink: Arc::new(crate::state::NoopEventSink),
+            shell_hooks: Arc::new(crate::state::NoopShellHooks),
+            main_window_foreground_check: Arc::new(|| false),
+            ui_access_override: Some(false),
+            runtime_test_options: None,
+            foreground_provider: None,
+            auto_switch_lock_override: None,
+            startup_item_writer: None,
+        })
+        .expect("start test service");
+        (service, dir)
+    }
+
+    fn read_disk_config(dir: &Path) -> serde_json::Value {
+        let bytes = fs::read(dir.join("config.json")).expect("read config.json");
+        serde_json::from_slice(&bytes).expect("parse config.json")
+    }
+
+    #[test]
+    fn persist_runtime_flag_resamples_latest_config_inside_persist_lock() {
+        let (service, dir) = start_test_service();
+        let initial_click = {
+            let st = lock_or_poison(&service.shared_config);
+            st.config.settings.click_hold_ms
+        };
+        let target_click = if initial_click == 77 { 88 } else { 77 };
+
+        // 复现旧快照写入顺序：主线程先持有 persist_lock，模拟后台 flush 已准备写入新配置；
+        // 工作线程调用 persist_runtime_flag_best_effort。修复后该函数必须先等锁、再在锁内取最新快照，
+        // 因此主线程期间写入的 masterEnabled 不会被工作线程的旧快照覆盖。
+        let guard = lock_or_poison(&service.persist_lock);
+        let worker_service = Arc::clone(&service);
+        let handle = std::thread::spawn(move || {
+            worker_service
+                .persist_runtime_flag_best_effort(|c| c.settings.click_hold_ms = target_click);
+        });
+        // 给工作线程时间进入等待（旧实现会在此前先克隆旧快照并阻塞在锁上）。
+        std::thread::sleep(Duration::from_millis(60));
+
+        let latest = {
+            let mut st = lock_or_poison(&service.shared_config);
+            st.config.master_enabled = true;
+            st.config.clone()
+        };
+        profile_store::save_to_dir(dir.path(), &latest).expect("simulate background flush write");
+        drop(guard);
+        handle.join().expect("join worker");
+
+        let disk = read_disk_config(dir.path());
+        assert_eq!(
+            disk["masterEnabled"],
+            serde_json::json!(true),
+            "工作线程不得用旧快照覆盖后台写入的新配置: {disk}"
+        );
+        assert_eq!(
+            disk["settings"]["clickHoldMs"],
+            serde_json::json!(target_click),
+            "工作线程的运行时标志更新必须保留: {disk}"
+        );
+        service.shutdown();
+    }
+
+    #[test]
+    fn background_flush_and_mutate_config_do_not_overwrite_each_other() {
+        use std::sync::atomic::AtomicBool;
+
+        let (service, dir) = start_test_service();
+        let stop_flush = Arc::new(AtomicBool::new(false));
+        let flush_service = Arc::clone(&service);
+        let flush_stop = Arc::clone(&stop_flush);
+        // 模拟后台 flush 持续按最新 shared_config 落盘，同时同步 mutate_config 持续保存新配置。
+        let flush_thread = std::thread::spawn(move || {
+            while !flush_stop.load(Ordering::Relaxed) {
+                flush_service.update_runtime_flag_and_flush_async(|c| {
+                    c.master_enabled = !c.master_enabled;
+                });
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        });
+        let mutate_service = Arc::clone(&service);
+        let mutate_thread = std::thread::spawn(move || {
+            for i in 0..40u32 {
+                mutate_service
+                    .mutate_config(|c| {
+                        c.settings.click_hold_ms = 100 + i;
+                        Ok(())
+                    })
+                    .expect("mutate config");
+            }
+        });
+        mutate_thread.join().expect("join mutate thread");
+        stop_flush.store(true, Ordering::Relaxed);
+        flush_thread.join().expect("join flush thread");
+        // 等待后台 flush 队列处理完：同步写一次最新配置（共享 persist_lock 保证与后台 flush 串行）。
+        service.persist_runtime_flag_best_effort(|_| {});
+        let memory = {
+            let st = lock_or_poison(&service.shared_config);
+            serde_json::to_value(&st.config).expect("serialize memory config")
+        };
+        let disk = read_disk_config(dir.path());
+        assert_eq!(
+            disk, memory,
+            "后台 flush 与同步保存不得互相覆盖导致磁盘与内存配置不一致"
+        );
+        assert_eq!(
+            memory["settings"]["clickHoldMs"],
+            serde_json::json!(139),
+            "最后一次 mutate_config 的更新必须保留: {memory}"
+        );
+        service.shutdown();
     }
 }
