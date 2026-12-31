@@ -324,7 +324,13 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("Probe App.exe");
         std::fs::write(&path, b"MZ").unwrap();
-        let text = path.to_string_lossy().replace('/', "\\");
+        // CI runner 的 %TEMP% 常含 8.3 短路径（如 RUNNER~1）或重映射目录；生产运行时要求
+        // canonicalize 后路径一致（防重定向），测试夹具统一提供已规范化的长路径。
+        let canonical = std::fs::canonicalize(&path).unwrap();
+        let canonical_text = canonical.to_string_lossy().into_owned();
+        let text = canonical_text
+            .trim_start_matches(r"\\?\")
+            .replace('/', "\\");
         (dir, text)
     }
 

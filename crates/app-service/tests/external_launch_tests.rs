@@ -111,7 +111,12 @@ fn source_input(text: &str) -> SourceInput {
 fn make_temp_exe(dir: &std::path::Path, name: &str) -> String {
     let p = dir.join(name);
     std::fs::write(&p, b"MZ").expect("write temp exe");
-    p.to_string_lossy().replace('/', "\\")
+    // 展开 %TEMP% 中可能的 8.3 短路径名（如 RUNNER~1），与 resolve_existing_exe_path 的 canonicalize 校验一致。
+    let canonical = std::fs::canonicalize(&p).expect("canonicalize temp exe");
+    let canonical_text = canonical.to_string_lossy().into_owned();
+    canonical_text
+        .trim_start_matches(r"\\?\")
+        .replace('/', "\\")
 }
 
 fn save_text(service: &AppService, text: &str, name: &str) -> Result<String, ApiError> {
