@@ -140,6 +140,13 @@ const SIG_CANCELLED: &str = "RUNTIME_CANCELLED";
 const SIG_TIME_LIMIT: &str = "RUNTIME_TIME_LIMIT";
 const SIG_MEMORY_LIMIT: &str = "RUNTIME_MEMORY_LIMIT";
 
+/// Lua 5.1 内核 `luaD_seterrorobj(L, LUA_ERRMEM, ...)` 生成的固定错误对象（无 `chunk:line:` 位置前缀）。
+/// `luaM_realloc_` 真实分配失败抛 `LUA_ERRMEM` 时由 Lua 内核写入该字面量；脚本 `error("not enough memory")`
+/// 默认 level=1 会带位置前缀（如 `ghub_lua_runtime:3: not enough memory`），因此**精确相等**（非子串）
+/// 才是真实分配失败的对象特征。`string.rep` 等大块分配失败时 `used_memory()` 可能仅占上限 50%~80%，
+/// 无法用占用率阈值可靠区分，故不按占用率判定。
+const LUA_ERRMEM_OBJECT_TEXT: &str = "not enough memory";
+
 /// 沙箱危险全局名（加载基础库后显式置 nil 并测试）。
 const FORBIDDEN_GLOBALS: &[&str] = &[
     "io",
@@ -295,7 +302,7 @@ impl RuntimeEngine {
             Instant::now() + Duration::from_millis(config.max_event_duration_ms),
         ));
         install_ghub_api(&lua, &host_rc, &config)?;
-        install_safe_pcall(&lua, &host_rc, &deadline, memory_limit)?;
+        install_safe_pcall(&lua, &host_rc, &deadline)?;
         install_execution_hook(
             &lua,
             &host_rc,
@@ -411,12 +418,9 @@ fn classify_execution_result(
                     "脚本运行超过单次事件最大时长上限",
                 ));
             }
-            let lower = message.to_ascii_lowercase();
-            if message.contains(SIG_MEMORY_LIMIT)
-                || matches!(err, mlua::Error::MemoryError(_))
-                || lower.contains("not enough memory")
-                || lower.contains("memory allocation")
-            {
+            // 内存上限只认真实分配失败（mlua 的 LUA_ERRMEM -> MemoryError）或宿主显式内存哨兵，
+            // 不再用 `not enough memory` / `memory allocation` 泛化文本兜底，避免普通脚本错误被误判为终止信号。
+            if message.contains(SIG_MEMORY_LIMIT) || matches!(err, mlua::Error::MemoryError(_)) {
                 return Err(RuntimeError::new(
                     RuntimeErrorKind::MemoryLimit,
                     format!("脚本触发 Lua 内存上限：{message}"),
@@ -464,10 +468,11 @@ fn install_execution_hook(
 
 /// 宿主安全 `pcall`/`xpcall` 包装源码。
 ///
-/// 包装只调用一次原版 `_pcall`/`_xpcall`；捕获到失败后调用宿主函数 `__mb_host_abort()`，
-/// 若宿主已处于取消/超时/内存上限/致命错误状态（或错误文本属于宿主终止哨兵），用 `error(reason, 0)`
-/// 重新抛出使错误穿透到宿主 dispatch 层——脚本无法用 `while true do pcall(...) end` 吞掉终止信号。
-/// 普通脚本错误（`error("x")`、多返回值、`xpcall` 处理器）语义与标准 Lua 完全一致。
+/// 包装只调用一次原版 `_pcall`/`_xpcall`；捕获到失败后调用宿主函数 `__mb_host_abort(err, captured)`，
+/// 由宿主判定是否属于真实的取消/超时/内存分配失败/致命错误；若错误文本含宿主显式终止哨兵前缀
+/// （`RUNTIME_CANCELLED`/`RUNTIME_TIME_LIMIT`/`RUNTIME_MEMORY_LIMIT`），用 `error(reason, 0)` 重新抛出
+/// 使错误穿透到宿主 dispatch 层——脚本无法用 `while true do pcall(...) end` 吞掉终止信号。
+/// 普通脚本错误（`error("x")`、包括形似内存错误的普通文本、多返回值、`xpcall` 处理器）语义与标准 Lua 完全一致。
 const SAFE_PCALL_WRAPPER_SOURCE: &str = r#"
 local _pcall, _xpcall = pcall, xpcall
 local _unpack, _select, _error, _type = unpack, select, error, type
@@ -479,19 +484,16 @@ local function _collect(...)
   return { n = _select('#', ...), ... }
 end
 
--- 宿主终止哨兵 / Lua 内存上限文本：任何一层 pcall/xpcall 捕获到都必须重新抛出。
+-- 只重抛宿主显式终止哨兵前缀（取消/超时/内存上限）；普通错误文本（含 "not enough memory"）不在此判定，
+-- 真实 Lua 内存分配失败由 __mb_host_abort 识别错误对象本身（LUA_ERRMEM 固定错误对象）。
 local function _rethrow_host_signal(s)
   if _type(s) ~= "string" then
     return false
   end
   if _find(s, "RUNTIME_CANCELLED", 1, true)
-    or _find(s, "RUNTIME_TIME_LIMIT", 1, true) then
+    or _find(s, "RUNTIME_TIME_LIMIT", 1, true)
+    or _find(s, "RUNTIME_MEMORY_LIMIT", 1, true) then
     _error(s, 0)
-  end
-  if _find(s, "RUNTIME_MEMORY_LIMIT", 1, true)
-    or _find(s, "not enough memory", 1, true)
-    or _find(s, "memory allocation", 1, true) then
-    _error("RUNTIME_MEMORY_LIMIT: 脚本触发 Lua 内存上限", 0)
   end
   return false
 end
@@ -500,7 +502,7 @@ local function _check_failure(r, captured)
   if r[1] then
     return
   end
-  local reason = _host_abort()
+  local reason = _host_abort(r[2], captured)
   if reason then
     _error(reason, 0)
   end
@@ -530,39 +532,57 @@ pcall = _safe_pcall
 xpcall = _safe_xpcall
 "#;
 
+/// 判断错误对象是否为 Lua 内核 `LUA_ERRMEM` 生成的固定错误对象（精确相等，非子串匹配）。
+/// 真实分配失败由 `luaD_seterrorobj` 写入无位置前缀的字面量；脚本 `error(...)` 默认带 `chunk:line:` 前缀。
+fn is_lua_allocation_failure_object(value: &Value) -> bool {
+    match value {
+        Value::String(text) => text.to_string_lossy() == LUA_ERRMEM_OBJECT_TEXT,
+        _ => false,
+    }
+}
+
 /// 安装不可捕获的宿主终止保护：替换全局 `pcall`/`xpcall` 为安全包装，并注入 `__mb_host_abort` 检查函数。
 fn install_safe_pcall(
     lua: &Lua,
     host: &Rc<RefCell<Box<dyn RuntimeHost>>>,
     deadline: &Rc<Cell<Instant>>,
-    memory_limit_bytes: usize,
 ) -> Result<(), RuntimeError> {
     let abort_host = Rc::clone(host);
     let abort_deadline = Rc::clone(deadline);
-    // 内存使用达到上限 90% 即视为内存超限（覆盖 xpcall 处理器吞掉原始内存错误文本的场景）。
-    let memory_threshold = memory_limit_bytes.saturating_mul(9) / 10;
+    // 不再按内存占用率（旧实现 90%）判定：实测真实内存炸弹在分配失败时 used_memory 仅占上限
+    // 约 51%（表扩容）~81%（字符串增长），且分配器在超过上限前即拒绝，used_memory 永远 < memory_limit，
+    // 占用率阈值要么漏报真实内存炸弹、要么误杀高占用时的普通 pcall 错误。
+    // 改为以真实分配失败证据为准：宿主取消/致命错误/超时，以及错误对象是 LUA_ERRMEM 固定错误对象。
     let host_abort = lua
-        .create_function(move |lua: &Lua, ()| -> mlua::Result<Option<String>> {
-            let cancelled = abort_host
-                .try_borrow()
-                .map(|h| h.is_cancelled())
-                .unwrap_or(false);
-            if cancelled {
-                return Ok(Some(format!("{SIG_CANCELLED}: 脚本已被取消")));
-            }
-            if let Some(fatal) = abort_host.try_borrow().ok().and_then(|h| h.fatal_error()) {
-                return Ok(Some(format!("{SIG_CANCELLED}: {fatal}")));
-            }
-            if Instant::now() > abort_deadline.get() {
-                return Ok(Some(format!(
-                    "{SIG_TIME_LIMIT}: 脚本运行超过单次事件最大时长上限"
-                )));
-            }
-            if lua.used_memory() >= memory_threshold {
-                return Ok(Some(format!("{SIG_MEMORY_LIMIT}: 脚本触发 Lua 内存上限")));
-            }
-            Ok(None)
-        })
+        .create_function(
+            move |_lua: &Lua,
+                  (error_object, captured): (Value, Value)|
+                  -> mlua::Result<Option<String>> {
+                let cancelled = abort_host
+                    .try_borrow()
+                    .map(|h| h.is_cancelled())
+                    .unwrap_or(false);
+                if cancelled {
+                    return Ok(Some(format!("{SIG_CANCELLED}: 脚本已被取消")));
+                }
+                if let Some(fatal) = abort_host.try_borrow().ok().and_then(|h| h.fatal_error()) {
+                    return Ok(Some(format!("{SIG_CANCELLED}: {fatal}")));
+                }
+                if Instant::now() > abort_deadline.get() {
+                    return Ok(Some(format!(
+                        "{SIG_TIME_LIMIT}: 脚本运行超过单次事件最大时长上限"
+                    )));
+                }
+                // 真实分配失败：pcall 吞掉 LUA_ERRMEM 后错误对象是 Lua 内核固定字面量；xpcall 额外记录
+                // 处理器收到的原始错误，即使处理器返回 "caught" 也能在 captured 中识别。
+                if is_lua_allocation_failure_object(&error_object)
+                    || is_lua_allocation_failure_object(&captured)
+                {
+                    return Ok(Some(format!("{SIG_MEMORY_LIMIT}: 脚本触发 Lua 内存上限")));
+                }
+                Ok(None)
+            },
+        )
         .map_err(|e| {
             RuntimeError::new(
                 RuntimeErrorKind::LoadError,

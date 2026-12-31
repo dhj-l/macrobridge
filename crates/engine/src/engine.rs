@@ -154,6 +154,10 @@ pub struct EngineCore {
     last_max_tasks_warn_micros: Option<u64>,
     /// 运行时迟到动作告警节流时间戳（500ms）。
     last_runtime_missing_warn_micros: Option<u64>,
+    /// 阶段 3 录制门控：录制（含倒计时）期间暂停向运行时会话转发事件/触发脚本动作。
+    /// 由引擎宿主线程每轮按 `InputEventSwitches::recording_active` 刷新；只影响事件转发，
+    /// 不影响物理 Release 的静态清理/取消 holdRepeat/成对释放逻辑。
+    runtime_events_paused: bool,
     backend_failure_times: VecDeque<u64>,
     today_trigger_count: u64,
     rate_limited_count: u64,
@@ -204,11 +208,18 @@ impl EngineCore {
             last_refill_micros: now,
             last_max_tasks_warn_micros: None,
             last_runtime_missing_warn_micros: None,
+            runtime_events_paused: false,
             backend_failure_times: VecDeque::new(),
             today_trigger_count: 0,
             rate_limited_count: 0,
             self_injected_filtered_count: 0,
         }
+    }
+
+    /// 暂停/恢复运行时事件转发（录制倒计时与录制期间为 true）。
+    /// 仅屏蔽由事件触发的脚本派发；引擎仍正常维护物理按下集、释放屏障与静态任务取消。
+    pub fn set_runtime_events_paused(&mut self, paused: bool) {
+        self.runtime_events_paused = paused;
     }
 
     fn send_meta(&self) -> SendMeta {
@@ -878,6 +889,11 @@ impl EngineCore {
         event: &HookEvent,
         out: &mut Vec<EngineNotification>,
     ) -> bool {
+        if self.runtime_events_paused {
+            // 录制门控：录制/倒计时期间不向运行时会话派发任何事件（含 Release）。
+            // 调用方（Release 路径）仍继续执行静态状态清理/holdRepeat 取消/成对释放。
+            return false;
+        }
         let Some(route) = self.lookup_route(event) else {
             return false;
         };
@@ -909,6 +925,30 @@ impl EngineCore {
             self.push_dirty(out);
         }
         true
+    }
+
+    /// 成对绑定的任务摘要/通知应归属的宏 ID：优先取实际产生静态 program 的那一侧，
+    /// 避免「运行时 onPress + 静态 onRelease」混用场景误取运行时侧宏 ID。
+    /// 纯静态时两侧 program 均存在，按 onPress 侧优先保持既有行为。
+    fn static_side_macro_id(
+        binding: &Binding,
+        press_program: Option<&Arc<CompiledProgram>>,
+        release_program: Option<&Arc<CompiledProgram>>,
+    ) -> Option<String> {
+        if press_program.is_some() {
+            if let Some(id) = binding.on_press_macro_id.clone() {
+                return Some(id);
+            }
+        }
+        if release_program.is_some() {
+            if let Some(id) = binding.on_release_macro_id.clone() {
+                return Some(id);
+            }
+        }
+        binding
+            .on_press_macro_id
+            .clone()
+            .or_else(|| binding.on_release_macro_id.clone())
     }
 
     /// 混用绑定的静态侧处理：`PressReleasePair` 绑定一侧是运行时宏、另一侧仍有静态 program 时，
@@ -959,11 +999,11 @@ impl EngineCore {
             press_running: press_program.is_some(),
         };
         let task_id = route.binding.id.clone();
-        let macro_id = route
-            .binding
-            .on_press_macro_id
-            .clone()
-            .or_else(|| route.binding.on_release_macro_id.clone());
+        let macro_id = Self::static_side_macro_id(
+            &route.binding,
+            press_program.as_ref(),
+            release_program.as_ref(),
+        );
         self.spawn_binding_task(
             &route,
             task_id,
@@ -1126,6 +1166,11 @@ impl EngineCore {
         trigger_key: PhysicalTriggerKey,
         out: &mut Vec<EngineNotification>,
     ) {
+        if self.runtime_events_paused {
+            // 录制/倒计时期间暂停所有宏触发（含录制开始瞬间已入队但尚未处理的 Down 沿）：
+            // 钩子层已在录制门控下拦截 Down；此处兜底防止 forward 返回 false 后误走静态任务生成。
+            return;
+        }
         // 沙箱运行时宏：仅转发事件给宿主，绝不生成静态 IR 任务（也不当作空宏重复执行）。
         if self.forward_runtime_event_if_any(event, out) {
             // 混用绑定（同一成对绑定一侧运行时、另一侧静态）：运行时侧已转发事件，仍需为静态侧建立成对任务。
@@ -1279,11 +1324,11 @@ impl EngineCore {
                     press_running: press_program.is_some(),
                 };
                 let task_id = route.binding.id.clone();
-                let macro_id = route
-                    .binding
-                    .on_press_macro_id
-                    .clone()
-                    .or_else(|| route.binding.on_release_macro_id.clone());
+                let macro_id = Self::static_side_macro_id(
+                    &route.binding,
+                    press_program.as_ref(),
+                    route.on_release_program.as_ref(),
+                );
                 self.spawn_binding_task(
                     &route,
                     task_id,

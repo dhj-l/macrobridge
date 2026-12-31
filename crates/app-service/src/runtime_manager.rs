@@ -20,7 +20,9 @@ use core_types::{
     RunOutcome,
 };
 use crossbeam_channel::{Receiver, Sender};
-use ghub_lua_runtime::{RuntimeAbort, RuntimeConfig, RuntimeEngine, RuntimeErrorKind, RuntimeHost};
+use ghub_lua_runtime::{
+    RuntimeAbort, RuntimeConfig, RuntimeEngine, RuntimeError, RuntimeErrorKind, RuntimeHost,
+};
 
 use win_platform::timer::HighResWaitTimer;
 
@@ -584,10 +586,169 @@ fn remove_session_entry(
     lock_or_recover(deactivating).retain(|e| e.session_id != session_id);
 }
 
+/// `PROFILE_DEACTIVATED` 派发失败分类日志：超时必须显式告警（避免静默 500ms 超时），
+/// 急停硬取消（`Cancelled`）保持静默不产生误导性告警；其他普通/内存/加载错误记录 Warning。
+fn log_deactivate_failure(log_hub: &LogHub, macro_name: &str, err: &RuntimeError) {
+    match err.kind {
+        RuntimeErrorKind::Cancelled => {}
+        RuntimeErrorKind::TimeLimit => log_hub.warn(
+            Some("LUA_RUNTIME_DEACTIVATE_TIMEOUT"),
+            format!(
+                "沙箱运行时脚本「{macro_name}」处理 PROFILE_DEACTIVATED 超过 {DEACTIVATE_MAX_DURATION_MS} ms 上限，已强制结束停用并交由引擎账本兜底释放已按下输入：{}",
+                err.message
+            ),
+        ),
+        _ => log_hub.warn(
+            Some("LUA_RUNTIME_DEACTIVATE_ERROR"),
+            format!(
+                "沙箱运行时脚本「{macro_name}」处理 PROFILE_DEACTIVATED 时出错（宿主账本仍会兜底释放）：{}",
+                err.message
+            ),
+        ),
+    }
+}
+
 fn run_session_thread(args: SessionThreadArgs) {
+    run_session_thread_guarded(args, run_session_thread_inner);
+}
+
+/// 会话线程统一收尾保护：正常返回、提前 return 与 panic 都必须完成
+/// `finished=true` / `wake.notify_all` / `EndRuntimeSession` / 从 `sessions` 与 `deactivating` 移除。
+/// panic 被 `catch_unwind` 捕获后记录 `LUA_RUNTIME_PANIC`；`SessionThreadFinalizer::drop` 作为
+/// 收尾路径自身异常展开时的最终兜底（不得 unwrap/expect/panic）。
+fn run_session_thread_guarded<F>(args: SessionThreadArgs, inner: F)
+where
+    F: FnOnce(SessionThreadArgs) -> SessionExit,
+{
+    let mut finalizer = SessionThreadFinalizer::new(&args);
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| inner(args))) {
+        Ok(exit) => finalizer.finish(exit),
+        Err(payload) => finalizer.panic_cleanup(payload.as_ref()),
+    }
+}
+
+struct SessionExit {
+    outcome: RunOutcome,
+    /// 正常退出时输出「已停止」Info；加载失败路径沿用既有行为不输出该条。
+    log_stopped: bool,
+}
+
+fn panic_payload_text(payload: &(dyn std::any::Any + Send)) -> String {
+    if let Some(text) = payload.downcast_ref::<&'static str>() {
+        (*text).to_string()
+    } else if let Some(text) = payload.downcast_ref::<String>() {
+        text.clone()
+    } else {
+        "未知 panic 负载".to_string()
+    }
+}
+
+struct SessionThreadFinalizer {
+    session_id: String,
+    macro_id: String,
+    macro_name: String,
+    wake: Arc<WakeSignal>,
+    finished: Arc<AtomicBool>,
+    sessions: Arc<Mutex<HashMap<String, Arc<SessionEntry>>>>,
+    deactivating: Arc<Mutex<Vec<Arc<SessionEntry>>>>,
+    log_hub: Arc<LogHub>,
+    runtime_tx: Sender<EngineControlCommand>,
+    timer: Arc<HighResWaitTimer>,
+    end_sent: bool,
+}
+
+impl SessionThreadFinalizer {
+    fn new(args: &SessionThreadArgs) -> Self {
+        Self {
+            session_id: args.session_id.clone(),
+            macro_id: args.macro_id.clone(),
+            macro_name: args.macro_name.clone(),
+            wake: Arc::clone(&args.wake),
+            finished: Arc::clone(&args.finished),
+            sessions: Arc::clone(&args.sessions),
+            deactivating: Arc::clone(&args.deactivating),
+            log_hub: Arc::clone(&args.log_hub),
+            runtime_tx: args.runtime_tx.clone(),
+            timer: Arc::clone(&args.timer),
+            end_sent: false,
+        }
+    }
+
+    /// 幂等发送 `EndRuntimeSession`（至多一次，避免 panic 兜底路径与正常路径重复发送）。
+    fn send_end(&mut self, outcome: RunOutcome) {
+        if self.end_sent {
+            return;
+        }
+        self.end_sent = true;
+        let _ = self
+            .runtime_tx
+            .send(EngineControlCommand::EndRuntimeSession {
+                session_id: self.session_id.clone(),
+                outcome,
+            });
+        self.timer.wake();
+    }
+
+    fn complete(&mut self) {
+        self.finished.store(true, Ordering::SeqCst);
+        self.wake.notify_all();
+        remove_session_entry(
+            &self.sessions,
+            &self.deactivating,
+            &self.macro_id,
+            &self.session_id,
+        );
+    }
+
+    fn finish(&mut self, exit: SessionExit) {
+        self.send_end(exit.outcome);
+        if exit.log_stopped {
+            self.log_hub
+                .info(format!("沙箱运行时脚本「{}」已停止", self.macro_name));
+        }
+        self.complete();
+    }
+
+    fn panic_cleanup(&mut self, payload: &(dyn std::any::Any + Send)) {
+        let detail = panic_payload_text(payload);
+        self.log_hub.error(
+            Some("LUA_RUNTIME_PANIC"),
+            format!(
+                "沙箱运行时脚本「{}」会话线程发生 panic，已强制清理会话并交由引擎账本兜底释放已按下输入：{detail}",
+                self.macro_name
+            ),
+        );
+        self.send_end(RunOutcome::InputSendFailed);
+        self.complete();
+    }
+}
+
+impl Drop for SessionThreadFinalizer {
+    fn drop(&mut self) {
+        if self.finished.load(Ordering::SeqCst) {
+            return;
+        }
+        // 最后兜底：收尾流程本身异常展开（或未走 finish/panic_cleanup）时仍必须清理状态并通知引擎，
+        // 全程不得 panic（二次 panic 会导致进程 abort）。
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            self.send_end(RunOutcome::InputSendFailed);
+            self.complete();
+        }));
+        let log_hub = Arc::clone(&self.log_hub);
+        let macro_name = self.macro_name.clone();
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+            log_hub.error(
+                Some("LUA_RUNTIME_PANIC"),
+                format!(
+                    "沙箱运行时脚本「{macro_name}」会话线程异常终止（panic/收尾失败），已强制清理会话并交由引擎账本兜底释放已按下输入"
+                ),
+            );
+        }));
+    }
+}
+
+fn run_session_thread_inner(args: SessionThreadArgs) -> SessionExit {
     let SessionThreadArgs {
-        session_id,
-        macro_id,
         macro_name,
         source,
         runtime_config,
@@ -597,14 +758,9 @@ fn run_session_thread(args: SessionThreadArgs) {
         abort,
         hard_cancel,
         in_deactivate,
-        wake,
-        finished,
-        sessions,
-        deactivating,
         log_hub,
-        runtime_tx,
-        timer,
         shutdown,
+        ..
     } = args;
 
     let mut engine = match RuntimeEngine::load(&source, runtime_config, Box::new(host)) {
@@ -638,15 +794,10 @@ fn run_session_thread(args: SessionThreadArgs) {
                     ),
                 ),
             }
-            let _ = runtime_tx.send(EngineControlCommand::EndRuntimeSession {
-                session_id: session_id.clone(),
+            return SessionExit {
                 outcome: RunOutcome::InputSendFailed,
-            });
-            timer.wake();
-            finished.store(true, Ordering::SeqCst);
-            wake.notify_all();
-            remove_session_entry(&sessions, &deactivating, &macro_id, &session_id);
-            return;
+                log_stopped: false,
+            };
         }
     };
 
@@ -736,31 +887,15 @@ fn run_session_thread(args: SessionThreadArgs) {
         if let Err(err) =
             engine.dispatch_event_with_limit("PROFILE_DEACTIVATED", 0, DEACTIVATE_MAX_DURATION_MS)
         {
-            if !matches!(
-                err.kind,
-                RuntimeErrorKind::Cancelled | RuntimeErrorKind::TimeLimit
-            ) {
-                log_hub.warn(
-                    Some("LUA_RUNTIME_DEACTIVATE_ERROR"),
-                    format!(
-                        "沙箱运行时脚本「{macro_name}」处理 PROFILE_DEACTIVATED 时出错（宿主账本仍会兜底释放）：{}",
-                        err.message
-                    ),
-                );
-            }
+            log_deactivate_failure(&log_hub, &macro_name, &err);
         }
         in_deactivate.store(false, Ordering::SeqCst);
     }
 
-    let _ = runtime_tx.send(EngineControlCommand::EndRuntimeSession {
-        session_id: session_id.clone(),
+    SessionExit {
         outcome,
-    });
-    timer.wake();
-    log_hub.info(format!("沙箱运行时脚本「{macro_name}」已停止"));
-    finished.store(true, Ordering::SeqCst);
-    wake.notify_all();
-    remove_session_entry(&sessions, &deactivating, &macro_id, &session_id);
+        log_stopped: true,
+    }
 }
 
 struct AppRuntimeHost {
@@ -1033,6 +1168,282 @@ mod tests {
         assert!(
             elapsed >= Duration::from_millis(40) && elapsed < Duration::from_millis(400),
             "Sleep 必须被引擎截止时间截断：{elapsed:?}"
+        );
+    }
+
+    fn test_session_entry(session_id: &str) -> Arc<SessionEntry> {
+        let (stop_tx, _stop_rx) = crossbeam_channel::bounded::<()>(1);
+        let (event_tx, _event_rx) = crossbeam_channel::bounded::<(String, i64)>(1);
+        Arc::new(SessionEntry {
+            session_id: session_id.to_string(),
+            macro_name: "测试 panic 脚本".to_string(),
+            fingerprint: 7,
+            abort: Arc::new(AtomicBool::new(false)),
+            hard_cancel: Arc::new(AtomicBool::new(false)),
+            wake: Arc::new(WakeSignal::new()),
+            stop_tx,
+            event_tx,
+            finished: Arc::new(AtomicBool::new(false)),
+            dropped_events: AtomicU64::new(0),
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn build_test_session_args(
+        session_id: &str,
+        macro_id: &str,
+        macro_name: &str,
+        log_hub: Arc<LogHub>,
+        runtime_tx: Sender<EngineControlCommand>,
+        sessions: Arc<Mutex<HashMap<String, Arc<SessionEntry>>>>,
+        deactivating: Arc<Mutex<Vec<Arc<SessionEntry>>>>,
+    ) -> (SessionThreadArgs, Arc<AtomicBool>) {
+        let (event_tx, event_rx) = crossbeam_channel::bounded::<(String, i64)>(4);
+        let (stop_tx, stop_rx) = crossbeam_channel::bounded::<()>(1);
+        drop(event_tx);
+        drop(stop_tx);
+        let abort = Arc::new(AtomicBool::new(false));
+        let hard_cancel = Arc::new(AtomicBool::new(false));
+        let in_deactivate = Arc::new(AtomicBool::new(false));
+        let wake = Arc::new(WakeSignal::new());
+        let finished = Arc::new(AtomicBool::new(false));
+        let timer = Arc::new(HighResWaitTimer::new());
+        let host = AppRuntimeHost {
+            session_id: session_id.to_string(),
+            macro_name: macro_name.to_string(),
+            runtime_tx: runtime_tx.clone(),
+            timer: timer.clone(),
+            log_hub: log_hub.clone(),
+            physical_mouse: Arc::new(AtomicU8::new(0)),
+            abort: abort.clone(),
+            hard_cancel: hard_cancel.clone(),
+            in_deactivate: in_deactivate.clone(),
+            fatal: Arc::new(Mutex::new(None)),
+            wake: wake.clone(),
+            deadline: Instant::now() + Duration::from_secs(600),
+            virtual_time: true,
+            on_virtual_sleep: None,
+            now_ms: 0,
+            real_start: Instant::now(),
+            click_hold_ms: 0,
+            log_count: 0,
+        };
+        let args = SessionThreadArgs {
+            session_id: session_id.to_string(),
+            macro_id: macro_id.to_string(),
+            macro_name: macro_name.to_string(),
+            source: "function OnEvent(event, arg)\nend\n".to_string(),
+            runtime_config: RuntimeConfig::default(),
+            host,
+            event_rx,
+            stop_rx,
+            abort,
+            hard_cancel,
+            in_deactivate,
+            wake,
+            finished: finished.clone(),
+            sessions,
+            deactivating,
+            log_hub,
+            runtime_tx,
+            timer,
+            shutdown: Arc::new(AtomicBool::new(false)),
+        };
+        (args, finished)
+    }
+
+    struct GuardFixture {
+        args: SessionThreadArgs,
+        finished: Arc<AtomicBool>,
+        log_hub: Arc<LogHub>,
+        sessions: Arc<Mutex<HashMap<String, Arc<SessionEntry>>>>,
+        deactivating: Arc<Mutex<Vec<Arc<SessionEntry>>>>,
+        runtime_rx: Receiver<EngineControlCommand>,
+    }
+
+    fn guard_fixture() -> GuardFixture {
+        let log_hub = Arc::new(LogHub::new(None));
+        let (runtime_tx, runtime_rx) = crossbeam_channel::unbounded();
+        let sessions = Arc::new(Mutex::new(HashMap::new()));
+        let deactivating = Arc::new(Mutex::new(Vec::new()));
+        let session_id = "sess-panic-1";
+        let macro_id = "macro-panic-1";
+        let entry = test_session_entry(session_id);
+        sessions
+            .lock()
+            .unwrap()
+            .insert(macro_id.to_string(), Arc::clone(&entry));
+        deactivating.lock().unwrap().push(entry);
+        let (args, finished) = build_test_session_args(
+            session_id,
+            macro_id,
+            "测试 panic 脚本",
+            Arc::clone(&log_hub),
+            runtime_tx,
+            Arc::clone(&sessions),
+            Arc::clone(&deactivating),
+        );
+        GuardFixture {
+            args,
+            finished,
+            log_hub,
+            sessions,
+            deactivating,
+            runtime_rx,
+        }
+    }
+
+    fn assert_end_session_once(
+        runtime_rx: &Receiver<EngineControlCommand>,
+        expected_outcome: RunOutcome,
+    ) {
+        match runtime_rx
+            .try_recv()
+            .expect("引擎必须收到 EndRuntimeSession")
+        {
+            EngineControlCommand::EndRuntimeSession {
+                session_id,
+                outcome,
+            } => {
+                assert_eq!(session_id, "sess-panic-1");
+                assert_eq!(outcome, expected_outcome);
+            }
+            other => panic!("意外的引擎命令：{other:?}"),
+        }
+        assert!(
+            runtime_rx.try_recv().is_err(),
+            "EndRuntimeSession 不得重复发送"
+        );
+    }
+
+    #[test]
+    fn session_thread_panic_is_caught_and_cleans_up_with_panic_log() {
+        let GuardFixture {
+            args,
+            finished,
+            log_hub,
+            sessions,
+            deactivating,
+            runtime_rx,
+        } = guard_fixture();
+        run_session_thread_guarded(args, |_args| panic!("模拟会话线程 panic"));
+        assert!(
+            finished.load(Ordering::SeqCst),
+            "panic 后 finished 必须置位"
+        );
+        assert!(
+            lock_or_recover(&sessions).is_empty(),
+            "panic 后 sessions 必须清空"
+        );
+        assert!(
+            lock_or_recover(&deactivating).is_empty(),
+            "panic 后 deactivating 不得滞留条目"
+        );
+        let logs = log_hub.recent(10);
+        let panic_log = logs
+            .iter()
+            .find(|l| l.code.as_deref() == Some("LUA_RUNTIME_PANIC"))
+            .expect("panic 必须记录 LUA_RUNTIME_PANIC 日志");
+        assert!(matches!(panic_log.level, LogLevel::Error));
+        assert!(panic_log.message.contains("测试 panic 脚本"));
+        assert!(panic_log.message.contains("模拟会话线程 panic"));
+        assert_end_session_once(&runtime_rx, RunOutcome::InputSendFailed);
+    }
+
+    #[test]
+    fn session_finalizer_drop_without_finish_cleans_up_and_notifies_engine_once() {
+        let fixture = guard_fixture();
+        let finalizer = SessionThreadFinalizer::new(&fixture.args);
+        // 模拟收尾未执行（异常展开）时由 Drop 兜底完成全部清理。
+        drop(finalizer);
+        assert!(fixture.finished.load(Ordering::SeqCst));
+        assert!(lock_or_recover(&fixture.sessions).is_empty());
+        assert!(lock_or_recover(&fixture.deactivating).is_empty());
+        let logs = fixture.log_hub.recent(10);
+        assert!(logs
+            .iter()
+            .any(|l| l.code.as_deref() == Some("LUA_RUNTIME_PANIC")));
+        assert_end_session_once(&fixture.runtime_rx, RunOutcome::InputSendFailed);
+    }
+
+    #[test]
+    fn session_finalizer_finish_sends_end_once_and_drop_is_idempotent() {
+        let fixture = guard_fixture();
+        let mut finalizer = SessionThreadFinalizer::new(&fixture.args);
+        finalizer.finish(SessionExit {
+            outcome: RunOutcome::Completed,
+            log_stopped: true,
+        });
+        // 正常收尾后 Drop 不得重复发送 EndRuntimeSession，也不得写入 panic 日志。
+        drop(finalizer);
+        assert!(fixture.finished.load(Ordering::SeqCst));
+        assert!(lock_or_recover(&fixture.sessions).is_empty());
+        assert!(lock_or_recover(&fixture.deactivating).is_empty());
+        let logs = fixture.log_hub.recent(10);
+        assert_eq!(
+            logs.iter()
+                .filter(|l| l.code.as_deref() == Some("LUA_RUNTIME_PANIC"))
+                .count(),
+            0,
+            "正常收尾不得记录 panic 日志"
+        );
+        assert_eq!(
+            logs.iter().filter(|l| l.message.contains("已停止")).count(),
+            1,
+            "正常收尾只记录一次已停止"
+        );
+        assert_end_session_once(&fixture.runtime_rx, RunOutcome::Completed);
+    }
+
+    #[test]
+    fn profile_deactivated_timeout_logs_warning_but_cancel_is_silent() {
+        let log_hub = LogHub::new(None);
+        log_deactivate_failure(
+            &log_hub,
+            "超时脚本",
+            &RuntimeError {
+                kind: RuntimeErrorKind::TimeLimit,
+                message: "脚本运行超过单次事件最大时长上限".to_string(),
+            },
+        );
+        let logs = log_hub.recent(10);
+        assert_eq!(logs.len(), 1);
+        assert!(matches!(logs[0].level, LogLevel::Warning));
+        assert_eq!(
+            logs[0].code.as_deref(),
+            Some("LUA_RUNTIME_DEACTIVATE_TIMEOUT")
+        );
+        assert!(logs[0].message.contains("超时脚本"));
+        assert!(logs[0].message.contains("500 ms"));
+        assert!(logs[0].message.contains("PROFILE_DEACTIVATED"));
+        assert!(logs[0].message.contains("脚本运行超过单次事件最大时长上限"));
+
+        // 急停硬取消保持静默，不产生误导性告警。
+        log_deactivate_failure(
+            &log_hub,
+            "取消脚本",
+            &RuntimeError {
+                kind: RuntimeErrorKind::Cancelled,
+                message: "脚本执行被取消".to_string(),
+            },
+        );
+        assert_eq!(log_hub.recent(10).len(), 1, "Cancelled 不应新增日志");
+
+        // 其他错误继续记录原有 LUA_RUNTIME_DEACTIVATE_ERROR 告警。
+        log_deactivate_failure(
+            &log_hub,
+            "出错脚本",
+            &RuntimeError {
+                kind: RuntimeErrorKind::LuaError,
+                message: "boom".to_string(),
+            },
+        );
+        let logs = log_hub.recent(10);
+        assert_eq!(logs.len(), 2);
+        assert!(matches!(logs[0].level, LogLevel::Warning));
+        assert_eq!(
+            logs[0].code.as_deref(),
+            Some("LUA_RUNTIME_DEACTIVATE_ERROR")
         );
     }
 }

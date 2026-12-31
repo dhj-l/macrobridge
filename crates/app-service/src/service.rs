@@ -211,7 +211,7 @@ impl InputEventSwitches {
         self.identification_active.load(Ordering::Relaxed)
     }
 
-    fn recording_active(&self) -> bool {
+    pub(crate) fn recording_active(&self) -> bool {
         self.recording_active.load(Ordering::Relaxed)
     }
 

@@ -16,7 +16,9 @@
 [CmdletBinding()]
 param(
     [string]$Root = "",
-    [string]$InstalledExePath = "C:\Program Files\MacroBridge\macrobridge-desktop.exe"
+    [string]$InstalledExePath = "C:\Program Files\MacroBridge\macrobridge-desktop.exe",
+    [string]$SevenZipPath = "",
+    [string]$NsisExtractDir = ""
 )
 
 $ErrorActionPreference = "Stop"
@@ -96,6 +98,58 @@ if (-not (Test-Path -LiteralPath $setupPath)) {
     Write-Host "--- 2. NSIS installer: $setupPath"
     Get-FileFacts "nsis-setup" $setupPath
     if (-not (Test-Signature -Label "NSIS installer" -Path $setupPath)) { $script:failed++ }
+}
+
+# 2b. Installer payload (7-Zip extraction guard): unpack the NSIS installer with 7-Zip and verify
+#     the embedded exe carries the NSS marker and a Valid signature before installation.
+if (-not (Test-Path -LiteralPath $setupPath)) {
+    Write-CheckResult "FAIL" "NSIS installer missing (cannot extract embedded exe): $setupPath"
+} else {
+    if ([string]::IsNullOrWhiteSpace($SevenZipPath)) {
+        $candidates = @(
+            (Join-Path ${env:ProgramFiles} "7-Zip\7z.exe"),
+            (Join-Path ${env:ProgramFiles(x86)} "7-Zip\7z.exe"),
+            "D:\Program Files\7-Zip\7z.exe"
+        ) | Where-Object { $_ -and (Test-Path -LiteralPath $_) }
+        $SevenZipPath = $candidates | Select-Object -First 1
+    }
+    if ([string]::IsNullOrWhiteSpace($SevenZipPath) -or -not (Test-Path -LiteralPath $SevenZipPath)) {
+        Write-CheckResult "SKIP" "7-Zip not found; cannot unpack NSIS installer to verify embedded NSS exe (pass -SevenZipPath)."
+    } else {
+        if ([string]::IsNullOrWhiteSpace($NsisExtractDir)) {
+            $NsisExtractDir = Join-Path $env:TEMP "macrobridge-nsis-extract-verify"
+        }
+        if (Test-Path -LiteralPath $NsisExtractDir) {
+            Remove-Item -LiteralPath $NsisExtractDir -Recurse -Force
+        }
+        New-Item -ItemType Directory -Path $NsisExtractDir -Force | Out-Null
+        Write-Host "--- 2b. NSIS embedded payload: 7-Zip extract $setupPath -> $NsisExtractDir"
+        & $SevenZipPath x -y ("-o" + $NsisExtractDir) $setupPath | Out-Null
+        if ($LASTEXITCODE -ne 0) {
+            Write-CheckResult "FAIL" "7-Zip failed to extract NSIS installer (exit $LASTEXITCODE)."
+            $script:failed++
+        } else {
+            $embeddedExe = Join-Path $NsisExtractDir "macrobridge-desktop.exe"
+            if (-not (Test-Path -LiteralPath $embeddedExe)) {
+                Write-CheckResult "FAIL" "Embedded macrobridge-desktop.exe not found after 7-Zip extraction."
+                $script:failed++
+            } else {
+                Get-FileFacts "nsis-embedded-exe" $embeddedExe
+                $embeddedAscii = Get-AsciiContent -Path $embeddedExe
+                $embeddedHasNss = $embeddedAscii.Contains("__TAURI_BUNDLE_TYPE_VAR_NSS")
+                $embeddedHasUnk = $embeddedAscii.Contains("__TAURI_BUNDLE_TYPE_VAR_UNK")
+                if ($embeddedHasNss) {
+                    Write-CheckResult "PASS" "Embedded NSIS exe contains __TAURI_BUNDLE_TYPE_VAR_NSS."
+                } else {
+                    Write-CheckResult "FAIL" "Embedded NSIS exe is missing __TAURI_BUNDLE_TYPE_VAR_NSS (containsUnk=$embeddedHasUnk)."
+                    $script:failed++
+                }
+                if (-not (Test-Signature -Label "Embedded NSIS exe" -Path $embeddedExe)) {
+                    $script:failed++
+                }
+            }
+        }
+    }
 }
 
 # 3. Installed copy (the real regression guard).

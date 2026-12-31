@@ -104,9 +104,11 @@
 
 ---
 
-## 4. Tauri Command 清单（42 个阶段 0 冻结命令 + 阶段 1～4 增补，共 56 个）
+## 4. Tauri Command 清单（§4.1–4.5 主表 44 个命令 + §4.6 增补索引 12 个命令，共 56 个）
 
 > 说明：阶段 2 增补 2 个幂等命令 `set_key_flash_enabled`（鼠标按键位置实时高亮开关）与 `set_mouse_identification_mode`（方案页按键识别模式开关）；`EngineStatusDto` 追加 `uiAccess: boolean`（默认 false，真实 `TokenUIAccess` 检测值）。其余 42 个命令签名保持冻结不变。
+>
+> 计数口径：§4.1–4.5 主表共 **44** 个命令（阶段 0 冻结 42 个 + 上述阶段 2 增补 2 个）；其余 **12** 个均为后续阶段增补的命令（阶段 1 自动切方案 3 个、阶段 2 XMBC 配置导入 2 个、阶段 3 按键录制器 4 个、阶段 4 按住临时层 3 个），其契约细节记录在 §7.7 对应增补小节，命令名索引见 §4.6。合计 44 + 12 = 56 个，与 `src/types/api.ts` 的 `CommandContractMap` 及 `src-tauri/src/lib.rs` 的 `generate_handler!` 清单一一对应。
 
 以下参数键名与 `src/types/api.ts` 的 `CommandContractMap` 一一对应（`api.ts` 为准）。
 
@@ -178,6 +180,27 @@
 | `cancel_request`（PRD 16.1 明确提及） | `{ requestId: string }` | `null` | 置取消标记（幂等） |
 | `set_key_flash_enabled`（阶段 2 增补） | `{ enabled: boolean }` | `null` | 幂等开启/关闭 `engine://key-flash` 鼠标按键位置高亮推送（旁路观察）：只切换独立 `key_flash_active` 标志并按并集同步钩子离散事件开关；绝不改 `self_test_active`、不取消自检模拟会话、不发引擎控制命令、不动宏总开关、不写配置持久化；仅状态变化时记一条 Info 日志 |
 | `set_mouse_identification_mode`（阶段 2 增补，第 44 个命令） | `{ enabled: boolean }` | `null` | 方案页「按键识别模式」：开启后右键 / 中键 / X1 / X2 只识别并高亮（`engine://key-flash`），屏蔽系统默认行为；左键永不屏蔽。**权威前台门控（ADR 0008）**：仅当主窗口可见、未最小化且前台聚焦时 `enabled=true` 才置位/刷新心跳，失焦/最小化/隐藏到托盘时立即强制关闭（50ms 前台观察线程 + 壳层窗口事件即时触发，日志含“主窗口失去前台”），后台调用为 no-op 且不延心跳。识别消费的 Down 只投 `self_test_tx` 不投引擎；物理 Up 仍投 `self_test_tx` 并额外投引擎 `release_tx`（满则兜底 `normal_tx`）供清理物理状态/取消 holdRepeat，绝不触发新宏。切换独立 `identification_active` 标志并在同一 `sync_lock` 内同步 `hook.set_self_test_enabled(panel \|\| flash \|\| ident)` 与 `hook.set_mouse_identification_enabled(ident)`；前端仅在本窗口前台且停留方案页时保持 5 秒心跳，失焦/隐藏立即停止且不复活外部自动关闭。超过 20 秒未续期由监控线程自动关闭并写 Warning；`enabled=false`、急停、`set_master_enabled`、方案切换成功、热键切方案、隐藏托盘/退出均强制关闭并 `clear_suppression()`；绝不阻塞等待引擎线程，仅状态翻转时写一条 Info 日志 |
+
+### 4.6 增补命令索引（12 个）
+
+以下 12 个命令不在 §4.1–4.5 主表内（主表 44 个 + 本索引 12 个 = 全部 56 个）；完整契约、错误码与语义以 §7.7 对应增补小节及 §8 错误码总表为准，参数键名与返回类型以 `src/types/api.ts` 的 `CommandContractMap` 为准。
+
+| Command | 阶段与简要用途 | `args` → 返回 | 文档位置 |
+|---|---|---|---|
+| `get_auto_switch_status` | 阶段 1（V1.1-2）按应用自动切换：查询启用状态、手动锁定剩余秒、当前前台进程、命中方案与上次切换时间 | `{}` → `AutoSwitchStatusDto` | §7.7「阶段 1 增补：按应用自动切换方案（V1.1-2）」第 1 条 |
+| `unlock_auto_switch` | 阶段 1：立即解除手动锁定并同步重新评估，命中则切换 | `{}` → `AutoSwitchStatusDto` | §7.7「阶段 1 增补：按应用自动切换方案（V1.1-2）」第 2 条 |
+| `update_profile_auto_switch_rule` | 阶段 1：保存方案的自动切换规则（进程名/通配模式与排除路径子串） | `{ profileId, rule }` → `Profile` | §7.7「阶段 1 增补：按应用自动切换方案（V1.1-2）」第 3 条 |
+| `preview_xmbc_config_file` | 阶段 2（V1.1-1）XMBC 配置导入：只读预览 `XMBCSettings.xml`（不修改配置、不运行宏），返回一次性 `previewToken` | `{ path }` → `XmbcConfigPreviewDto` | §7.7「阶段 2 增补：XMBC 完整配置文件导入（V1.1-1）」 |
+| `commit_xmbc_config_import` | 阶段 2：凭一次性 `previewToken` 事务提交导入（只消费后端缓存快照、不重读磁盘，成功失败均消费 token） | `{ previewToken, selections? }` → `XmbcConfigCommitResultDto` | §7.7「阶段 2 增补：XMBC 完整配置文件导入（V1.1-1）」 |
+| `start_recording` | 阶段 3（V1.1-4）按键录制器：开始录制，调用返回即进入 3 秒可取消倒计时 | `{ options? }` → `RecordingStateDto` | §7.7「阶段 3 增补：按键录制器（V1.1-4）」 |
+| `stop_recording` | 阶段 3：停止录制并返回摘要（倒计时中停止视为取消倒计时，不产生可保存结果） | `{}` → `RecordingSummaryDto` | §7.7「阶段 3 增补：按键录制器（V1.1-4）」 |
+| `get_recording_state` | 阶段 3：查询录制状态（`idle` / `countingDown` / `recording` / `stopped`、倒计时剩余、停止热键、忽略统计与警告） | `{}` → `RecordingStateDto` | §7.7「阶段 3 增补：按键录制器（V1.1-4）」 |
+| `save_recorded_macro` | 阶段 3：把已停止的录制结果保存为新宏（倒计时/录制中/空录制/空名称报 `CONFIG_SCHEMA_INVALID`） | `{ name }` → `MacroDetailDto` | §7.7「阶段 3 增补：按键录制器（V1.1-4）」 |
+| `create_profile_layer` | 阶段 4（V1.1-4）按住临时层 / Fn 层：新建临时层（`holdTrigger` 仅允许中键/X1/X2） | `{ profileId, name, holdTrigger }` → `Profile` | §7.7「阶段 4 增补：按住临时层 / Fn 层（V1.1-4）」 |
+| `update_profile_layer` | 阶段 4：更新临时层名称/触发键（不改变层 id 与层内绑定） | `{ profileId, layerId, name, holdTrigger }` → `Profile` | §7.7「阶段 4 增补：按住临时层 / Fn 层（V1.1-4）」 |
+| `delete_profile_layer` | 阶段 4：删除临时层（层 id 不存在报 `LAYER_NOT_FOUND`） | `{ profileId, layerId }` → `Profile` | §7.7「阶段 4 增补：按住临时层 / Fn 层（V1.1-4）」 |
+
+> 备注：阶段 4 未新增其他命令名，仅给主表已有的 `upsert_binding` / `remove_binding` 追加可选 `layerId?` 参数（见 §4.3）；阶段 5（开机自启接线与性能基准）命令数量不变，仍为 56 个。
 
 ---
 

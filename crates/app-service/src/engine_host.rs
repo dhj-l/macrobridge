@@ -9,8 +9,8 @@
 //! - 实时状态通过 `ArcSwap<EngineStatusDto>` 快照提供无锁读取；需确认的命令通过带超时的
 //!   request-reply 通道等待引擎执行并刷新快照后才返回。
 
-use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
-use std::sync::{mpsc, Arc, Mutex};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, AtomicUsize, Ordering};
+use std::sync::{mpsc, Arc, Mutex, Weak};
 use std::time::{Duration, Instant};
 
 use arc_swap::ArcSwap;
@@ -98,6 +98,163 @@ pub fn make_engine_hook_channels() -> (HookEventChannel, HookEventChannel) {
 pub enum HotkeyNavRequest {
     Relative(i32),
     Direct(usize),
+}
+
+/// 非阻塞投递热键方案导航请求：队列满或工作线程已停止时绝不静默丢弃，写 Warning 日志（含动作与原因）。
+/// 返回是否成功入队；从不阻塞引擎线程。
+pub(crate) fn enqueue_hotkey_nav(
+    tx: &Sender<HotkeyNavRequest>,
+    log_hub: &LogHub,
+    req: HotkeyNavRequest,
+) -> bool {
+    match tx.try_send(req) {
+        Ok(()) => true,
+        Err(crossbeam_channel::TrySendError::Full(req)) => {
+            log_hub.warn(
+                Some("HOTKEY_NAV_QUEUE_FULL"),
+                format!(
+                    "热键切换方案请求队列已满，已丢弃本次请求（动作={req:?}，原因=队列容量已满，请降低连按频率）"
+                ),
+            );
+            false
+        }
+        Err(crossbeam_channel::TrySendError::Disconnected(req)) => {
+            log_hub.warn(
+                Some("HOTKEY_NAV_QUEUE_FULL"),
+                format!(
+                    "热键切换方案请求投递失败，已丢弃本次请求（动作={req:?}，原因=热键方案导航工作线程已停止或通道断开）"
+                ),
+            );
+            false
+        }
+    }
+}
+
+/// 运行时同步异步执行器（P2.3）：引擎线程只做非阻塞投递，专用单线程按 FIFO 顺序执行
+/// `RuntimeManager::sync_active_profile()`（其 `sync_lock` 与切方案/restart_all 共用，极端情况
+/// 等待不超过 `DEACTIVATE_WAIT_TIMEOUT=800ms`，绝不能在引擎线程上同步等待）。
+///
+/// 顺序与竞态证明（与 `stop_missing_from_engine` 配合）：
+/// - `pending` 在投递前 +1，worker 执行完 `sync_active_profile()`（内部已把 `StartRuntimeSession`
+///   发送进 `runtime_rx`）后先 `completed += 1` 再 `pending -= 1`（Drop guard 保证 panic 也归还计数）；
+/// - 引擎主循环在 `stop_missing_from_engine` 前按固定顺序读取 `pending` 再读取 `completed`：
+///   `pending == 0` 意味着所有已投递请求都已完成，由 `completed` 的 SeqCst 递增先于 `pending` 归零，
+///   因此随后读到的 `completed` 必然已包含对应完成事件；
+/// - 若 `pending > 0`（请求排队中/执行中）或 `completed` 较上一轮发生变化，本轮跳过
+///   `stop_missing_from_engine`；下一轮主循环先排空 `runtime_rx`（登记新 `StartRuntimeSession`），
+///   之后 `active_ids` 已包含新会话才恢复调用，故不会误杀刚启动的会话。
+/// - 队列容量 1 且满时合并（coalesce）请求：队列中已有一条待执行同步，它执行时会读取最新配置。
+struct RuntimeSyncDispatcher {
+    tx: Option<Sender<()>>,
+    pending: Arc<AtomicUsize>,
+    completed: Arc<AtomicU64>,
+    log_hub: Arc<LogHub>,
+}
+
+struct RuntimeSyncPendingGuard {
+    pending: Arc<AtomicUsize>,
+    completed: Arc<AtomicU64>,
+}
+
+impl RuntimeSyncPendingGuard {
+    fn commit(self) {
+        // 顺序关键：先递增 completed，再在 drop 中递减 pending（见 RuntimeSyncDispatcher 顺序证明）。
+        self.completed.fetch_add(1, Ordering::SeqCst);
+    }
+}
+
+impl Drop for RuntimeSyncPendingGuard {
+    fn drop(&mut self) {
+        self.pending.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+impl RuntimeSyncDispatcher {
+    fn spawn(
+        manager: &Arc<crate::runtime_manager::RuntimeManager>,
+        timer: Arc<HighResWaitTimer>,
+        log_hub: &Arc<LogHub>,
+    ) -> Self {
+        let (tx, rx) = crossbeam_channel::bounded::<()>(1);
+        let pending = Arc::new(AtomicUsize::new(0));
+        let completed = Arc::new(AtomicU64::new(0));
+        let weak = Arc::downgrade(manager);
+        let worker_weak: Weak<crate::runtime_manager::RuntimeManager> = weak.clone();
+        let worker_pending = Arc::clone(&pending);
+        let worker_completed = Arc::clone(&completed);
+        let spawned = std::thread::Builder::new()
+            .name("macrobridge-runtime-sync".to_string())
+            .spawn(move || {
+                while rx.recv().is_ok() {
+                    let guard = RuntimeSyncPendingGuard {
+                        pending: Arc::clone(&worker_pending),
+                        completed: Arc::clone(&worker_completed),
+                    };
+                    let Some(manager) = worker_weak.upgrade() else {
+                        // RuntimeManager 已销毁：guard drop 归还 pending，线程自然退出，不泄漏。
+                        break;
+                    };
+                    manager.sync_active_profile();
+                    guard.commit();
+                    timer.wake();
+                }
+            });
+        match spawned {
+            Ok(_) => Self {
+                tx: Some(tx),
+                pending,
+                completed,
+                log_hub: Arc::clone(log_hub),
+            },
+            Err(err) => {
+                log_hub.warn(
+                    Some("RUNTIME_SYNC_WORKER_FALLBACK"),
+                    format!("创建运行时同步工作线程失败，退回引擎线程同步调用（极端降级）：{err}"),
+                );
+                Self {
+                    tx: None,
+                    pending,
+                    completed,
+                    log_hub: Arc::clone(log_hub),
+                }
+            }
+        }
+    }
+
+    /// 非阻塞请求一次 `sync_active_profile`。队列满时合并（已有请求会读取最新配置）。
+    fn request_sync(&self, manager: &Arc<crate::runtime_manager::RuntimeManager>) {
+        let Some(tx) = &self.tx else {
+            manager.sync_active_profile();
+            return;
+        };
+        // 先登记 pending 再投递：保证 worker 完成递减时不会早于本次递增（计数不会下溢）。
+        self.pending.fetch_add(1, Ordering::SeqCst);
+        match tx.try_send(()) {
+            Ok(()) => {}
+            Err(crossbeam_channel::TrySendError::Full(())) => {
+                // 队列中已有待执行请求，合并即可（它执行时会读取最新配置）。
+                self.pending.fetch_sub(1, Ordering::SeqCst);
+            }
+            Err(crossbeam_channel::TrySendError::Disconnected(())) => {
+                self.pending.fetch_sub(1, Ordering::SeqCst);
+                self.log_hub.warn(
+                    Some("RUNTIME_SYNC_DISPATCH_FAILED"),
+                    "运行时同步工作线程通道已断开，本次运行时同步请求未执行",
+                );
+            }
+        }
+    }
+
+    /// 读取 (pending, completed)：必须先读 pending 再读 completed（顺序证明见类型注释）。
+    fn snapshot(&self) -> (usize, u64) {
+        let pending = self.pending.load(Ordering::SeqCst);
+        let completed = self.completed.load(Ordering::SeqCst);
+        (pending, completed)
+    }
+
+    fn completed(&self) -> u64 {
+        self.completed.load(Ordering::SeqCst)
+    }
 }
 
 pub struct EngineHostContext {
@@ -206,6 +363,7 @@ pub fn send_ctrl_no_wait(
 fn handle_hotkey_action(
     engine: &mut EngineCore,
     ctx: &EngineHostContext,
+    runtime_sync: &RuntimeSyncDispatcher,
     action: HotkeyAction,
     notes: &mut Vec<EngineNotification>,
 ) {
@@ -220,12 +378,18 @@ fn handle_hotkey_action(
             // 热键切方案交给单一串行工作线程执行完整切换事务（持 op_lock → eval_lock、切引擎、
             // 写 active_profile_id、手动锁定、运行时同步），既避免在引擎线程持锁等待回包死锁，
             // 又保证与自动切换评估互斥、快速连按按 FIFO 顺序生效。
-            let _ = ctx
-                .hotkey_nav_tx
-                .try_send(HotkeyNavRequest::Relative(delta));
+            enqueue_hotkey_nav(
+                &ctx.hotkey_nav_tx,
+                &ctx.log_hub,
+                HotkeyNavRequest::Relative(delta),
+            );
         }
         HotkeyAction::DirectProfile(slot) => {
-            let _ = ctx.hotkey_nav_tx.try_send(HotkeyNavRequest::Direct(slot));
+            enqueue_hotkey_nav(
+                &ctx.hotkey_nav_tx,
+                &ctx.log_hub,
+                HotkeyNavRequest::Direct(slot),
+            );
         }
         HotkeyAction::ToggleMaster => {
             let next = !stats.master_enabled;
@@ -252,9 +416,9 @@ fn handle_hotkey_action(
                 "热键切换总开关",
             );
             clear_hook_suppression(&ctx.hook_handle);
-            // 重新开启总开关后立即重建运行时会话（sync_active_profile 非阻塞：只投递控制命令并启动线程）。
+            // 重新开启总开关后异步重建运行时会话（投递到同步工作线程，引擎线程绝不等候 sync_lock）。
             if next {
-                ctx.runtime_manager.sync_active_profile();
+                runtime_sync.request_sync(&ctx.runtime_manager);
             }
         }
         HotkeyAction::EmergencyStop => {
@@ -330,6 +494,11 @@ pub fn run_engine_host(
     let mut seen_task_ids: std::collections::HashSet<String> = std::collections::HashSet::new();
     let mut start_log_at: std::collections::HashMap<String, Instant> =
         std::collections::HashMap::new();
+    // 运行时同步异步工作线程（P2.3）：Weak 持有 RuntimeManager，引擎线程只非阻塞投递。
+    let runtime_sync =
+        RuntimeSyncDispatcher::spawn(&ctx.runtime_manager, ctx.timer.clone(), &ctx.log_hub);
+    // 引擎主循环观察到的最近一次异步同步完成计数（与 pending 配合防止误杀刚启动的会话）。
+    let mut last_sync_completed = runtime_sync.completed();
 
     loop {
         if ctx.shutdown.load(Ordering::Acquire) {
@@ -344,7 +513,7 @@ pub fn run_engine_host(
         for _ in 0..CONTROL_BATCH_LIMIT {
             match hotkey_rx.try_recv() {
                 Ok(action) => {
-                    handle_hotkey_action(&mut engine, &ctx, action, &mut notes);
+                    handle_hotkey_action(&mut engine, &ctx, &runtime_sync, action, &mut notes);
                 }
                 Err(TryRecvError::Empty) => break,
                 Err(TryRecvError::Disconnected) => break,
@@ -431,6 +600,13 @@ pub fn run_engine_host(
                 Err(TryRecvError::Disconnected) => break,
             }
         }
+        // 录制门控（倒计时 + 录制）：每轮在处理 hook 事件前刷新，暂停运行时事件转发/脚本触发；
+        // 停止录制后下一轮自动恢复。Release 事件仍进入引擎清理静态物理状态/取消 holdRepeat。
+        // 说明：仅暂停「由 hook 事件派发的脚本触发」；录制开始前已在执行中的运行时脚本经
+        // runtime_rx 送来的 RuntimeSessionActions 仍按原路径记账本/发送——若在录制期间丢弃这些
+        // 动作，会破坏脚本侧与引擎账本一致性并可能丢失松键导致卡键，因此不在此处截断。
+        engine.set_runtime_events_paused(ctx.input_switches.recording_active());
+
         // 引擎按 Release 优先、普通事件次之的既有顺序处理。
         for ev in &release_events {
             update_physical_mouse_mask(&ctx.physical_mouse, ev);
@@ -459,16 +635,26 @@ pub fn run_engine_host(
         {
             let active_ids: std::collections::HashSet<String> =
                 tasks.iter().map(|t| t.task_id.clone()).collect();
-            ctx.runtime_manager.stop_missing_from_engine(&active_ids);
+            // 异步同步竞态防护（顺序证明见 RuntimeSyncDispatcher 注释）：
+            // 先读 pending 再读 completed；若仍有未完成同步，或自上一轮后有 sync 新完成
+            // （其 StartRuntimeSession 可能在本轮 runtime_rx 排空之后才入队），本轮跳过
+            // stop_missing_from_engine，下一轮已先排空 runtime_rx 登记新会话后再检查。
+            let (sync_pending, sync_completed) = runtime_sync.snapshot();
+            let sync_settling = sync_pending > 0 || sync_completed != last_sync_completed;
+            last_sync_completed = sync_completed;
+            if !sync_settling {
+                ctx.runtime_manager.stop_missing_from_engine(&active_ids);
+            }
         }
-        // 总开关重新开启 / 急停恢复后重建运行时会话：引擎从不可接受→可接受状态时同步一次。
-        // 必须在 stop_missing_from_engine 之后执行：新会话的 StartRuntimeSession 会在下一轮
-        // runtime_rx 排空时登记进引擎，届时 active_ids 已包含它，不会被误停。
+        // 总开关重新开启 / 急停恢复后重建运行时会话：引擎从不可接受→可接受状态时异步同步一次。
+        // 投递到同步工作线程（引擎线程不阻塞）；新会话的 StartRuntimeSession 入队后由
+        // timer.wake 唤醒下一轮主循环在 1.5 步登记，期间的 stop_missing 由上面的 pending/epoch
+        // 检查保守跳过，绝不会误杀刚启动的会话。
         let runtime_accepting = stats.master_enabled
             && !stats.emergency_stopped
             && stats.run_state == EngineRunState::Running;
         if runtime_accepting && !last_runtime_accepting {
-            ctx.runtime_manager.sync_active_profile();
+            runtime_sync.request_sync(&ctx.runtime_manager);
         }
         last_runtime_accepting = runtime_accepting;
         log_macro_task_starts(&ctx, &tasks, &mut seen_task_ids, &mut start_log_at);
@@ -662,6 +848,8 @@ pub fn run_engine_host(
         let _ = ctx.timer.wait_until(timeout);
     }
 
+    // 结束即释放投递端：同步工作线程处理完当前请求后会因通道断开而自然退出，不泄漏线程。
+    drop(runtime_sync);
     // 线程退出兜底：确保所有账本释放（正常停机外层已先发送 SetMasterEnabled(false)/EmergencyStop）。
     let mut final_notes = Vec::new();
     engine.handle_control(EngineControlCommand::EmergencyStop, &mut final_notes);
@@ -987,6 +1175,50 @@ mod tests {
             outcome,
             duration_ms: 123,
         }
+    }
+
+    #[test]
+    fn hotkey_nav_queue_full_logs_warning_with_action_and_reason() {
+        let hub = LogHub::new(None);
+        let (tx, rx) = crossbeam_channel::bounded::<HotkeyNavRequest>(1);
+        assert!(enqueue_hotkey_nav(
+            &tx,
+            &hub,
+            HotkeyNavRequest::Relative(-1)
+        ));
+        // 队列已满（容量 1）：不得静默丢弃，必须写 Warning 且保留既有请求 FIFO 顺序。
+        assert!(!enqueue_hotkey_nav(&tx, &hub, HotkeyNavRequest::Direct(3)));
+        let logs = hub.recent(20);
+        let warn = logs
+            .iter()
+            .find(|l| l.code.as_deref() == Some("HOTKEY_NAV_QUEUE_FULL"))
+            .expect("队列满必须记录 HOTKEY_NAV_QUEUE_FULL Warning");
+        assert_eq!(warn.level, LogLevel::Warning);
+        assert!(warn.message.contains("Direct(3)"), "{}", warn.message);
+        assert!(warn.message.contains("队列"), "{}", warn.message);
+        assert!(warn.message.contains("原因"), "{}", warn.message);
+        assert_eq!(rx.try_recv().unwrap(), HotkeyNavRequest::Relative(-1));
+        assert!(rx.try_recv().is_err(), "被丢弃的请求不得入队");
+    }
+
+    #[test]
+    fn hotkey_nav_disconnected_logs_warning_instead_of_masking() {
+        let hub = LogHub::new(None);
+        let (tx, rx) = crossbeam_channel::bounded::<HotkeyNavRequest>(1);
+        drop(rx);
+        assert!(!enqueue_hotkey_nav(
+            &tx,
+            &hub,
+            HotkeyNavRequest::Relative(1)
+        ));
+        let logs = hub.recent(20);
+        let warn = logs
+            .iter()
+            .find(|l| l.code.as_deref() == Some("HOTKEY_NAV_QUEUE_FULL"))
+            .expect("通道断开必须记录 Warning 不得静默");
+        assert_eq!(warn.level, LogLevel::Warning);
+        assert!(warn.message.contains("Relative(1)"), "{}", warn.message);
+        assert!(warn.message.contains("断开"), "{}", warn.message);
     }
 
     #[test]

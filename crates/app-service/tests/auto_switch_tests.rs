@@ -319,10 +319,14 @@ fn hotkey_switch_holds_eval_lock_and_is_not_overridden_by_auto_evaluation() {
     h.service
         .dispatch_hotkey_action(HotkeyAction::DirectProfile(2))
         .unwrap();
-    wait_until("热键直达办公方案并设置手动锁定", 2_000, || {
-        active_profile_id(&h.service) == p_office
-            && h.service.get_auto_switch_status().unwrap().locked
-    });
+    wait_until(
+        "热键直达办公方案并设置手动锁定",
+        2_000,
+        || {
+            active_profile_id(&h.service) == p_office
+                && h.service.get_auto_switch_status().unwrap().locked
+        },
+    );
     let auto = h.service.get_auto_switch_status().unwrap();
     assert!(auto.locked, "热键切换属于手动切换，必须设置手动锁定");
     std::thread::sleep(Duration::from_millis(350));

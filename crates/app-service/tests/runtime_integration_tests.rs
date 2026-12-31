@@ -12,10 +12,10 @@ use app_service::{
 };
 use core_types::{
     Binding, ExecutionMode, HookEvent, InputAction, MacroMouseButton, ParseOptions,
-    PhysicalMouseButton, PlaybackMode, SaveCandidateItem, SaveCandidatesRequest, SourceInput,
-    TriggerSpec,
+    PhysicalMouseButton, PlaybackMode, RecordingPhaseDto, SaveCandidateItem, SaveCandidatesRequest,
+    SourceInput, TriggerSpec,
 };
-use engine::test_support::MockInputSink;
+use engine::test_support::{MockClock, MockInputSink};
 
 const G102_SOURCE: &str = include_str!("../../../fixtures/ghub-lua/runtime/G102_Standard_113.lua");
 
@@ -679,6 +679,73 @@ fn real_harness() -> Harness {
     h
 }
 
+/// 可注入 MockClock 的真实运行时会话宿主（录制器倒计时/时间戳可控，运行时脚本真实线程执行）。
+fn recording_runtime_harness() -> (Harness, MockClock) {
+    let sink = MockInputSink::new();
+    let events = Arc::new(RecordingEventSink::default());
+    let clock = MockClock::from_millis(10_000);
+    let dir = tempfile::tempdir().expect("tempdir");
+    let service = AppService::start(AppServiceOptions {
+        data_dir: dir.path().to_path_buf(),
+        input_sink: Some(Box::new(sink.clone())),
+        enable_os_hooks: false,
+        enable_os_hotkeys: false,
+        enable_disk_logging: false,
+        clock: Some(clock.as_clock_arc()),
+        event_sink: events.clone(),
+        shell_hooks: Arc::new(NoopShellHooks),
+        // 非自身窗口在前台：普通键鼠事件正常录入（不被 self_window 忽略）。
+        main_window_foreground_check: Arc::new(|| false),
+        ui_access_override: None,
+        runtime_test_options: Some(RuntimeTestOptions {
+            virtual_time: false,
+            on_virtual_sleep: None,
+        }),
+        foreground_provider: None,
+        auto_switch_lock_override: None,
+        startup_item_writer: None,
+    })
+    .expect("start app-service with mock clock");
+    (
+        Harness {
+            service,
+            sink,
+            _dir: dir,
+        },
+        clock,
+    )
+}
+
+fn inject_mouse_at(service: &AppService, button: PhysicalMouseButton, down: bool, ts_ms: u64) {
+    service.inject_physical_event(HookEvent::mouse_button(
+        button,
+        down,
+        false,
+        false,
+        ts_ms.saturating_mul(1_000),
+    ));
+}
+
+fn import_static_xmbc_macro(service: &AppService, text: &str, name: &str) -> String {
+    let input = source_input(text, None);
+    let adapter_id = source_xmbc::ADAPTER_ID.to_string();
+    let options = ParseOptions::default();
+    let saved = service
+        .save_macro_candidates(SaveCandidatesRequest {
+            input,
+            adapter_id,
+            options,
+            items: vec![SaveCandidateItem {
+                candidate_key: "xmbc:main".to_string(),
+                name: Some(name.to_string()),
+            }],
+        })
+        .expect("save static xmbc macro");
+    assert_eq!(saved.len(), 1);
+    assert_eq!(saved[0].execution_mode, ExecutionMode::StaticIr);
+    saved[0].id.clone()
+}
+
 fn wait_mask_clear(service: &AppService, button: PhysicalMouseButton) {
     wait_until("physical mouse mask cleared", 1_000, || {
         (service.runtime_physical_mouse_mask() & (1 << button.index())) == 0
@@ -903,9 +970,275 @@ end
         started.elapsed()
     );
     let logs = recent_log_text(&h.service);
+    // 精确断言顶层加载被取消的专用日志，避免被任意 LUA_RUNTIME 日志误判通过；
+    // 同时排除「加载失败/顶层超时」等其它路径日志。
     assert!(
-        logs.contains("加载阶段被取消") || logs.contains("LUA_RUNTIME"),
+        logs.contains("沙箱运行时脚本「顶层死循环脚本」在加载阶段被取消，会话已结束"),
         "logs={logs}"
     );
+    assert!(!logs.contains("LUA_RUNTIME_LOAD_FAILED"), "logs={logs}");
+    assert!(!logs.contains("LUA_RUNTIME_TIME_LIMIT"), "logs={logs}");
+    assert!(!logs.contains("顶层代码执行超过时长上限"), "logs={logs}");
     h.sink.assert_no_stuck_inputs();
+}
+
+#[test]
+fn recording_pauses_runtime_release_trigger_and_resumes_after_stop() {
+    let (h, clock) = recording_runtime_harness();
+    let script = r#"
+local cfg = { x = 1 }
+function OnEvent(event, arg)
+  if arg == 4 and (event == "MOUSE_BUTTON_PRESSED" or event == "MOUSE_BUTTON_RELEASED") then
+    PressKey("a")
+    ReleaseKey("a")
+  end
+end
+"#;
+    let macro_id = import_runtime_macro(
+        &h.service,
+        script,
+        Some("record_gate_runtime.lua"),
+        "录制门控脚本",
+    );
+    let profile_id = h.service.list_profiles().unwrap().active_profile_id;
+    bind_button(&h.service, &profile_id, PhysicalMouseButton::X1, &macro_id);
+    h.service.set_master_enabled(true).unwrap();
+    wait_until("runtime session started", 2_000, || {
+        h.service.runtime_active_session_count() == 1
+    });
+
+    // 录制前：X1 按下/抬起触发运行时脚本（每次事件 2 个动作，共 4 个）。
+    let t0 = clock.now_ms();
+    inject_mouse_at(&h.service, PhysicalMouseButton::X1, true, t0 + 10);
+    inject_mouse_at(&h.service, PhysicalMouseButton::X1, false, t0 + 50);
+    wait_until("baseline runtime actions", 2_000, || {
+        h.sink.all_actions().len() >= 4
+    });
+    assert_eq!(h.sink.all_actions().len(), 4, "{:?}", h.sink.all_actions());
+    h.sink.clear_recorded();
+
+    // 开始录制：倒计时阶段门控也为 true。
+    let st = h.service.start_recording(None).unwrap();
+    assert_eq!(st.phase, RecordingPhaseDto::CountingDown);
+    assert!(!st.recording);
+    let t1 = clock.now_ms();
+    inject_mouse_at(&h.service, PhysicalMouseButton::X1, true, t1 + 100);
+    inject_mouse_at(&h.service, PhysicalMouseButton::X1, false, t1 + 140);
+    std::thread::sleep(Duration::from_millis(180));
+    assert!(
+        h.sink.all_actions().is_empty(),
+        "倒计时期间运行时 Release 不得触发脚本动作：{:?}",
+        h.sink.all_actions()
+    );
+    assert_eq!(h.service.get_recording_state().unwrap().action_count, 0);
+
+    // 进入录制阶段：按下/抬起 X1 时运行时脚本仍不得产生动作，但录制器正常记录该鼠标动作。
+    clock.advance_ms(3_000);
+    let state = h.service.get_recording_state().unwrap();
+    assert_eq!(state.phase, RecordingPhaseDto::Recording);
+    assert!(state.recording);
+    let t2 = clock.now_ms();
+    inject_mouse_at(&h.service, PhysicalMouseButton::X1, true, t2 + 100);
+    inject_mouse_at(&h.service, PhysicalMouseButton::X1, false, t2 + 140);
+    wait_until("X1 recorded during recording", 2_000, || {
+        h.service.get_recording_state().unwrap().action_count == 1
+    });
+    std::thread::sleep(Duration::from_millis(220));
+    assert!(
+        h.sink.all_actions().is_empty(),
+        "录制期间运行时脚本不得产生任何动作：{:?}",
+        h.sink.all_actions()
+    );
+    assert_eq!(h.service.runtime_active_session_count(), 1);
+    let summary = h.service.stop_recording().unwrap();
+    assert_eq!(
+        summary.action_count, 1,
+        "录制本身必须正常记录 X1：{summary:?}"
+    );
+
+    // 停止录制后：再次按下/抬起 X1，运行时宏恢复产生动作。
+    h.sink.clear_recorded();
+    let t3 = clock.now_ms();
+    inject_mouse_at(&h.service, PhysicalMouseButton::X1, true, t3 + 200);
+    inject_mouse_at(&h.service, PhysicalMouseButton::X1, false, t3 + 240);
+    wait_until("runtime macro resumes after stop", 2_000, || {
+        h.sink.all_actions().len() >= 4
+    });
+    std::thread::sleep(Duration::from_millis(100));
+    assert_eq!(
+        h.sink.all_actions().len(),
+        4,
+        "停止录制后运行时脚本应恢复：{:?}",
+        h.sink.all_actions()
+    );
+    h.sink.assert_no_stuck_inputs();
+
+    // 清理：关闭总开关并等待会话回收。
+    h.service.set_master_enabled(false).unwrap();
+    wait_until("runtime session stopped on cleanup", 2_000, || {
+        h.service.runtime_active_session_count() == 0
+    });
+}
+
+#[test]
+fn toggle_master_hotkey_async_sync_restores_runtime_macro() {
+    use win_platform::hotkey::HotkeyAction;
+
+    let h = virtual_harness();
+    let script = r#"
+local cfg = { x = 1 }
+function OnEvent(event, arg)
+  if event == "MOUSE_BUTTON_PRESSED" and arg == 4 then
+    PressKey("a")
+    ReleaseKey("a")
+  end
+end
+"#;
+    let macro_id =
+        import_runtime_macro(&h.service, script, Some("hotkey_sync.lua"), "热键同步脚本");
+    let profile_id = h.service.list_profiles().unwrap().active_profile_id;
+    bind_button(&h.service, &profile_id, PhysicalMouseButton::X1, &macro_id);
+
+    // 热键开启总开关：经异步同步工作线程重建运行时会话（P2.3 引擎线程不阻塞等待 sync_lock）。
+    h.service
+        .dispatch_hotkey_action(HotkeyAction::ToggleMaster)
+        .unwrap();
+    wait_until(
+        "hotkey toggle master on restores runtime session",
+        2_000,
+        || {
+            h.service.get_engine_status().unwrap().master_enabled
+                && h.service.runtime_active_session_count() == 1
+        },
+    );
+    inject_mouse(&h.service, PhysicalMouseButton::X1, true);
+    wait_until(
+        "runtime macro triggers after hotkey toggle on",
+        2_000,
+        || h.sink.all_actions().len() >= 2,
+    );
+    inject_mouse(&h.service, PhysicalMouseButton::X1, false);
+    h.sink.assert_no_stuck_inputs();
+
+    // 热键关闭再开启：会话异步重建并可再次触发（验证 stop_missing 不误杀异步启动的会话）。
+    h.service
+        .dispatch_hotkey_action(HotkeyAction::ToggleMaster)
+        .unwrap();
+    wait_until(
+        "hotkey toggle master off stops runtime session",
+        2_000,
+        || {
+            !h.service.get_engine_status().unwrap().master_enabled
+                && h.service.runtime_active_session_count() == 0
+        },
+    );
+    h.service
+        .dispatch_hotkey_action(HotkeyAction::ToggleMaster)
+        .unwrap();
+    wait_until(
+        "hotkey toggle master on again restores runtime session",
+        2_000,
+        || {
+            h.service.get_engine_status().unwrap().master_enabled
+                && h.service.runtime_active_session_count() == 1
+        },
+    );
+    h.sink.clear_recorded();
+    inject_mouse(&h.service, PhysicalMouseButton::X1, true);
+    wait_until(
+        "runtime macro triggers after hotkey re-enable",
+        2_000,
+        || h.sink.all_actions().len() >= 2,
+    );
+    inject_mouse(&h.service, PhysicalMouseButton::X1, false);
+    h.sink.assert_no_stuck_inputs();
+    h.service.set_master_enabled(false).unwrap();
+}
+
+#[test]
+fn mixed_pair_binding_task_macro_id_belongs_to_static_release_side() {
+    let h = virtual_harness();
+    let runtime_src = r#"
+local cfg = { x = 1 }
+function OnEvent(event, arg)
+  if event == "KEY_PRESSED" and arg == 999 then
+    Sleep(1)
+  end
+end
+"#;
+    let runtime_id = import_runtime_macro(
+        &h.service,
+        runtime_src,
+        Some("mixed_pair_runtime.lua"),
+        "运行时按下脚本",
+    );
+    let release_id =
+        import_static_xmbc_macro(&h.service, "{PRESS}f{RELEASE}f{WAITMS:300}", "静态松开宏");
+    let profile_id = h.service.list_profiles().unwrap().active_profile_id;
+    let mut b = Binding::new(
+        "bind-mixed-pair-x1",
+        TriggerSpec::mouse(PhysicalMouseButton::X1),
+        PlaybackMode::PressReleasePair,
+    );
+    b.on_press_macro_id = Some(runtime_id.clone());
+    b.on_release_macro_id = Some(release_id.clone());
+    b.block_original = true;
+    h.service.upsert_binding(profile_id, b).unwrap();
+    h.service.set_master_enabled(true).unwrap();
+    wait_until("runtime session started", 2_000, || {
+        h.service.runtime_active_session_count() == 1
+    });
+
+    inject_mouse(&h.service, PhysicalMouseButton::X1, true);
+    wait_until("mixed pair static task spawned", 2_000, || {
+        h.service
+            .list_running_tasks()
+            .unwrap()
+            .iter()
+            .any(|t| t.mode == PlaybackMode::PressReleasePair)
+    });
+    let tasks = h.service.list_running_tasks().unwrap();
+    let pair_task = tasks
+        .iter()
+        .find(|t| t.mode == PlaybackMode::PressReleasePair)
+        .expect("成对绑定静态侧任务");
+    assert_eq!(
+        pair_task.macro_id.as_deref(),
+        Some(release_id.as_str()),
+        "运行时 onPress + 静态 onRelease 混用时，静态侧任务摘要必须归属静态 onRelease 宏"
+    );
+    assert_ne!(
+        pair_task.macro_id.as_deref(),
+        Some(runtime_id.as_str()),
+        "不得取运行时 onPress 宏 ID"
+    );
+    assert!(
+        !pair_task.macro_name.contains("运行时按下脚本"),
+        "任务显示名不得取自运行时宏：{}",
+        pair_task.macro_name
+    );
+
+    // 静态 onRelease 侧仍必须正常执行（修复不得破坏既有功能）。
+    let started = Instant::now();
+    inject_mouse(&h.service, PhysicalMouseButton::X1, false);
+    wait_until("static onRelease program executes", 2_000, || {
+        !h.sink.all_actions().is_empty()
+    });
+    wait_until(
+        "mixed pair run finished with static macro id",
+        2_500,
+        || {
+            h.service
+                .recent_runs_snapshot()
+                .iter()
+                .any(|s| s.macro_id.as_deref() == Some(release_id.as_str()))
+        },
+    );
+    assert!(
+        started.elapsed() < Duration::from_millis(2_000),
+        "静态松开宏不应长时间挂起：{:?}",
+        started.elapsed()
+    );
+    h.sink.assert_no_stuck_inputs();
+    h.service.set_master_enabled(false).unwrap();
 }

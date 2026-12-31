@@ -1,7 +1,8 @@
 //! 按键录制器核心（阶段 3 V1.1-4 + 验收修复）：纯状态机，输入为归一化 `HookEvent`，不依赖 OS 钩子，便于单测。
 //!
 //! 规则：
-//! - 开始录制先进入 3 秒可取消倒计时（`COUNTDOWN_MS`），倒计时期间不录制任何事件；
+//! - 开始录制先进入 3 秒可取消倒计时（`COUNTDOWN_MS`），倒计时期间不录制任何普通事件，但仍跟踪
+//!   修饰键按下/抬起状态并识别全局停止/急停热键（倒计时中按停止/急停热键直接结束倒计时且无可保存结果）；
 //! - 忽略注入/自身注入事件（计入 `injected`）；忽略未配对抬起（`unmatched_up`）；本软件自身窗口处于前台时
 //!   的点击（如点击「停止录制」按钮）计入 `self_window` 不录入（切到目标应用后正常录制）；
 //! - 键盘：短按且无按键重叠 → `key_tap`；按住超过 500ms 或与其它按键重叠（组合键如 Shift+A、Ctrl+C）→
@@ -13,7 +14,8 @@
 //!   （`Cancel`）以及总开关 `Ctrl+Alt+M` 不进入录制结果；前两者通过 `take_hotkey_action` 通知宿主；
 //! - 内置忽略系统组合热键（Alt+Tab、Alt+F4、Alt+Esc、Ctrl+Shift+Esc、Ctrl+Alt+Del、Win 组合）以及
 //!   可配置的额外忽略键名（`ignored_keys`）；
-//! - 相邻相同短按且空闲间隔 ≤ `merge_gap_ms` 合并为 `RepeatTimes { count, steps: [tap] }`；
+//! - 相邻相同短按且空闲间隔 ≤ `merge_gap_ms` 合并为 `RepeatTimes { count, steps: [tap] }`（仅限短按
+//!   且无按键重叠的连击；存在重叠或长按的按键不合并，按各自真实时间生成 `key_down`/延迟/`key_up`）；
 //! - 动作间空闲间隔生成 `DelayMs`（上限 600,000ms，截断时写入 Warning）；达到最大时长或最大动作数自动停止并
 //!   标记 `truncated`（最大时长由 `tick`/`state(now)` 驱动，即使没有新事件也会自动停止）；
 //! - 未检测到抬起的按下在结束/停止时不生成卡键（丢弃并警告，计入 `unmatched_down`）。
@@ -558,11 +560,56 @@ impl Recorder {
         self.on_hook_event_ex(ev, false);
     }
 
+    /// 倒计时阶段事件处理：普通事件一律不录入（也不计入 ignored 统计），但跟踪修饰键按下/抬起
+    /// 状态（供进入 Recording 后识别「先按住修饰键、后按 F11/F12」的热键顺序），并识别停止/急停热键。
+    fn on_countdown_event(&mut self, ev: &HookEvent, _own_window: bool) {
+        if ev.is_injected() || ev.is_self_injected() {
+            return;
+        }
+        match ev.kind {
+            HookEventKind::KeyDown => {
+                let vk = ev.code;
+                if let Some(control) = control_hotkey(vk, &self.pressed_vks) {
+                    if let Some(action) = control {
+                        match action {
+                            RecorderHotkeyAction::Stop => {
+                                // 倒计时中按停止热键：结束倒计时为「已停止且无可保存结果」，不进入 Recording。
+                                self.finish_countdown_without_result();
+                            }
+                            RecorderHotkeyAction::Cancel => {
+                                // 倒计时中按急停热键：取消倒计时回到空闲。
+                                self.cancel();
+                            }
+                        }
+                        self.hotkey_action = Some(action);
+                    }
+                    return;
+                }
+                if is_modifier_vk(vk) {
+                    self.pressed_vks.insert(vk);
+                }
+            }
+            HookEventKind::KeyUp => {
+                let vk = ev.code;
+                if is_modifier_vk(vk) {
+                    self.pressed_vks.remove(&vk);
+                }
+            }
+            _ => {}
+        }
+    }
+
     /// 输入一个钩子事件。`own_window=true` 表示本软件自身窗口当前处于前台：
     /// 普通点击/按键不录入（避免「停止录制」按钮点击进入结果），但全局停止/急停热键仍会被识别。
+    /// 倒计时阶段通过 `on_countdown_event` 仅处理修饰键跟踪与停止/急停热键。
     pub fn on_hook_event_ex(&mut self, ev: &HookEvent, own_window: bool) {
-        if self.phase != Phase::Recording {
-            return;
+        match self.phase {
+            Phase::Recording => {}
+            Phase::CountingDown { .. } => {
+                self.on_countdown_event(ev, own_window);
+                return;
+            }
+            Phase::Idle | Phase::Stopped => return,
         }
         if ev.is_injected() || ev.is_self_injected() {
             self.bump_ignored("injected", 1);
@@ -800,19 +847,20 @@ impl Recorder {
             .map(|i| Recorder::key_overlaps(&actions, i))
             .collect();
 
-        // 相邻同目标短按（间隔 ≤ merge_gap_ms）合并为 RepeatTimes。
+        // 相邻同目标短按（间隔 ≤ merge_gap_ms）合并为 RepeatTimes；仅限组内所有动作都是
+        // 短按且无按键重叠（`!key_overlap`），存在重叠/长按的按键不合并以保留全部动作与时间。
         let mut units: Vec<(usize, u32, u64)> = Vec::new();
         let mut idx = 0usize;
         while idx < actions.len() {
             let first = &actions[idx];
             let mut count: u32 = 1;
             let mut group_last_end = first.end_ms();
-            if first.is_short_tap() {
+            if first.is_short_tap() && !key_overlap[idx] {
                 let target = first.tap_target();
                 let mut j = idx + 1;
                 while j < actions.len() {
                     let next = &actions[j];
-                    if !next.is_short_tap() || next.tap_target() != target {
+                    if !next.is_short_tap() || next.tap_target() != target || key_overlap[j] {
                         break;
                     }
                     let gap = next.start_ms().saturating_sub(group_last_end);
@@ -988,6 +1036,15 @@ impl Recorder {
         self.phase = Phase::Stopped;
     }
 
+    /// 倒计时阶段结束且不产生可保存结果：清空缓冲并进入 `Stopped`（空摘要、空 IR）。
+    fn finish_countdown_without_result(&mut self) {
+        self.reset_buffers();
+        let summary = empty_summary(&self.options);
+        self.summary = Some(summary);
+        self.program = Some(IrProgram::sequence(Vec::new()));
+        self.phase = Phase::Stopped;
+    }
+
     /// 停止录制并返回摘要；未开始录制返回 `CONFIG_SCHEMA_INVALID`。
     /// 倒计时阶段停止视为取消倒计时：不产生可保存的录制结果（返回 0 动作摘要）。
     pub fn stop(&mut self, now_ms: u64) -> Result<RecordingSummaryDto, Diagnostic> {
@@ -997,12 +1054,11 @@ impl Recorder {
                 "当前没有进行中的按键录制",
             )),
             Phase::CountingDown { .. } => {
-                self.reset_buffers();
-                let summary = empty_summary(&self.options);
-                self.summary = Some(summary.clone());
-                self.program = Some(IrProgram::sequence(Vec::new()));
-                self.phase = Phase::Stopped;
-                Ok(summary)
+                self.finish_countdown_without_result();
+                Ok(self
+                    .summary
+                    .clone()
+                    .unwrap_or_else(|| empty_summary(&self.options)))
             }
             Phase::Recording => {
                 self.finalize(now_ms.max(self.last_event_ms), false);
@@ -1810,5 +1866,276 @@ mod tests {
         let summary = r.stop(100).unwrap();
         assert_eq!(summary.ignored_breakdown.get("overflow").copied(), Some(7));
         assert!(summary.warnings.iter().any(|w| w.contains("通道已满")));
+    }
+
+    // ===== 复核修复：倒计时热键/修饰键跟踪 + 重叠连按合并丢动作 =====
+
+    #[test]
+    fn countdown_stop_hotkey_ends_countdown_without_recording_or_result() {
+        for options in [
+            RecorderOptions::default(),
+            RecorderOptions {
+                countdown_ms: 1_500,
+                ..RecorderOptions::default()
+            },
+        ] {
+            let mut r = Recorder::new();
+            r.start(1_000, options);
+            assert_eq!(r.state(1_100).phase, RecordingPhaseDto::CountingDown);
+            // 倒计时中注入 Ctrl/Alt/Shift/F11
+            r.on_hook_event(&key_down(0xA2, 0x1D, 1_200));
+            r.on_hook_event(&key_down(0xA4, 0x38, 1_210));
+            r.on_hook_event(&key_down(0xA0, 0x2A, 1_220));
+            r.on_hook_event(&key_down(VK_F11, 0x57, 1_230));
+            assert_eq!(r.take_hotkey_action(), Some(RecorderHotkeyAction::Stop));
+            assert!(!r.is_recording(), "倒计时中按停止热键不得进入 Recording");
+            assert!(!r.is_active());
+            let st = r.state(1_250);
+            assert_eq!(st.phase, RecordingPhaseDto::Stopped);
+            assert!(!st.recording);
+            assert!(!st.has_recording);
+            assert_eq!(st.action_count, 0);
+            assert!(!r.has_savable_recording());
+            assert!(r.take_savable().is_none());
+            // 热键抬起事件及后续时间推进都不会进入 Recording 或产生可保存结果
+            r.on_hook_event(&key_up(VK_F11, 0x57, 1_240));
+            r.on_hook_event(&key_up(0xA0, 0x2A, 1_250));
+            r.on_hook_event(&key_up(0xA4, 0x38, 1_260));
+            r.on_hook_event(&key_up(0xA2, 0x1D, 1_270));
+            let st = r.state(60_000);
+            assert_eq!(st.phase, RecordingPhaseDto::Stopped);
+            assert!(!st.recording);
+            assert!(!st.has_recording);
+            assert_eq!(st.action_count, 0);
+            assert!(r.take_savable().is_none());
+            // 宿主按既有约定收到 Stop 后调用 stop：仍为 0 动作空摘要且不可保存
+            let summary = r.stop(60_100).expect("stop in stopped");
+            assert_eq!(summary.action_count, 0);
+            assert!(!r.has_savable_recording());
+            assert!(r.take_savable().is_none());
+        }
+    }
+
+    #[test]
+    fn countdown_cancel_hotkey_cancels_without_recording_or_result() {
+        let mut r = Recorder::new();
+        r.start(1_000, RecorderOptions::default());
+        assert_eq!(r.state(1_050).phase, RecordingPhaseDto::CountingDown);
+        // 倒计时中注入 Ctrl/Alt/Shift/F12
+        r.on_hook_event(&key_down(0xA2, 0x1D, 1_100));
+        r.on_hook_event(&key_down(0xA4, 0x38, 1_110));
+        r.on_hook_event(&key_down(0xA0, 0x2A, 1_120));
+        r.on_hook_event(&key_down(VK_F12, 0x58, 1_130));
+        // 与 take_hotkey_action 约定一致：返回 Cancel；录制器已取消倒计时（Idle，无可保存结果）
+        assert_eq!(r.take_hotkey_action(), Some(RecorderHotkeyAction::Cancel));
+        assert!(!r.is_active());
+        assert!(!r.is_recording());
+        assert!(!r.has_savable_recording());
+        assert!(r.take_savable().is_none());
+        let st = r.state(1_150);
+        assert_eq!(st.phase, RecordingPhaseDto::Idle);
+        assert!(!st.recording);
+        assert!(!st.has_recording);
+        // 宿主收到 Cancel 后调用 cancel()（幂等），仍回到空闲且无可保存结果
+        r.cancel();
+        assert!(!r.is_active());
+        assert!(!r.has_savable_recording());
+        assert!(r.take_savable().is_none());
+        // 热键抬起与后续时间推进都不会再进入 Recording
+        r.on_hook_event(&key_up(VK_F12, 0x58, 1_140));
+        r.on_hook_event(&key_up(0xA0, 0x2A, 1_150));
+        r.on_hook_event(&key_up(0xA4, 0x38, 1_160));
+        r.on_hook_event(&key_up(0xA2, 0x1D, 1_170));
+        let st = r.state(10_000);
+        assert_eq!(st.phase, RecordingPhaseDto::Idle);
+        assert!(!st.recording);
+        assert_eq!(st.action_count, 0);
+        assert_eq!(st.ignored_count, 0);
+        assert!(r.take_savable().is_none());
+    }
+
+    #[test]
+    fn modifiers_held_during_countdown_then_f11_after_recording_stops_without_residue() {
+        let mut r = Recorder::new();
+        r.start(1_000, RecorderOptions::default()); // 倒计时至 4_000
+        assert_eq!(r.state(1_100).phase, RecordingPhaseDto::CountingDown);
+        // 倒计时期间先按住 Ctrl/Alt/Shift：不录入、无可保存结果
+        r.on_hook_event(&key_down(0xA2, 0x1D, 1_500));
+        r.on_hook_event(&key_down(0xA4, 0x38, 1_510));
+        r.on_hook_event(&key_down(0xA0, 0x2A, 1_520));
+        assert_eq!(r.take_hotkey_action(), None);
+        assert_eq!(r.state(1_600).phase, RecordingPhaseDto::CountingDown);
+        assert_eq!(r.actions.len(), 0);
+        assert!(!r.has_savable_recording());
+        // 倒计时结束进入 Recording：之前按住的修饰键仍被跟踪
+        assert_eq!(r.state(4_000).phase, RecordingPhaseDto::Recording);
+        assert!(r.is_recording());
+        // 录制中正常短按 A（修饰键保持按住）
+        r.on_hook_event(&key_down(0x41, 0x1E, 4_100));
+        r.on_hook_event(&key_up(0x41, 0x1E, 4_140));
+        // 再按 F11：结合倒计时期间已按住的 Ctrl/Alt/Shift，仍识别为停止热键
+        r.on_hook_event(&key_down(VK_F11, 0x57, 4_200));
+        assert_eq!(r.take_hotkey_action(), Some(RecorderHotkeyAction::Stop));
+        r.on_hook_event(&key_up(VK_F11, 0x57, 4_210));
+        r.on_hook_event(&key_up(0xA0, 0x2A, 4_220));
+        r.on_hook_event(&key_up(0xA4, 0x38, 4_230));
+        r.on_hook_event(&key_up(0xA2, 0x1D, 4_240));
+        let summary = r.stop(4_300).expect("summary");
+        assert_eq!(
+            summary.action_count, 1,
+            "热键及倒计时中按住的修饰键不得残留：{summary:?}"
+        );
+        let steps = steps_of(&r);
+        assert_eq!(
+            steps,
+            vec![IrNode::KeyTap {
+                key: KeyRef::named("A"),
+                hold_ms: Some(40)
+            }]
+        );
+        assert!(r.has_savable_recording());
+    }
+
+    #[test]
+    fn normal_ctrl_c_and_shift_a_combos_still_record_as_down_delay_up() {
+        let mut r = Recorder::new();
+        begin_at(&mut r, fast_options(), 1_000);
+        // Ctrl+C
+        r.on_hook_event(&key_down(0xA2, 0x1D, 1_100));
+        r.on_hook_event(&key_down(0x43, 0x2E, 1_110));
+        r.on_hook_event(&key_up(0x43, 0x2E, 1_160));
+        r.on_hook_event(&key_up(0xA2, 0x1D, 1_180));
+        // Shift+A
+        r.on_hook_event(&key_down(0xA0, 0x2A, 1_300));
+        r.on_hook_event(&key_down(0x41, 0x1E, 1_320));
+        r.on_hook_event(&key_up(0x41, 0x1E, 1_380));
+        r.on_hook_event(&key_up(0xA0, 0x2A, 1_420));
+        assert_eq!(r.take_hotkey_action(), None);
+        let summary = r.stop(1_420).expect("summary");
+        assert_eq!(summary.action_count, 4);
+        let steps = steps_of(&r);
+        assert_eq!(
+            steps,
+            vec![
+                IrNode::KeyDown {
+                    key: KeyRef::named("LCTRL")
+                },
+                IrNode::DelayMs { ms: 10 },
+                IrNode::KeyDown {
+                    key: KeyRef::named("C")
+                },
+                IrNode::DelayMs { ms: 50 },
+                IrNode::KeyUp {
+                    key: KeyRef::named("C")
+                },
+                IrNode::DelayMs { ms: 20 },
+                IrNode::KeyUp {
+                    key: KeyRef::named("LCTRL")
+                },
+                IrNode::DelayMs { ms: 120 },
+                IrNode::KeyDown {
+                    key: KeyRef::named("LSHIFT")
+                },
+                IrNode::DelayMs { ms: 20 },
+                IrNode::KeyDown {
+                    key: KeyRef::named("A")
+                },
+                IrNode::DelayMs { ms: 60 },
+                IrNode::KeyUp {
+                    key: KeyRef::named("A")
+                },
+                IrNode::DelayMs { ms: 40 },
+                IrNode::KeyUp {
+                    key: KeyRef::named("LSHIFT")
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn held_shift_rapid_taps_keep_every_action_with_real_timing() {
+        for taps in [2u64, 3u64] {
+            let mut r = Recorder::new();
+            begin_at(&mut r, fast_options(), 1_000);
+            r.on_hook_event(&key_down(0xA0, 0x2A, 1_100)); // LShift 按住
+                                                           // 快速连按 taps 次 A：每次 hold 20ms，相邻间隔 10ms（均 ≤ merge_gap_ms=30）
+            let mut t = 1_120u64;
+            for _ in 0..taps {
+                r.on_hook_event(&key_down(0x41, 0x1E, t));
+                r.on_hook_event(&key_up(0x41, 0x1E, t + 20));
+                t += 30;
+            }
+            let shift_up = t + 10;
+            r.on_hook_event(&key_up(0xA0, 0x2A, shift_up));
+            let summary = r.stop(shift_up).expect("summary");
+            assert_eq!(
+                summary.action_count,
+                1 + taps as u32,
+                "动作不得丢失：{summary:?}"
+            );
+            let steps = steps_of(&r);
+            let mut expected = vec![IrNode::KeyDown {
+                key: KeyRef::named("LSHIFT"),
+            }];
+            let mut cursor = 1_100u64;
+            let mut tap_start = 1_120u64;
+            for _ in 0..taps {
+                expected.push(IrNode::DelayMs {
+                    ms: (tap_start - cursor) as u32,
+                });
+                expected.push(IrNode::KeyDown {
+                    key: KeyRef::named("A"),
+                });
+                expected.push(IrNode::DelayMs { ms: 20 });
+                expected.push(IrNode::KeyUp {
+                    key: KeyRef::named("A"),
+                });
+                cursor = tap_start + 20;
+                tap_start += 30;
+            }
+            expected.push(IrNode::DelayMs {
+                ms: (shift_up - cursor) as u32,
+            });
+            expected.push(IrNode::KeyUp {
+                key: KeyRef::named("LSHIFT"),
+            });
+            assert_eq!(steps, expected);
+            let down_a = steps
+                .iter()
+                .filter(|n| matches!(n, IrNode::KeyDown { key } if *key == KeyRef::named("A")))
+                .count();
+            let up_a = steps
+                .iter()
+                .filter(|n| matches!(n, IrNode::KeyUp { key } if *key == KeyRef::named("A")))
+                .count();
+            assert_eq!(down_a, taps as usize);
+            assert_eq!(up_a, taps as usize);
+        }
+    }
+
+    #[test]
+    fn non_overlapping_short_taps_still_merge_into_repeat_times() {
+        let mut r = Recorder::new();
+        begin_at(&mut r, fast_options(), 1_000);
+        r.on_hook_event(&key_down(0x41, 0x1E, 1_100));
+        r.on_hook_event(&key_up(0x41, 0x1E, 1_120));
+        r.on_hook_event(&key_down(0x41, 0x1E, 1_130));
+        r.on_hook_event(&key_up(0x41, 0x1E, 1_150));
+        r.on_hook_event(&key_down(0x41, 0x1E, 1_160));
+        r.on_hook_event(&key_up(0x41, 0x1E, 1_180));
+        let summary = r.stop(1_180).expect("summary");
+        assert_eq!(summary.action_count, 3);
+        let steps = steps_of(&r);
+        assert_eq!(steps.len(), 1, "steps={steps:?}");
+        assert!(matches!(
+            &steps[0],
+            IrNode::RepeatTimes { count: 3, steps }
+                if steps.len() == 1
+                    && steps[0]
+                        == IrNode::KeyTap {
+                            key: KeyRef::named("A"),
+                            hold_ms: Some(20)
+                        }
+        ));
     }
 }

@@ -681,12 +681,10 @@ end
     let err = engine
         .dispatch_event("MOUSE_BUTTON_PRESSED", 4)
         .unwrap_err();
-    assert!(
-        matches!(
-            err.kind,
-            RuntimeErrorKind::MemoryLimit | RuntimeErrorKind::LuaError
-        ),
-        "内存炸弹应返回错误而不是崩溃：{err:?}"
+    assert_eq!(
+        err.kind,
+        RuntimeErrorKind::MemoryLimit,
+        "真实内存炸弹应返回 MemoryLimit 而不是崩溃/普通 Lua 错误：{err:?}"
     );
     assert!(
         err.message.to_ascii_lowercase().contains("memory") || err.message.contains("内存"),
@@ -1200,4 +1198,176 @@ end
     assert!(mentions.contains(&"EnablePrimaryMouseButtonEvents"));
     assert!(mentions.contains(&"CancelDefaultEvent"));
     assert!(mentions.contains(&"PlayMacro"));
+}
+
+// ===== 复核修复（P2.1）：收紧内存上限判定，普通错误文本不再误判 =====
+
+#[test]
+fn top_level_pcall_and_xpcall_memory_like_errors_are_not_memory_limit() {
+    // 顶层 pcall/xpcall 捕获“形似内存错误”的普通脚本错误后必须继续加载，不升级为 MemoryLimit。
+    let src = r#"
+local ok, err = pcall(function() error("not enough memory") end)
+assert(ok == false)
+assert(string.find(err, "not enough memory", 1, true) ~= nil)
+local ok2, res2 = xpcall(function() error("memory allocation failed") end, function(e)
+  return "handled:" .. tostring(e)
+end)
+assert(ok2 == false and string.find(res2, "handled:", 1, true) == 1)
+function OnEvent(event, arg)
+  if event == "MOUSE_BUTTON_PRESSED" then
+    PressAndReleaseKey("a")
+  end
+end
+"#;
+    let mask = Arc::new(AtomicU8::new(0));
+    let cancel = Arc::new(AtomicBool::new(false));
+    let (host, state) = SharedHost::new(mask, cancel);
+    let mut engine = load_with_host(src, RuntimeConfig::default(), host)
+        .expect("普通 pcall 错误文本不得导致加载失败或 MemoryLimit");
+    engine
+        .dispatch_event("MOUSE_BUTTON_PRESSED", 4)
+        .expect("顶层 pcall 之后 OnEvent 应正常执行");
+    let st = state.lock().unwrap();
+    assert_eq!(st.actions, vec![Action::TapKey(KeyRef::named("A"))]);
+    assert!(st.fatal.is_none());
+}
+
+#[test]
+fn on_event_pcall_and_xpcall_memory_like_errors_keep_running() {
+    // OnEvent 内 pcall/xpcall 捕获普通错误文本（含 "not enough memory"）返回 false/处理器结果，
+    // 脚本必须继续执行并产生后续动作，错误不得升级为 MemoryLimit 终止会话。
+    let src = r#"
+function OnEvent(event, arg)
+  if event ~= "MOUSE_BUTTON_PRESSED" then
+    return
+  end
+  local ok, err = pcall(function() error("not enough memory") end)
+  assert(ok == false)
+  assert(string.find(err, "not enough memory", 1, true) ~= nil)
+  local ok2, h2 = xpcall(function() error("not enough memory") end, function()
+    return "caught"
+  end)
+  assert(ok2 == false and h2 == "caught")
+  local ok3, h3 = xpcall(function() error("memory allocation error") end, function(e)
+    return "handler:" .. tostring(e)
+  end)
+  assert(ok3 == false and string.find(h3, "handler:", 1, true) == 1)
+  local ok4, err4 = pcall(function() error("memory allocation") end)
+  assert(ok4 == false and string.find(err4, "memory allocation", 1, true) ~= nil)
+  PressAndReleaseKey("b")
+end
+"#;
+    let mask = Arc::new(AtomicU8::new(0));
+    let cancel = Arc::new(AtomicBool::new(false));
+    let (host, state) = SharedHost::new(mask, cancel);
+    let mut engine = load_with_host(src, RuntimeConfig::default(), host).expect("load");
+    let started = Instant::now();
+    engine
+        .dispatch_event("MOUSE_BUTTON_PRESSED", 4)
+        .expect("普通 pcall/xpcall 错误必须按 LuaError 语义被捕获，不得判 MemoryLimit");
+    assert!(
+        started.elapsed() < Duration::from_millis(1_000),
+        "应为正常返回而非等待超时"
+    );
+    let st = state.lock().unwrap();
+    assert_eq!(st.actions, vec![Action::TapKey(KeyRef::named("B"))]);
+    assert!(st.fatal.is_none());
+}
+
+#[test]
+fn high_memory_usage_ordinary_pcall_error_is_not_misclassified() {
+    // 先占用约 72% 内存上限（旧实现 >=90% 阈值/泛化文本都可能误判），再 pcall 普通错误：
+    // 必须正常捕获并继续执行，不得升级为 MemoryLimit。
+    let src = r#"
+resident = nil
+function OnEvent(event, arg)
+  if event ~= "MOUSE_BUTTON_PRESSED" then
+    return
+  end
+  if resident == nil then
+    -- 用小块常驻字符串累计占用约 3.5 MiB / 4 MiB（约 84% 上限）；单次 string.rep 3 MB 会因 Lua 缓冲区翻倍临时内存而先触发真实分配失败。
+    resident = {}
+    for i = 1, 3500 do
+      resident[i] = string.rep("x", 1000)
+    end
+  end
+  local ok, err = pcall(function() error("ordinary failure at high memory") end)
+  assert(ok == false and string.find(err, "ordinary failure", 1, true) ~= nil)
+  local ok2, err2 = pcall(function() error("not enough memory") end)
+  assert(ok2 == false and string.find(err2, "not enough memory", 1, true) ~= nil)
+  local ok3, h3 = xpcall(function() error("not enough memory") end, function() return "caught" end)
+  assert(ok3 == false and h3 == "caught")
+  PressAndReleaseKey("c")
+end
+"#;
+    let mask = Arc::new(AtomicU8::new(0));
+    let cancel = Arc::new(AtomicBool::new(false));
+    let (host, state) = SharedHost::new(mask, cancel);
+    let mut engine = load_with_host(
+        src,
+        RuntimeConfig {
+            memory_limit_bytes: 4 * 1024 * 1024,
+            ..RuntimeConfig::default()
+        },
+        host,
+    )
+    .expect("load");
+    engine
+        .dispatch_event("MOUSE_BUTTON_PRESSED", 4)
+        .expect("高内存占用下的普通 pcall 错误不得被误判为 MemoryLimit");
+    let st = state.lock().unwrap();
+    assert_eq!(st.actions, vec![Action::TapKey(KeyRef::named("C"))]);
+    assert!(st.fatal.is_none());
+}
+
+#[test]
+fn top_level_real_memory_bomb_maps_to_memory_limit_like_dispatch() {
+    // 顶层真实内存耗尽（无 pcall 直接由 mlua 返回 MemoryError）必须映射为 MemoryLimit。
+    let direct = r#"
+local s = "xxxxxxxxxxxxxxxx"
+while true do
+  s = s .. s
+end
+function OnEvent(event, arg) end
+"#;
+    let mask = Arc::new(AtomicU8::new(0));
+    let cancel = Arc::new(AtomicBool::new(false));
+    let (host, _state) = SharedHost::new(mask.clone(), cancel.clone());
+    let err = match load_with_host(
+        direct,
+        RuntimeConfig {
+            memory_limit_bytes: 4 * 1024 * 1024,
+            ..RuntimeConfig::default()
+        },
+        host,
+    ) {
+        Ok(_) => panic!("顶层内存炸弹必须加载失败"),
+        Err(e) => e,
+    };
+    assert_eq!(err.kind, RuntimeErrorKind::MemoryLimit, "{err:?}");
+
+    // 顶层被 pcall 包裹的真实内存炸弹（宿主识别 LUA_ERRMEM 错误对象后重抛哨兵）同样映射为 MemoryLimit，
+    // 与 dispatch_event 路径一致，不得退化为 LoadError。
+    let wrapped = r#"
+pcall(function()
+  local t = {}
+  for i = 1, 5000000 do
+    t[i] = i
+  end
+end)
+function OnEvent(event, arg) end
+"#;
+    let (host, _state) = SharedHost::new(mask, cancel);
+    let err = match load_with_host(
+        wrapped,
+        RuntimeConfig {
+            memory_limit_bytes: 4 * 1024 * 1024,
+            ..RuntimeConfig::default()
+        },
+        host,
+    ) {
+        Ok(_) => panic!("顶层 pcall 包裹的内存炸弹必须加载失败"),
+        Err(e) => e,
+    };
+    assert_eq!(err.kind, RuntimeErrorKind::MemoryLimit, "{err:?}");
 }

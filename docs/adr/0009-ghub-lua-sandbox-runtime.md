@@ -81,19 +81,46 @@
    超时时返回 `RuntimeErrorKind::Cancelled` / `TimeLimit` / `MemoryLimit` 并结束会话、释放账本、线程退出。
    证据：`ghub-lua-runtime/tests/runtime_tests.rs::top_level_infinite_loop_is_cancelled_or_times_out_before_hook_runs`；
    `app-service/tests/runtime_integration_tests.rs::top_level_infinite_loop_script_cancel_ends_session_without_hang`。
-2. **不可捕获的终止信号（防 `pcall`/`xpcall` 逃逸）**：
+2. **不可捕获的终止信号（防 `pcall`/`xpcall` 逃逸）与收紧后的内存判定**：
    - `install_safe_pcall` 在加载用户脚本前把全局 `pcall`/`xpcall` 替换为 Lua 安全包装（捕获原版 `pcall`/`xpcall`、
      `unpack`/`select`/`error`/`type`/`string.find` 到局部 upvalue，脚本无法篡改）；
-   - 包装只调用一次原版函数；若失败，调用宿主函数 `__mb_host_abort()`：只要宿主已取消、存在致命错误、超过截止时间、
-     Lua 内存使用达到上限 90%，或原始错误/处理器返回值属于宿主哨兵（`RUNTIME_CANCELLED`/`RUNTIME_TIME_LIMIT`/
-     `RUNTIME_MEMORY_LIMIT`）或 Lua 内存错误文本（`not enough memory`/`memory allocation`），立即 `error(reason, 0)`
-     重新抛出，穿透到宿主 `dispatch_event` 层；`xpcall` 包装额外记录处理器收到的原始错误，处理器返回 `"caught"` 也无法吞掉内存上限；
+   - 包装只调用一次原版函数；若失败，调用宿主函数 `__mb_host_abort(error_object, captured)`：
+     - 宿主的取消/致命错误/超过截止时间判定不变；
+     - 包装 `_rethrow_host_signal` **只重抛显式宿主哨兵前缀**（`RUNTIME_CANCELLED`/`RUNTIME_TIME_LIMIT`/
+       `RUNTIME_MEMORY_LIMIT`），立即 `error(reason, 0)` 穿透到 `dispatch_event`；已删除对 `not enough memory`/
+       `memory allocation` 等普通文本的重抛，普通脚本错误按标准 Lua 语义返回 `false, err` 或交由 `xpcall` 处理器；
+     - `dispatch_event`（及 `RuntimeEngine::load` 顶层路径共用的 `classify_execution_result`）仅当错误消息含
+       `RUNTIME_MEMORY_LIMIT` 哨兵或 `mlua::Error::MemoryError(_)` 时映射为 `MemoryLimit`，不再用
+       `not enough memory`/`memory allocation` 泛化文本兜底；
+   - **内存判定策略（收紧，去除 90% 无条件判定）**：真实分配失败以「错误对象/错误类型」为准，而非内存占用率或文本子串。
+     实测（4 MiB 上限）Lua 真实内存炸弹触发分配失败时 `lua.used_memory()` 分别为：表扩容炸弹 2,143,341 字节
+     （51.1%）、字符串增长炸弹 3,400,219 字节（81.1%）；且 mlua 分配器在 `new_used > memory_limit` 时直接拒绝分配，
+     `used_memory()` 永远不会达到 `memory_limit`。所以旧实现「≥90% 即无条件视为内存超限」既会漏掉真实炸弹（实际只有
+     51%~81%），又会误杀高占用时的普通 `pcall` 错误；任何占用率阈值都无法同时满足两者，故完全弃用占用率阈值。
+     收紧后的判据：
+     - Lua 内被 `pcall`/`xpcall` 吞掉状态码的 `LUA_ERRMEM`：Lua 5.1 `luaD_seterrorobj(L, LUA_ERRMEM, ...)` 写入内核
+       固定错误对象字面量 `"not enough memory"`（**无 `chunk:line:` 位置前缀**）。`__mb_host_abort` 仅对
+       `error_object` 或 `xpcall` 捕获的 `captured` 原始错误对象做**精确相等**匹配（不是子串匹配）时返回
+       `RUNTIME_MEMORY_LIMIT` 哨兵；脚本普通 `error("not enough memory")`（默认 level=1）会产生
+       `ghub_lua_runtime:N: not enough memory` 位置前缀，属于普通 Lua 错误，`pcall` 正常返回 `false` 且会话继续执行；
+     - 直接穿透到 Rust 边界的分配失败由 `mlua::Error::MemoryError(_)` 识别（顶层加载与 `dispatch_event` 一致映射
+       `MemoryLimit`；`load` 仅把 `LuaError` 包装成 `LoadError`，`MemoryLimit` 原样返回）；
+     - `xpcall` 包装额外记录处理器收到的原始错误 `captured` 并同时交给 `__mb_host_abort` 与 `_rethrow_host_signal`，
+       即使处理器返回 `"caught"` 也无法吞掉真实内存分配失败；
+     - 残余取舍：脚本若刻意用 `error("not enough memory", 0)` 伪造与内核完全一致的无前缀错误对象，会被按
+       `MemoryLimit` 终止自身会话（fail-closed，不影响其他会话/无法逃逸沙箱）；正常默认 `error("not enough memory")`
+       （带位置前缀）不误判；
    - 普通 `pcall`/`xpcall`（字符串/表错误对象、多返回值、含 nil 返回值、处理器结果）语义保持完全一致；
    - `coroutine` 仍在沙箱禁用名单（`FORBIDDEN_GLOBALS`）内，无法借此绕过 hook；
    - 证据：`pcall_and_xpcall_cannot_swallow_cancel_time_limit_or_memory_limit`（pcall/xpcall 死循环取消 ≤500ms 退出、
      超时报告 TimeLimit）、`normal_pcall_and_xpcall_semantics_are_preserved`、
      `memory_bomb_wrapped_in_pcall_or_xpcall_terminates_with_memory_limit`（表炸弹/字符串炸弹均报告 MemoryLimit）、
-     `unsupported_api_cannot_be_swallowed_by_pcall_and_lists_are_single_source`。
+     `memory_bomb_triggers_memory_limit_error`（直接 `MemoryError` 映射为 MemoryLimit）、
+     `top_level_real_memory_bomb_maps_to_memory_limit_like_dispatch`（顶层直连/被 pcall 包裹的真实内存炸弹与 dispatch
+     路径一致映射 `MemoryLimit`）、`top_level_pcall_and_xpcall_memory_like_errors_are_not_memory_limit`、
+     `on_event_pcall_and_xpcall_memory_like_errors_keep_running`（`error("not enough memory")` 等普通文本不被误判，
+     脚本继续产生动作）、`high_memory_usage_ordinary_pcall_error_is_not_misclassified`（约 84% 内存占用下普通
+     `pcall`/`xpcall` 错误不被误杀）、`unsupported_api_cannot_be_swallowed_by_pcall_and_lists_are_single_source`。
 3. **`Sleep` 丢唤醒修复与 `hard_cancel`**：
    - `AppRuntimeHost::sleep_ms` 改为经典 condvar 等待循环：持 `wake.mutex` 后检查 `is_stopped()` 再 `wait_timeout`，
      `abort/hard_cancel` 后的 `notify_all` 不可能落入「检查后、等待前」窗口丢失；
@@ -127,3 +154,18 @@
      `mixed_pair_binding_runtime_press_keeps_static_release_program`、`mixed_pair_binding_static_press_is_kept_when_release_is_runtime`；
      `auto_switch_tests.rs::hotkey_switch_holds_eval_lock_and_is_not_overridden_by_auto_evaluation`、
      `disabled_auto_switch_skips_foreground_os_probes`。
+6. **复核修复 P2.2（`PROFILE_DEACTIVATED` 超时告警）**：`runtime_manager.rs` 中停用派发失败统一由
+   `log_deactivate_failure` 分类：`TimeLimit`（超过 `DEACTIVATE_MAX_DURATION_MS = 500ms`）记录 Warning
+   `LUA_RUNTIME_DEACTIVATE_TIMEOUT`（含宏名与交由引擎账本兜底释放已按下输入的说明）；急停硬取消 `Cancelled`
+   保持静默不产生误导性告警；其他错误沿用 Warning `LUA_RUNTIME_DEACTIVATE_ERROR`。证据：
+   `runtime_manager.rs::tests::profile_deactivated_timeout_logs_warning_but_cancel_is_silent`、
+   `runtime_integration_tests.rs::emergency_stop_during_profile_deactivated_reclaims_thread_quickly`。
+7. **复核修复 P2.6（会话线程 panic 清理）**：`run_session_thread` 改为 `run_session_thread_guarded` 包裹
+   `run_session_thread_inner`，统一由 `SessionThreadFinalizer` 收尾：正常/加载失败路径显式 `finish(outcome, log_stopped)`，
+   `catch_unwind` 捕获 panic 后 `panic_cleanup` 记录 Error `LUA_RUNTIME_PANIC`（含宏名与 panic 负载）并以
+   `RunOutcome::InputSendFailed` 通知引擎；无论正常返回、提前 return 还是 panic 均保证 `finished=true`、`wake.notify_all()`、
+   `EndRuntimeSession`、`remove_session_entry` 清理 `sessions`/`deactivating`。`EndRuntimeSession` 由 `end_sent` 幂等标记保证
+   至多发送一次；`Drop` 作为收尾流程自身异常展开时的最终兜底，全程不 `unwrap/expect/panic`。证据：
+   `runtime_manager.rs::tests::session_thread_panic_is_caught_and_cleans_up_with_panic_log`、
+   `session_finalizer_drop_without_finish_cleans_up_and_notifies_engine_once`、
+   `session_finalizer_finish_sends_end_once_and_drop_is_idempotent`。
