@@ -6,6 +6,7 @@ pub(crate) mod hooks;
 pub(crate) mod hotkey;
 pub(crate) mod launcher;
 pub(crate) mod msg;
+pub(crate) mod overlay_toast;
 pub(crate) mod registry;
 pub(crate) mod send;
 pub(crate) mod sysinfo;

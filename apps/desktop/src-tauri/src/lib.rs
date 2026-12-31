@@ -91,10 +91,22 @@ pub fn run() {
     // `EventSink`/`ShellHooks` 通过 `OnceLock<AppHandle>` 在 setup 时绑定真实 AppHandle。
     let handle_cell: Arc<OnceLock<tauri::AppHandle>> = Arc::new(OnceLock::new());
     let service_cell: Arc<OnceLock<std::sync::Weak<AppService>>> = Arc::new(OnceLock::new());
+    let profile_overlay = match win_platform::overlay_toast::ToastOverlay::start() {
+        Ok(overlay) => Some(overlay),
+        Err(e) => {
+            tracing::warn!(
+                "原生方案切换提示浮层初始化失败（将回退 WebView 提示）：{} {}",
+                e.code,
+                e.message
+            );
+            None
+        }
+    };
     let shell_hooks = Arc::new(TauriShellHooks {
         handle: handle_cell.clone(),
         service: service_cell.clone(),
         last_tray_signature: Mutex::new(String::new()),
+        profile_overlay,
     });
     let event_sink = Arc::new(TauriEventSink {
         handle: handle_cell.clone(),

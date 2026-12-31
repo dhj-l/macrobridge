@@ -3,7 +3,8 @@
 use windows::core::PWSTR;
 use windows::Win32::Foundation::{CloseHandle, HANDLE};
 use windows::Win32::System::Threading::{
-    OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
+    GetCurrentProcessId, OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32,
+    PROCESS_QUERY_LIMITED_INFORMATION,
 };
 use windows::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowThreadProcessId};
 
@@ -18,6 +19,25 @@ impl Drop for OwnedHandle {
             }
         }
     }
+}
+
+/// 当前前台窗口是否属于本进程：`GetForegroundWindow` → `GetWindowThreadProcessId` 与 `GetCurrentProcessId` 比对。
+/// 无前台窗口或查询失败一律返回 false（调用方据此显示后台浮层提示）。
+pub(crate) fn foreground_window_belongs_to_current_process() -> bool {
+    // SAFETY: GetForegroundWindow 无参数只读查询；空句柄表示当前无前台窗口。
+    let hwnd = unsafe { GetForegroundWindow() };
+    if hwnd.0.is_null() {
+        return false;
+    }
+    let mut pid = 0_u32;
+    // SAFETY: hwnd 为 GetForegroundWindow 返回的有效窗口句柄（已判空）；pid 为栈上可写 u32。
+    let thread_id = unsafe { GetWindowThreadProcessId(hwnd, Some(&mut pid)) };
+    if thread_id == 0 || pid == 0 {
+        return false;
+    }
+    // SAFETY: GetCurrentProcessId 无参数且仅返回当前进程 ID，不访问内存指针。
+    let current_pid = unsafe { GetCurrentProcessId() };
+    pid == current_pid
 }
 
 /// 取当前前台窗口所属进程的完整 exe 路径；桌面/无权限/系统进程/任何失败返回 `None`（绝不 panic）。

@@ -13,6 +13,7 @@ use core_types::{
 use tauri::menu::{CheckMenuItemBuilder, MenuBuilder, MenuItemBuilder};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
 use tauri::{AppHandle, Emitter, Manager};
+use win_platform::overlay_toast::ToastOverlay;
 use win_platform::single_instance::SingleInstanceGuard;
 
 const TRAY_ID: &str = "main-tray";
@@ -128,17 +129,26 @@ pub struct TauriShellHooks {
     pub handle: Arc<OnceLock<AppHandle>>,
     pub service: Arc<OnceLock<std::sync::Weak<AppService>>>,
     pub last_tray_signature: Mutex<String>,
+    /// 应用处于后台（全屏游戏等方式抢占前台）时的原生置顶方案切换浮层；初始化失败为 None（回退 WebView 提示）。
+    pub profile_overlay: Option<ToastOverlay>,
 }
 
 impl ShellHooks for TauriShellHooks {
     fn on_profile_changed(&self, event: &ProfileChangedEvent) {
-        if let Some(h) = self.handle.get() {
-            let h2 = h.clone();
-            let text = format!("已切换方案：{}", event.name);
-            // 原生浮层创建/显示派发到主线程执行（闭包本身不做耗时工作、不 sleep、绝不调用 set_focus）。
-            let _ = h.run_on_main_thread(move || {
-                show_native_toast(&h2, &text);
-            });
+        // 主窗口前台时由界面内提示负责（AppShell 的 profile-switch-toast）；
+        // 本进程不在前台（隐藏到托盘/全屏游戏覆盖）时，用原生置顶分层浮层在右下角显示 2.5 秒，
+        // 层级高于普通窗口且不抢焦点，避免被全屏游戏挡住。引擎线程调用，浮层 show 仅写槽+投递线程消息，非阻塞。
+        if !win_platform::foreground::is_foreground_window_owned_by_current_process() {
+            if let Some(overlay) = &self.profile_overlay {
+                overlay.show_profile_switched(&event.name);
+            } else if let Some(h) = self.handle.get() {
+                let h2 = h.clone();
+                let text = format!("已切换方案：{}", event.name);
+                // 回退：原生浮层不可用时沿用 WebView 提示窗（同样不抢焦点）。
+                let _ = h.run_on_main_thread(move || {
+                    show_native_toast(&h2, &text);
+                });
+            }
         }
         self.refresh_tray();
     }

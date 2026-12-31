@@ -14,6 +14,11 @@ pub fn process_name_from_path(path: &str) -> String {
         .to_string()
 }
 
+/// 当前前台窗口是否属于本进程（主窗口正在前台，而不是被全屏游戏/其他程序抢占）。
+pub fn is_foreground_window_owned_by_current_process() -> bool {
+    crate::win32::foreground::foreground_window_belongs_to_current_process()
+}
+
 /// 探测当前前台窗口所属进程信息；任何失败返回 `None`。
 pub fn foreground_app_info() -> Option<ForegroundAppInfo> {
     let exe_path = crate::win32::foreground::foreground_process_path()?;
