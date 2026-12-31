@@ -1,18 +1,33 @@
 ﻿engine/compile_program_500_nodes
-                        time:   [67.502 µs 68.562 µs 70.284 µs]
+                        time:   [57.446 µs 57.681 µs 57.936 µs]
+Found 12 outliers among 100 measurements (12.00%)
+  4 (4.00%) low mild
+  4 (4.00%) high mild
+  4 (4.00%) high severe
 engine/run_onpress_500_node_macro
-                        time:   [79.667 µs 80.164 µs 80.707 µs]
+                        time:   [78.269 µs 78.948 µs 79.658 µs]
+Found 5 outliers among 100 measurements (5.00%)
+  3 (3.00%) high mild
+  2 (2.00%) high severe
 profile_store/validate_1000_macros_100_profiles
-                        time:   [2.1273 ms 2.1473 ms 2.1711 ms]
+                        time:   [2.3096 ms 2.3255 ms 2.3429 ms]
+Found 1 outliers among 20 measurements (5.00%)
+  1 (5.00%) high mild
 profile_store/serialize_pretty_1000_macros_100_profiles
-                        time:   [6.4790 ms 6.5206 ms 6.5634 ms]
+                        time:   [6.1306 ms 6.1561 ms 6.1831 ms]
 profile_store/save_to_dir_1000_macros_100_profiles
-                        time:   [79.102 ms 80.048 ms 81.040 ms]
+                        time:   [78.908 ms 80.627 ms 82.503 ms]
 profile_store/load_from_dir_1000_macros_100_profiles
-                        time:   [35.089 ms 35.319 ms 35.611 ms]
+                        time:   [32.391 ms 32.705 ms 33.116 ms]
+Found 1 outliers among 20 measurements (5.00%)
+  1 (5.00%) high mild
 profile_store/save_to_dir_default_config
-                        time:   [2.7137 ms 2.7544 ms 2.7997 ms]
+                        time:   [4.4697 ms 4.5741 ms 4.7022 ms]
+Found 1 outliers among 20 measurements (5.00%)
+  1 (5.00%) high severe
 source_ghub_lua/parse_compile_100kb
-                        time:   [12.768 ms 12.858 ms 12.982 ms]
+                        time:   [7.1964 ms 7.2634 ms 7.3366 ms]
 source_xmbc/parse_compile_100kb
-                        time:   [10.135 ms 10.313 ms 10.575 ms]
+                        time:   [9.7672 ms 10.473 ms 11.257 ms]
+Found 2 outliers among 20 measurements (10.00%)
+  2 (10.00%) high severe

@@ -1,20 +1,16 @@
-﻿powershell :    Compiling app-service v0.1.0 (D:\学习文件夹\hong\macrobridge\crates\app-service)
-At line:15 char:1074
-+ ... OR='never'; powershell -NoProfile -ExecutionPolicy Bypass -File scrip ...
-+                 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
-    + CategoryInfo          : NotSpecified: (   Compiling ap...es\app-service):String) [], RemoteException
-    + FullyQualifiedErrorId : NativeCommandError
- 
-    Finished `release` profile [optimized] target(s) in 1.96s
+﻿   Compiling engine v0.1.0 (D:\学习文件夹\hong\macrobridge\crates\engine)
+   Compiling ghub-lua-runtime v0.1.0 (D:\学习文件夹\hong\macrobridge\crates\ghub-lua-runtime)
+   Compiling app-service v0.1.0 (D:\学习文件夹\hong\macrobridge\crates\app-service)
+    Finished `release` profile [optimized] target(s) in 9.79s
      Running `target\release\examples\mvp_perf_probe.exe`
 PERF_JSON env {"arch":"x86_64","logicalCpus":24,"os":"windows","processorIdentifier":"Intel64 Family 6 Model 151 Stepping 2, GenuineIntel","qpcFrequencyHz":10000000}
-PERF_JSON xmbc_100kb_parse_compile_ms {"count":30,"max":11.179,"min":9.875,"p50":10.457,"p95":10.936,"p99":11.179}
-PERF_JSON lua_100kb_parse_compile_ms {"count":30,"max":12.747,"min":10.436,"p50":11.363,"p95":12.364,"p99":12.747}
-PERF_JSON engine_core_1000_macros_compiled_only {"compileElapsedMs":69.633,"irNodeSizeBytes":40,"macroCount":1000,"nodesPerMacro":500,"privateDeltaMb":28.387,"workingSetDeltaMb":27.348}
-PERF_JSON macros_1000_config_plus_compiled {"compiledCount":1000,"configBuildValidateElapsedMs":69.933,"configPrivateDeltaMb":28.645,"configWorkingSetDeltaMb":27.844,"macroCount":1000,"nodesPerMacro":500,"profileCount":100,"totalPrivateDeltaMb":57.031,"totalWorkingSetDeltaMb":55.191}
-PERF_JSON hook_hot_path_proxy_ns {"batchSize":100,"stats":{"count":200,"max":280.0,"min":60.0,"p50":70.0,"p95":120.0,"p99":240.0},"totalOps":20000}
-PERF_JSON service_start_ms {"elapsedMs":4.018,"note":"AppService::start with Mock/无OS钩子；非 Tauri GUI 冷启动"}
-PERF_JSON trigger_to_dispatch_ms {"count":50,"max":0.273,"min":0.026,"p50":0.1,"p95":0.218,"p99":0.273}
-PERF_JSON release_cancel_ms {"count":20,"max":0.182,"min":0.011,"p50":0.027,"p95":0.182,"p99":0.182}
-PERF_JSON emergency_stop_under_flood_ms {"count":10,"max":7.838,"min":3.611,"p50":4.919,"p95":7.838,"p99":7.838}
-PERF_JSON delay_20ms_drift_ms {"cycles":300,"stats":{"count":299,"max":0.722,"min":0.028,"p50":0.318,"p95":0.606,"p99":0.691},"targetGapMs":20.0}
+PERF_JSON xmbc_100kb_parse_compile_ms {"count":30,"max":11.804,"min":10.224,"p50":10.713,"p95":11.462,"p99":11.804}
+PERF_JSON lua_100kb_parse_compile_ms {"count":30,"max":12.57,"min":10.803,"p50":11.606,"p95":12.383,"p99":12.57}
+PERF_JSON engine_core_1000_macros_compiled_only {"compileElapsedMs":69.0,"irNodeSizeBytes":40,"macroCount":1000,"nodesPerMacro":500,"privateDeltaMb":28.309,"workingSetDeltaMb":27.297}
+PERF_JSON macros_1000_config_plus_compiled {"compiledCount":1000,"configBuildValidateElapsedMs":70.648,"configPrivateDeltaMb":28.863,"configWorkingSetDeltaMb":28.008,"macroCount":1000,"nodesPerMacro":500,"profileCount":100,"totalPrivateDeltaMb":57.172,"totalWorkingSetDeltaMb":55.305}
+PERF_JSON hook_hot_path_proxy_ns {"batchSize":100,"stats":{"count":200,"max":630.0,"min":60.0,"p50":70.0,"p95":180.0,"p99":560.0},"totalOps":20000}
+PERF_JSON service_start_ms {"elapsedMs":7.19,"note":"AppService::start with Mock/无OS钩子；非 Tauri GUI 冷启动"}
+PERF_JSON trigger_to_dispatch_ms {"count":50,"max":0.263,"min":0.033,"p50":0.153,"p95":0.235,"p99":0.263}
+PERF_JSON release_cancel_ms {"count":20,"max":0.136,"min":0.01,"p50":0.021,"p95":0.136,"p99":0.136}
+PERF_JSON emergency_stop_under_flood_ms {"count":10,"max":11.383,"min":6.606,"p50":7.954,"p95":11.383,"p99":11.383}
+PERF_JSON delay_20ms_drift_ms {"cycles":300,"stats":{"count":299,"max":0.925,"min":0.064,"p50":0.323,"p95":0.626,"p99":0.762},"targetGapMs":20.0}
