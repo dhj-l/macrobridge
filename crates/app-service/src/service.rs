@@ -1,4 +1,4 @@
-//! `AppService` 应用服务门面：实现全部 56 个命令（42 个阶段 0 冻结命令 + 阶段 2～4 增补命令）对应的业务逻辑与后台线程生命周期管理。
+//! `AppService` 应用服务门面：实现全部 60 个命令（42 个阶段 0 冻结命令 + 阶段 2～5/V1.2 增补命令）对应的业务逻辑与后台线程生命周期管理。
 //!
 //! 本结构为纯服务层（不依赖 Tauri），`src-tauri` 的 command 仅做参数透传与 `spawn_blocking` 包装。
 
@@ -20,17 +20,17 @@ use core_types::{
     map_ghub_action_button_with_map, request_parse_cancel, unique_name, AdapterInfo, ApiError,
     AppConfig, AppSettings, AutoSwitchContext, AutoSwitchStatusDto, Binding, CancelFlagGuard,
     Clock, CompiledProgram, ConfigBundle, Diagnostic, DryRunTraceDto, EngineControlCommand,
-    EngineRunState, EngineStatusDto, ExecutionMode, ExportPreviewStatus, ExportXmbcDto, HookEvent,
-    HookEventKind, HookStatus, HotkeySettings, ImportPreviewDto, ImportResolutionDto, InputSink,
-    IrNode, IrProgram, KeyRef, LogEntryDto, MacroDefaults, MacroDefinition, MacroDetailDto,
-    MacroMouseButton, MacroSourceAdapter, MacroSourceKind, MacroSummaryDto, OriginMetadata,
-    ParseOptions, PhysicalMouseButton, Profile, ProfileAutoSwitchRule, ProfileLayer,
-    ProfileSwitchSource, ProfilesStateDto, ProgramValidator, RecordingOptionsDto,
-    RecordingStateDto, RecordingSummaryDto, RunningTaskDto, RuntimeRoutingTable,
-    SaveCandidateRequest, SaveCandidatesRequest, SelfTestEvent, SelfTestEventKind, SourceInput,
-    TestSessionDto, TestSessionStatus, TriggerSpec, XmbcConfigCommitResultDto,
-    XmbcConfigPreviewDto, MAX_BINDINGS_PER_PROFILE, MAX_LAYERS_PER_PROFILE, MAX_LAYER_NAME_CHARS,
-    MAX_MACROS, MAX_PROFILES,
+    EngineRunState, EngineStatusDto, ExecutionMode, ExportPreviewStatus, ExportXmbcDto,
+    ExternalLaunchAuthorizationPreviewDto, HookEvent, HookEventKind, HookStatus, HotkeySettings,
+    ImportPreviewDto, ImportResolutionDto, InputSink, IrNode, IrProgram, KeyRef, LogEntryDto,
+    MacroDefaults, MacroDefinition, MacroDetailDto, MacroMouseButton, MacroSourceAdapter,
+    MacroSourceKind, MacroSummaryDto, OriginMetadata, ParseOptions, PhysicalMouseButton, Profile,
+    ProfileAutoSwitchRule, ProfileLayer, ProfileSwitchSource, ProfilesStateDto, ProgramValidator,
+    RecordingOptionsDto, RecordingStateDto, RecordingSummaryDto, RunningTaskDto,
+    RuntimeRoutingTable, SaveCandidateRequest, SaveCandidatesRequest, SelfTestEvent,
+    SelfTestEventKind, SourceInput, TestSessionDto, TestSessionStatus, TriggerSpec,
+    XmbcConfigCommitResultDto, XmbcConfigPreviewDto, MAX_BINDINGS_PER_PROFILE,
+    MAX_LAYERS_PER_PROFILE, MAX_LAYER_NAME_CHARS, MAX_MACROS, MAX_PROFILES,
 };
 use crossbeam_channel::{Receiver, Sender};
 use engine::EngineCore;
@@ -41,6 +41,7 @@ use source_xmbc::{export_xmbc, XmbcAdapter};
 use win_platform::channels::{create_hook_event_queues, CONTROL_CHANNEL_CAPACITY};
 use win_platform::hook::{deliver_hook_event_full, HookHandle, HookSenderSet, IdentForegroundGate};
 use win_platform::hotkey::{find_hotkey_conflicts, GlobalHotkeyManager, HotkeyAction};
+use win_platform::launcher::ExternalLauncher;
 use win_platform::send_input_backend::{release_stuck_common_inputs, WinSendInputBackend};
 use win_platform::startup::{StartupItemWriter, WinStartupItemWriter};
 use win_platform::timer::HighResWaitTimer;
@@ -87,6 +88,8 @@ pub struct AppServiceOptions {
     pub auto_switch_lock_override: Option<Duration>,
     /// 阶段 5：开机启动项写入器（生产为 `WinStartupItemWriter`；测试注入 Mock 或 `None` 绝不触碰真实注册表）。
     pub startup_item_writer: Option<Arc<dyn StartupItemWriter>>,
+    /// V1.2：外部程序启动器（生产为 `WinExternalLauncher`；测试注入 Mock 或 `None` 使用 Disabled 安全默认，绝不真实启动进程）。
+    pub external_launcher: Option<Arc<dyn ExternalLauncher>>,
 }
 
 impl AppServiceOptions {
@@ -110,6 +113,7 @@ impl AppServiceOptions {
             foreground_provider: None,
             auto_switch_lock_override: None,
             startup_item_writer: Some(Arc::new(WinStartupItemWriter)),
+            external_launcher: Some(Arc::new(win_platform::launcher::WinExternalLauncher)),
         }
     }
 }
@@ -457,6 +461,44 @@ fn paths_equivalent(a: &Path, b: &Path) -> bool {
     norm(a) == norm(b)
 }
 
+/// V1.2：保存/编辑/重编译防护——`launch_app` 路径必须已授权（总开关开启且路径在允许列表），
+/// 否则拒绝写入并返回 `EXTERNAL_LAUNCH_NOT_AUTHORIZED`（绝不把未授权启动节点落入配置）。
+fn ensure_external_launch_authorized(
+    program: &IrProgram,
+    settings: &AppSettings,
+) -> Result<(), ApiError> {
+    let mut unauthorized: Vec<String> = Vec::new();
+    for path in program.launch_app_paths() {
+        if !core_types::is_external_launch_authorized(settings, path)
+            && !unauthorized
+                .iter()
+                .any(|p| core_types::external_launch_path_eq(p, path))
+        {
+            unauthorized.push(path.to_string());
+        }
+    }
+    if unauthorized.is_empty() {
+        return Ok(());
+    }
+    let reason = if !settings.external_launch_enabled {
+        "外部程序启动总开关未开启"
+    } else {
+        "存在未在允许列表中的外部程序路径"
+    };
+    Err(ApiError::new(
+        codes::EXTERNAL_LAUNCH_NOT_AUTHORIZED,
+        format!(
+            "宏包含 launch_app 外部程序启动节点，但{}；请先在「设置 → 外部程序启动（高风险）」中完成显式两步授权后再保存（未授权路径：{}）",
+            reason,
+            unauthorized.join("、")
+        ),
+    )
+    .with_details(serde_json::json!({
+        "unauthorizedPaths": unauthorized,
+        "externalLaunchEnabled": settings.external_launch_enabled,
+    })))
+}
+
 fn validate_user_path(raw: &str) -> Result<PathBuf, ApiError> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
@@ -643,6 +685,15 @@ impl AppService {
         let (flush_tx, flush_rx) = crossbeam_channel::unbounded::<()>();
         let persist_lock: Arc<Mutex<()>> = Arc::new(Mutex::new(()));
         let (monitor_stop_tx, monitor_stop_rx) = crossbeam_channel::bounded::<()>(1);
+        // V1.2：外部程序启动请求队列与后台工作线程（fail-closed 复核 + 限流 + 异步启动，绝不阻塞引擎线程）。
+        let (external_launch_queue, external_launch_rx) = crate::external_launch::LaunchQueue::new(
+            log_hub.clone(),
+            crate::external_launch::EXTERNAL_LAUNCH_QUEUE_CAP,
+        );
+        let external_launcher: Arc<dyn ExternalLauncher> = options
+            .external_launcher
+            .clone()
+            .unwrap_or_else(|| Arc::new(crate::external_launch::DisabledExternalLauncher));
 
         // 钩子句柄与全局热键管理器（OS 模式启动真实 Win32 钩子与 RegisterHotKey；测试模式保持 None 走相同桥接/引擎路径）。
         let hook_handle: Arc<Mutex<Option<HookHandle>>> = Arc::new(Mutex::new(None));
@@ -767,6 +818,7 @@ impl AppService {
             auto_switch: auto_switch.clone(),
             hotkey_nav_tx,
             cancel_recording,
+            external_launch_queue: external_launch_queue.clone(),
         };
         let (ready_tx, ready_rx) = mpsc::sync_channel::<()>(1);
         let engine_channels = EngineHostChannels {
@@ -837,6 +889,29 @@ impl AppService {
                 log_hub.clone(),
                 persist_lock.clone(),
             )?,
+            std::thread::Builder::new()
+                .name("macrobridge-ext-launch".to_string())
+                .spawn({
+                    let shared = shared_config.clone();
+                    let launcher = external_launcher.clone();
+                    let log = log_hub.clone();
+                    let sd = shutdown.clone();
+                    move || {
+                        crate::external_launch::run_launch_worker(
+                            external_launch_rx,
+                            shared,
+                            launcher,
+                            log,
+                            sd,
+                        )
+                    }
+                })
+                .map_err(|e| {
+                    ApiError::new(
+                        codes::CONFIG_IO_FAILED,
+                        format!("创建外部程序启动工作线程失败：{e}"),
+                    )
+                })?,
         ];
 
         // 钩子健康监控与自动重装（PRD 11：2 秒心跳检查，异常退出自动重装，连续失败标记 Failed 并提示管理员）。
@@ -1357,6 +1432,7 @@ impl AppService {
         }
 
         // 预检全部候选（无 Error 且通过 ProgramValidator）后才进入写事务，确保多选原子导入。
+        let launch_settings = lock_or_poison(&self.shared_config).config.settings.clone();
         let mut resolved = Vec::with_capacity(req.items.len());
         for item in &req.items {
             let cand = outcome
@@ -1391,6 +1467,8 @@ impl AppService {
                     return Err(ApiError::from_diagnostics(ir_errs));
                 }
             }
+            // V1.2：含 launch_app 的候选必须已完成显式授权，否则整批拒绝（含 Warning 不足以放行）。
+            ensure_external_launch_authorized(&cand.program, &launch_settings)?;
             let desired_name = item
                 .name
                 .as_deref()
@@ -1495,6 +1573,10 @@ impl AppService {
         if let Err(errs) = ProgramValidator::validate(&program) {
             return Err(ApiError::from_diagnostics(errs));
         }
+        {
+            let launch_settings = lock_or_poison(&self.shared_config).config.settings.clone();
+            ensure_external_launch_authorized(&program, &launch_settings)?;
+        }
         let (_val, committed) = self.mutate_config(|draft| {
             let m = draft.macros.get_mut(&id).ok_or_else(|| {
                 ApiError::new(codes::MACRO_NOT_FOUND, format!("宏 `{id}` 不存在"))
@@ -1551,6 +1633,10 @@ impl AppService {
             })?;
         let new_program = cand.program.clone();
         let downgrade_notes = cand.downgrade_notes.clone();
+        {
+            let launch_settings = lock_or_poison(&self.shared_config).config.settings.clone();
+            ensure_external_launch_authorized(&new_program, &launch_settings)?;
+        }
         let (_v, committed) = self.mutate_config(|draft| {
             let m = draft.macros.get_mut(&id).ok_or_else(|| {
                 ApiError::new(codes::MACRO_NOT_FOUND, format!("宏 `{id}` 不存在"))
@@ -2619,6 +2705,15 @@ impl AppService {
             }
             st.config.clone()
         };
+        // V1.2：外部程序启动授权只能通过专用授权命令（两步确认）修改，禁止经 update_settings 绕过。
+        if patch.external_launch_enabled != draft.settings.external_launch_enabled
+            || patch.external_launch_allowed_paths != draft.settings.external_launch_allowed_paths
+        {
+            return Err(ApiError::new(
+                codes::CONFIG_SCHEMA_INVALID,
+                "外部程序启动授权字段（externalLaunchEnabled / externalLaunchAllowedPaths）必须通过 authorize_external_launch、revoke_external_launch 或 set_external_launch_enabled 专用命令修改",
+            ));
+        }
         let mut diags = filter_error_diags(patch.validate());
         let macro_hotkeys: Vec<core_types::HotkeyLookupKey> = draft
             .profiles
@@ -2689,6 +2784,99 @@ impl AppService {
         self.runtime_manager.restart_all();
         self.auto_switch.notify();
         Ok(patch)
+    }
+
+    // ===== V1.2 外部程序启动显式授权（独立 IPC 命令，两步确认后端侧） =====
+
+    /// 预检待授权外部程序路径（不落盘、不改开关）：路径必须存在且为普通 `.exe` 非重解析点文件，
+    /// 返回规范化完整路径与前端二次确认所需信息。
+    pub fn prepare_external_launch_authorization(
+        &self,
+        path: String,
+    ) -> Result<ExternalLaunchAuthorizationPreviewDto, ApiError> {
+        let normalized = win_platform::launcher::resolve_existing_exe_path(&path)?;
+        let meta = fs::metadata(&normalized).map_err(|e| {
+            ApiError::new(
+                codes::EXTERNAL_LAUNCH_INVALID_PATH,
+                format!("读取外部程序文件信息失败（{normalized}）：{e}"),
+            )
+        })?;
+        let file_name = Path::new(&normalized)
+            .file_name()
+            .map(|n| n.to_string_lossy().to_string())
+            .unwrap_or_else(|| normalized.clone());
+        Ok(ExternalLaunchAuthorizationPreviewDto {
+            normalized_path: normalized,
+            file_name,
+            file_size_bytes: meta.len(),
+            warning: "高风险：授权并开启总开关后，任何已保存的宏都可以在不再次确认的情况下启动该程序。仅授权你完全信任且路径固定的 .exe；程序文件被替换/移动后运行时将拒绝启动。".to_string(),
+        })
+    }
+
+    /// 显式授权一个外部程序路径（加入允许列表并原子落盘）；不会自动开启总开关。
+    pub fn authorize_external_launch(&self, path: String) -> Result<AppSettings, ApiError> {
+        let normalized = win_platform::launcher::resolve_existing_exe_path(&path)?;
+        let (settings, _cfg) = self.mutate_config(|draft| {
+            let list = &mut draft.settings.external_launch_allowed_paths;
+            if !list
+                .iter()
+                .any(|p| core_types::external_launch_path_eq(p, &normalized))
+            {
+                if list.len() >= core_types::MAX_EXTERNAL_LAUNCH_ALLOWED_PATHS {
+                    return Err(ApiError::new(
+                        codes::CONFIG_SCHEMA_INVALID,
+                        format!(
+                            "外部程序启动允许列表最多 {} 条，请先撤销不再需要的路径",
+                            core_types::MAX_EXTERNAL_LAUNCH_ALLOWED_PATHS
+                        ),
+                    ));
+                }
+                list.push(normalized.clone());
+            }
+            Ok(draft.settings.clone())
+        })?;
+        self.log_hub.info(format!(
+            "已显式授权外部程序启动路径：{normalized}（总开关当前{}）",
+            if settings.external_launch_enabled {
+                "已开启"
+            } else {
+                "关闭"
+            }
+        ));
+        Ok(settings)
+    }
+
+    /// 按规范化路径（大小写不敏感）撤销外部程序启动授权并原子落盘。
+    pub fn revoke_external_launch(&self, path: String) -> Result<AppSettings, ApiError> {
+        let normalized = win_platform::launcher::validate_launch_path_shape(&path)?;
+        let ((settings, removed), _cfg) = self.mutate_config(|draft| {
+            let before = draft.settings.external_launch_allowed_paths.len();
+            draft
+                .settings
+                .external_launch_allowed_paths
+                .retain(|p| !core_types::external_launch_path_eq(p, &normalized));
+            let removed = before != draft.settings.external_launch_allowed_paths.len();
+            Ok((draft.settings.clone(), removed))
+        })?;
+        if removed {
+            self.log_hub
+                .info(format!("已撤销外部程序启动授权路径：{normalized}"));
+        }
+        Ok(settings)
+    }
+
+    /// 切换外部程序启动总开关并原子落盘（默认关闭；开启不会自动授权任何路径）。
+    pub fn set_external_launch_enabled(&self, enabled: bool) -> Result<AppSettings, ApiError> {
+        let (settings, _cfg) = self.mutate_config(|draft| {
+            draft.settings.external_launch_enabled = enabled;
+            Ok(draft.settings.clone())
+        })?;
+        self.log_hub.info(format!(
+            "外部程序启动总开关已{}（已授权路径 {} 条）",
+            if enabled { "开启" } else { "关闭" },
+            settings.external_launch_allowed_paths.len()
+        ));
+        Ok(settings)
     }
 
     /// 阶段 1：保存某方案的「按应用自动切换」规则（进程名/排除路径子串）。
@@ -4832,6 +5020,7 @@ mod tests {
             foreground_provider: None,
             auto_switch_lock_override: None,
             startup_item_writer: None,
+            external_launcher: None,
         })
         .expect("start test service");
         (service, dir)

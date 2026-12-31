@@ -257,6 +257,10 @@ pub fn run() {
             commands::stop_recording,
             commands::get_recording_state,
             commands::save_recorded_macro,
+            commands::prepare_external_launch_authorization,
+            commands::authorize_external_launch,
+            commands::revoke_external_launch,
+            commands::set_external_launch_enabled,
         ])
         .build(tauri::generate_context!())
         .expect("error while building MacroBridge Tauri application");

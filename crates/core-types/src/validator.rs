@@ -5,6 +5,7 @@
 
 use crate::diagnostic::Diagnostic;
 use crate::error_codes as codes;
+use crate::external_launch::normalize_external_launch_path;
 use crate::ir::{CoordSpace, IrNode, IrProgram, KeyRef};
 use crate::keys::resolve_key_ref;
 use crate::IR_VERSION;
@@ -291,6 +292,17 @@ fn validate_leaf(
                 );
             }
         }
+        IrNode::LaunchApp { path, .. } => {
+            if let Err(reason) = normalize_external_launch_path(path) {
+                diagnostics.push(
+                    Diagnostic::error(
+                        codes::IR_VALIDATION_FAILED,
+                        format!("launch_app.path 非法（{path}）：{reason}"),
+                    )
+                    .with_node_path(path),
+                );
+            }
+        }
         IrNode::Sequence { .. } | IrNode::RepeatTimes { .. } => {}
     }
 }
@@ -364,7 +376,7 @@ pub fn estimate_leaf_actions(program: &IrProgram) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::ir::MacroMouseButton;
+    use crate::ir::{LaunchStyle, MacroMouseButton};
 
     fn ok_root(steps: Vec<IrNode>) -> IrProgram {
         IrProgram::sequence(steps)
@@ -543,6 +555,56 @@ mod tests {
             ProgramValidator::validate(&ok_root(vec![IrNode::TypeText { text: bad_text }]))
                 .is_err()
         );
+    }
+
+    #[test]
+    fn launch_app_path_rules_are_enforced_by_validator() {
+        let good = [
+            r"C:\Tools\App.exe",
+            r"D:\Program Files\My App\APP.EXE",
+            r"E:\中文目录\工具.exe",
+        ];
+        for path in good {
+            let p = ok_root(vec![IrNode::LaunchApp {
+                path: path.to_string(),
+                style: LaunchStyle::Normal,
+            }]);
+            assert!(ProgramValidator::validate(&p).is_ok(), "{path}");
+        }
+        let bad = [
+            "",
+            "notepad.exe",
+            r"tools\app.exe",
+            r"C:\Tools\app.bat",
+            r"C:\Tools\app.exe --flag",
+            r"\\server\share\app.exe",
+            r"\\?\C:\app.exe",
+            r"C:\Tools\..\app.exe",
+            "C:\\Bad\"Path\\app.exe",
+            "C:\\Bad\nPath\\app.exe",
+        ];
+        for path in bad {
+            let p = ok_root(vec![IrNode::LaunchApp {
+                path: path.to_string(),
+                style: LaunchStyle::Hidden,
+            }]);
+            let errs = ProgramValidator::validate(&p).unwrap_err();
+            assert!(
+                errs.iter().any(|d| d.code == codes::IR_VALIDATION_FAILED),
+                "expected IR_VALIDATION_FAILED for {path:?}, got {errs:?}"
+            );
+        }
+        // 节点数/深度限制沿用：嵌套期间 launch_app 照常计数
+        let p = ok_root(vec![IrNode::RepeatTimes {
+            count: 2,
+            steps: vec![IrNode::LaunchApp {
+                path: r"C:\Tools\App.exe".to_string(),
+                style: LaunchStyle::NoActivate,
+            }],
+        }]);
+        let stats = ProgramValidator::validate_with_stats(&p).unwrap();
+        assert_eq!(stats.node_count, 3);
+        assert_eq!(stats.expanded_leaf_count, 2);
     }
 
     #[test]

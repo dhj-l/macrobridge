@@ -24,6 +24,7 @@ import type {
   IrNode,
   IrProgram,
   KeyRef,
+  LaunchStyle,
   LogEntryDto,
   MacroDetailDto,
   MacroDefinition,
@@ -126,8 +127,32 @@ const KNOWN_IR_TYPES = new Set([
   "delay_ms",
   "random_delay_ms",
   "repeat_times",
+  "launch_app",
   "release_modifiers",
 ]);
+
+const BS = String.fromCharCode(92);
+
+/** Mock 外部启动路径校验（仅演示浏览器端交互；真实校验在 Rust win-platform/app-service）。 */
+function normalizeMockExternalLaunchPath(raw: string): string | null {
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+  const norm = trimmed.replaceAll("/", BS);
+  if (norm.length < 7 || norm.length > 1024) return null;
+  if (!/^[A-Za-z]:/.test(norm) || norm[2] !== BS) return null;
+  const rest = norm.slice(3);
+  const segments = rest.split(BS);
+  if (segments.some((seg) => seg === "" || seg === "." || seg === "..")) return null;
+  const forbidden = ['"', "{", "}", "<", ">", "|", "?", "*", ":"];
+  if ([...rest].some((ch) => forbidden.includes(ch) || ch.charCodeAt(0) < 32)) return null;
+  const last = segments[segments.length - 1];
+  if (!last.toLowerCase().endsWith(".exe") || last.toLowerCase() === ".exe") return null;
+  return norm;
+}
+
+function mockLaunchPathEquals(a: string, b: string): boolean {
+  return a.toLowerCase() === b.toLowerCase();
+}
 
 const MOUSE_VK: Record<string, number> = {
   Left: 1,
@@ -185,6 +210,8 @@ function defaultSettings(): AppSettings {
       manualLockMinutes: 30,
       foregroundPollMs: 250,
     },
+    externalLaunchEnabled: false,
+    externalLaunchAllowedPaths: [],
   };
 }
 
@@ -200,6 +227,7 @@ function summarizeNodes(steps: IrNode[], depth = 0, prefix = ""): StepSummary[] 
     } else if (n.type === "key_tap" || n.type === "key_down" || n.type === "key_up") {
       label = `${n.type} ${n.key.kind === "named" ? n.key.name : ""}`;
     } else if (n.type === "repeat_times") label = `有限循环 × ${n.count}`;
+    else if (n.type === "launch_app") label = `启动外部程序 ${n.path}（${n.style}，需授权）`;
     out.push({ path, depth, label, nodeKind: n.type });
     if (n.type === "sequence") out.push(...summarizeNodes(n.steps, depth + 1, path));
     if (n.type === "repeat_times") out.push(...summarizeNodes(n.steps, depth + 1, path));
@@ -605,6 +633,20 @@ function mockExportXmbcText(program: IrProgram): { ok: boolean; text: string; di
             nodePath: path,
           });
           break;
+        case "launch_app": {
+          const styleTag =
+            node.style === "hidden"
+              ? "RUNHID"
+              : node.style === "maximized"
+                ? "RUNMAX"
+                : node.style === "minimized"
+                  ? "RUNMIN"
+                  : node.style === "noActivate"
+                    ? "RUNINA"
+                    : "RUN";
+          out += `{${styleTag}:${node.path}}`;
+          break;
+        }
         case "release_modifiers":
           diagnostics.push({
             severity: "error",
@@ -661,6 +703,15 @@ function validateMockIr(program: IrProgram): Diagnostic[] {
           severity: "error",
           code: "IR_VALIDATION_FAILED",
           message: "random_delay_ms 需满足 0 <= minMs <= maxMs <= 600000",
+          nodePath: path || "root",
+        });
+      }
+    } else if (n.type === "launch_app") {
+      if (normalizeMockExternalLaunchPath(n.path) !== n.path) {
+        diags.push({
+          severity: "error",
+          code: "IR_VALIDATION_FAILED",
+          message: `launch_app.path 非法（需为已规范化的带盘符绝对 .exe 路径）：${n.path}`,
           nodePath: path || "root",
         });
       }
@@ -1070,22 +1121,66 @@ export function createMockTransport(): IpcTransport {
       });
       return outcome;
     }
-    if (trimmed.toUpperCase().includes("{RUN:")) {
-      outcome.diagnostics.push({
-        severity: "error",
-        code: "XMBC_RUN_DISABLED",
-        message: "MVP 为防止粘贴恶意宏自动执行程序而禁用启动外部程序标签（{RUN}）",
-        suggestion: "请移除 {RUN:...} 标签后再导入",
+    const runMatch = trimmed.match(/\{(RUN(?:HID|MAX|MIN|INA)?|RUNADM)(?::([^}]*))?\}/i);
+    let steps: IrNode[] = [];
+    const mockCandidateDiags: Diagnostic[] = [];
+    if (runMatch) {
+      const head = runMatch[1].toUpperCase();
+      if (head === "RUNADM") {
+        outcome.diagnostics.push({
+          severity: "error",
+          code: "XMBC_RUNADM_UNSUPPORTED",
+          message: "管理员启动标签 {RUNADM:...} 永远不支持（Mock 示例诊断）",
+          suggestion: "请删除 {RUNADM:...}；可改用普通 {RUN:绝对路径.exe} 并显式授权",
+        });
+        return outcome;
+      }
+      const rawPath = runMatch[2] ?? "";
+      if (!runMatch[2] || !rawPath.trim()) {
+        outcome.diagnostics.push({
+          severity: "error",
+          code: "XMBC_BAD_PARAM",
+          message: `启动外部程序标签 {${head}} 缺少可执行文件完整绝对路径参数（Mock 示例诊断）`,
+          suggestion: "请写成带盘符绝对 .exe 路径，如 {RUN:C:/Tools/App.exe}",
+        });
+        return outcome;
+      }
+      const normalized = normalizeMockExternalLaunchPath(rawPath);
+      if (!normalized) {
+        outcome.diagnostics.push({
+          severity: "error",
+          code: "XMBC_RUN_PATH_INVALID",
+          message: `启动外部程序标签 {${head}:${rawPath}} 路径非法（Mock 示例诊断）`,
+          suggestion: "需为带盘符的本地绝对 .exe 路径，不支持相对路径、裸 exe 名、命令行参数或 UNC 路径",
+        });
+        return outcome;
+      }
+      const style: LaunchStyle =
+        head === "RUNHID"
+          ? "hidden"
+          : head === "RUNMAX"
+            ? "maximized"
+            : head === "RUNMIN"
+              ? "minimized"
+              : head === "RUNINA"
+                ? "noActivate"
+                : "normal";
+      steps = [{ type: "launch_app", path: normalized, style }];
+      mockCandidateDiags.push({
+        severity: "warning",
+        code: "XMBC_RUN_REQUIRES_AUTHORIZATION",
+        message: `该宏会启动外部程序（${normalized}），保存/导入前需在设置中显式授权`,
+        suggestion: "请完成两步确认授权并开启总开关后再导入",
       });
-      return outcome;
+    } else {
+      steps = trimmed.toUpperCase().includes("{CTRL}C")
+        ? [
+            { type: "key_down", key: key("LCTRL") },
+            { type: "key_tap", key: key("C"), holdMs: 10 },
+            { type: "key_up", key: key("LCTRL") },
+          ]
+        : [{ type: "key_tap", key: key("C"), holdMs: 10 }];
     }
-    const steps: IrNode[] = trimmed.toUpperCase().includes("{CTRL}C")
-      ? [
-          { type: "key_down", key: key("LCTRL") },
-          { type: "key_tap", key: key("C"), holdMs: 10 },
-          { type: "key_up", key: key("LCTRL") },
-        ]
-      : [{ type: "key_tap", key: key("C"), holdMs: 10 }];
     const rootNode: IrNode = { type: "sequence", steps };
     const program: IrProgram = { irVersion: 1, root: rootNode };
     const exportPrev = mockExportXmbcText(program);
@@ -1116,6 +1211,7 @@ export function createMockTransport(): IpcTransport {
           code: "MOCK_PREVIEW_NOTE",
           message: "当前为前端 Mock 预览（简化示例 IR）；连接 Rust 后端后展示真实编译结果",
         },
+        ...mockCandidateDiags,
       ],
       downgradeNotes: [],
     };
@@ -2314,11 +2410,83 @@ export function createMockTransport(): IpcTransport {
       case "clear_runtime_logs":
         state.logs = [];
         return null;
+      case "prepare_external_launch_authorization": {
+        const a = args as CommandArgs<"prepare_external_launch_authorization">;
+        const normalized = normalizeMockExternalLaunchPath(a.path);
+        if (!normalized) {
+          throw new ApiRequestError(
+            "EXTERNAL_LAUNCH_INVALID_PATH",
+            "外部程序启动路径非法：需为带盘符的本地绝对 .exe 路径（Mock 不校验文件是否真实存在）",
+          );
+        }
+        const fileName = normalized.split(BS).pop() || normalized;
+        return {
+          normalizedPath: normalized,
+          fileName,
+          fileSizeBytes: 65536,
+          warning:
+            "高风险：授权并开启总开关后，任何已保存的宏都可以在不再次确认的情况下启动该程序。仅授权你完全信任且路径固定的 .exe；程序文件被替换/移动后运行时将拒绝启动。",
+        };
+      }
+      case "authorize_external_launch": {
+        const a = args as CommandArgs<"authorize_external_launch">;
+        const normalized = normalizeMockExternalLaunchPath(a.path);
+        if (!normalized) {
+          throw new ApiRequestError(
+            "EXTERNAL_LAUNCH_INVALID_PATH",
+            "外部程序启动路径非法：需为带盘符的本地绝对 .exe 路径",
+          );
+        }
+        const list = state.config.settings.externalLaunchAllowedPaths ?? [];
+        if (!list.some((p) => mockLaunchPathEquals(p, normalized))) {
+          if (list.length >= 32) {
+            throw new ApiRequestError("CONFIG_SCHEMA_INVALID", "外部程序启动允许列表最多 32 条");
+          }
+          state.config.settings.externalLaunchAllowedPaths = [...list, normalized];
+        }
+        pushLog("info", `已显式授权外部程序启动路径（Mock）：${normalized}`, "EXTERNAL_LAUNCH_ALLOWED");
+        return structuredClone(state.config.settings);
+      }
+      case "revoke_external_launch": {
+        const a = args as CommandArgs<"revoke_external_launch">;
+        if (!normalizeMockExternalLaunchPath(a.path)) {
+          throw new ApiRequestError(
+            "EXTERNAL_LAUNCH_INVALID_PATH",
+            "撤销路径非法：需为带盘符的本地绝对 .exe 路径",
+          );
+        }
+        const normalized = normalizeMockExternalLaunchPath(a.path)!;
+        const list = state.config.settings.externalLaunchAllowedPaths ?? [];
+        state.config.settings.externalLaunchAllowedPaths = list.filter(
+          (p) => !mockLaunchPathEquals(p, normalized),
+        );
+        pushLog("info", `已撤销外部程序启动授权路径（Mock）：${normalized}`);
+        return structuredClone(state.config.settings);
+      }
+      case "set_external_launch_enabled": {
+        const a = args as CommandArgs<"set_external_launch_enabled">;
+        state.config.settings.externalLaunchEnabled = a.enabled;
+        pushLog(
+          "info",
+          `外部程序启动总开关已${a.enabled ? "开启" : "关闭"}（Mock；已授权路径 ${state.config.settings.externalLaunchAllowedPaths?.length ?? 0} 条）`,
+        );
+        return structuredClone(state.config.settings);
+      }
       case "get_settings":
         return structuredClone(state.config.settings);
       case "update_settings": {
         const a = args as CommandArgs<"update_settings">;
         const s = a.patch;
+        if (
+          s.externalLaunchEnabled !== state.config.settings.externalLaunchEnabled ||
+          JSON.stringify(s.externalLaunchAllowedPaths ?? []) !==
+            JSON.stringify(state.config.settings.externalLaunchAllowedPaths ?? [])
+        ) {
+          throw new ApiRequestError(
+            "CONFIG_SCHEMA_INVALID",
+            "外部程序启动授权字段必须通过 authorize_external_launch、revoke_external_launch 或 set_external_launch_enabled 专用命令修改",
+          );
+        }
         if (s.maxConcurrentTasks < 1 || s.maxConcurrentTasks > 32) {
           throw new ApiRequestError("CONFIG_SCHEMA_INVALID", "maxConcurrentTasks 必须在 1..=32", {
             diagnostics: [{ severity: "error", code: "CONFIG_SCHEMA_INVALID", message: "maxConcurrentTasks 必须在 1..=32" }],
@@ -2393,6 +2561,12 @@ export function createMockTransport(): IpcTransport {
             code: "MOCK_PREVIEW_NOTE",
             message: "Mock 配置包预览：确认导入后将在内存宏库与方案列表中实际生成示例数据",
           },
+          {
+            severity: "info",
+            code: "BUNDLE_EXTERNAL_LAUNCH_RESET",
+            message:
+              "导入配置包不会继承外部程序启动授权：导入提交后本机「外部程序启动」总开关将强制关闭、允许列表清空，需重新显式两步确认授权",
+          },
         ];
         if (missing) {
           diags.push({
@@ -2423,6 +2597,9 @@ export function createMockTransport(): IpcTransport {
         }
         // 一次性消费 token（防文件替换攻击语义在 Mock 内存中也按快照缓存实现）
         state.importTokens.delete(a.previewToken);
+        // V1.2：导入配置包强制重置外部程序启动授权（绝不继承）
+        state.config.settings.externalLaunchEnabled = false;
+        state.config.settings.externalLaunchAllowedPaths = [];
         const newMacroIds: string[] = [];
         cached.macroNames.forEach((nm, idx) => {
           const id = makeId("macro");

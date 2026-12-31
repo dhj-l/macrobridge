@@ -71,6 +71,15 @@ pub fn export_bundle(
         }
     };
 
+    // V1.2 安全边界：`ConfigBundle` 不携带任何本机设置，尤其是外部程序启动授权
+    // （`externalLaunchEnabled` / `externalLaunchAllowedPaths`）。导出时显式清零一份克隆，
+    // 保证未来即便为 bundle 扩展设置字段也绝不会把本机高风险授权带出。
+    let mut exported_settings = config.settings.clone();
+    exported_settings.external_launch_enabled = false;
+    exported_settings.external_launch_allowed_paths.clear();
+    debug_assert!(!exported_settings.external_launch_enabled);
+    debug_assert!(exported_settings.external_launch_allowed_paths.is_empty());
+
     let bundle = ConfigBundle::new(macros, profiles, &now_iso8601());
     bundle
         .validate_header()
@@ -132,6 +141,11 @@ pub fn build_import_preview(
     let missing_macro_refs: Vec<String> = missing.into_iter().collect();
     let resolvable_external_macro_refs: Vec<String> = resolvable.into_iter().collect();
 
+    // V1.2 安全边界：导入配置包后一律重置本机外部程序启动授权，绝不继承他人授权。
+    diagnostics.push(Diagnostic::info(
+        "BUNDLE_EXTERNAL_LAUNCH_RESET",
+        "导入配置包不会继承外部程序启动授权：导入提交后本机「外部程序启动」总开关将强制关闭、允许列表清空，需重新显式两步确认授权",
+    ));
     if !missing_macro_refs.is_empty() {
         diagnostics.push(Diagnostic::warning(
             codes::MACRO_NOT_FOUND,
@@ -252,6 +266,12 @@ pub fn merge_bundle(
     }
 
     let mut working = config.clone();
+    // V1.2 安全边界：导入配置包强制重置本机外部程序启动授权（总开关关闭、允许列表清空），
+    // 绝不继承配置包来源方或旧本机的授权；后续如需启动外部程序必须重新显式授权。
+    let had_external_launch_grant = working.settings.external_launch_enabled
+        || !working.settings.external_launch_allowed_paths.is_empty();
+    working.settings.external_launch_enabled = false;
+    working.settings.external_launch_allowed_paths.clear();
 
     // 2. 容量上限前置拒绝（绝不导入一半）。
     if working.macros.len().saturating_add(bundle.macros.len()) > MAX_MACROS {
@@ -293,6 +313,12 @@ pub fn merge_bundle(
     let mut imported_macro_ids = Vec::with_capacity(bundle.macros.len());
     let mut remapped_macro_count: u32 = 0;
     let mut diagnostics = Vec::new();
+    if had_external_launch_grant {
+        diagnostics.push(Diagnostic::info(
+            "BUNDLE_EXTERNAL_LAUNCH_RESET",
+            "导入配置包已强制重置本机外部程序启动授权（总开关关闭、允许列表清空），未继承任何外部授权",
+        ));
+    }
 
     for (map_key, m) in &bundle.macros {
         let target_id = if resolution.regenerate_ids {

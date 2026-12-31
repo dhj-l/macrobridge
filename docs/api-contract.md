@@ -104,11 +104,11 @@
 
 ---
 
-## 4. Tauri Command 清单（§4.1–4.5 主表 44 个命令 + §4.6 增补索引 12 个命令，共 56 个）
+## 4. Tauri Command 清单（§4.1–4.5 主表 44 个命令 + §4.6 增补索引 16 个命令，共 60 个）
 
 > 说明：阶段 2 增补 2 个幂等命令 `set_key_flash_enabled`（鼠标按键位置实时高亮开关）与 `set_mouse_identification_mode`（方案页按键识别模式开关）；`EngineStatusDto` 追加 `uiAccess: boolean`（默认 false，真实 `TokenUIAccess` 检测值）。其余 42 个命令签名保持冻结不变。
 >
-> 计数口径：§4.1–4.5 主表共 **44** 个命令（阶段 0 冻结 42 个 + 上述阶段 2 增补 2 个）；其余 **12** 个均为后续阶段增补的命令（阶段 1 自动切方案 3 个、阶段 2 XMBC 配置导入 2 个、阶段 3 按键录制器 4 个、阶段 4 按住临时层 3 个），其契约细节记录在 §7.7 对应增补小节，命令名索引见 §4.6。合计 44 + 12 = 56 个，与 `src/types/api.ts` 的 `CommandContractMap` 及 `src-tauri/src/lib.rs` 的 `generate_handler!` 清单一一对应。
+> 计数口径：§4.1–4.5 主表共 **44** 个命令（阶段 0 冻结 42 个 + 上述阶段 2 增补 2 个）；其余 **16** 个均为后续阶段增补的命令（阶段 1 自动切方案 3 个、阶段 2 XMBC 配置导入 2 个、阶段 3 按键录制器 4 个、阶段 4 按住临时层 3 个、V1.2 受控外部程序启动授权 4 个），其契约细节记录在 §7.7 对应增补小节，命令名索引见 §4.6。合计 44 + 16 = 60 个，与 `src/types/api.ts` 的 `CommandContractMap` 及 `src-tauri/src/lib.rs` 的 `generate_handler!` 清单一一对应。
 
 以下参数键名与 `src/types/api.ts` 的 `CommandContractMap` 一一对应（`api.ts` 为准）。
 
@@ -126,9 +126,9 @@
 |---|---|---|---|
 | `list_macros` | `{}` | `MacroSummaryDto[]` | 含 `referenceCount`（被绑定引用次数）、`nodeCount`（IR 节点总数，含容器） |
 | `get_macro` | `{ id: string }` | `MacroDetailDto` | 不存在报 `MACRO_NOT_FOUND`；含 `referencingProfileNames` |
-| `save_macro_candidate` | `{ req: SaveCandidateRequest }`（字段 `input`, `adapterId`, `options`, `item: { candidateKey, name? }`） | `MacroDetailDto` | 后端重新解析源文本定位 `candidateKey`，拒绝含 Error 候选（`CANDIDATE_BLOCKED`），跑 `ProgramValidator`，事务写入存储并生成 `OriginMetadata`（`sourceHash` 用 `core_types::hashing::source_sha256_hex`）。**不绑定、不运行**。 |
-| `save_macro_candidates`（阶段 0 补充批量命令，见 ADR 0002） | `{ req: SaveCandidatesRequest }`（字段 `input`, `adapterId`, `options`, `items: [{ candidateKey, name? }]`） | `MacroDetailDto[]` | 多选事务性导入：**全部**候选存在且无 Error 才提交，否则全部回滚报错（单条失败不导入一半）。空 `items` 报 `CONFIG_SCHEMA_INVALID`。 |
-| `apply_macro_ir_draft` | `{ id: string, draftIr: unknown }` | `MacroDetailDto` | 用 `IrProgram::from_json_value(draftIr)` 解析（未知节点报 `IR_UNKNOWN_NODE_TYPE`，结构非法报 `IR_VALIDATION_FAILED`）+ `ProgramValidator` 校验；通过后 `revision += 1`、持久化并原子更新引擎路由；失败保留旧 `revision` 与运行时快照 |
+| `save_macro_candidate` | `{ req: SaveCandidateRequest }`（字段 `input`, `adapterId`, `options`, `item: { candidateKey, name? }`） | `MacroDetailDto` | 后端重新解析源文本定位 `candidateKey`，拒绝含 Error 候选（`CANDIDATE_BLOCKED`），跑 `ProgramValidator`，事务写入存储并生成 `OriginMetadata`（`sourceHash` 用 `core_types::hashing::source_sha256_hex`）。含 `launch_app` 节点时必须已通过外部程序启动显式授权（总开关开启且全部路径在允许列表），否则返回 `EXTERNAL_LAUNCH_NOT_AUTHORIZED`。**不绑定、不运行**。 |
+| `save_macro_candidates`（阶段 0 补充批量命令，见 ADR 0002） | `{ req: SaveCandidatesRequest }`（字段 `input`, `adapterId`, `options`, `items: [{ candidateKey, name? }]`） | `MacroDetailDto[]` | 多选事务性导入：**全部**候选存在且无 Error 才提交，否则全部回滚报错（单条失败不导入一半）。空 `items` 报 `CONFIG_SCHEMA_INVALID`。含 `launch_app` 且未授权时返回 `EXTERNAL_LAUNCH_NOT_AUTHORIZED`。 |
+| `apply_macro_ir_draft` | `{ id: string, draftIr: unknown }` | `MacroDetailDto` | 用 `IrProgram::from_json_value(draftIr)` 解析（未知节点报 `IR_UNKNOWN_NODE_TYPE`，结构非法报 `IR_VALIDATION_FAILED`）+ `ProgramValidator` 校验；含 `launch_app` 时还须满足外部程序启动授权（否则 `EXTERNAL_LAUNCH_NOT_AUTHORIZED`）；通过后 `revision += 1`、持久化并原子更新引擎路由；失败保留旧 `revision` 与运行时快照 |
 | `recompile_macro_from_xmbc` | `{ id: string, source: string }` | `MacroDetailDto` | 用 `xmbc.simkeys` 重编译 `source`，成功后原子替换 IR、`sourceText` 并 `revision += 1`（更新宏库后所有引用它的方案共享新宏本体，见 PRD 12.2） |
 | `duplicate_macro` | `{ id: string, newName?: string }` | `MacroDetailDto` | 克隆宏本体为新 UUID（独立宏副本，PRD 12.2），初始 `revision = 1` |
 | `rename_macro` | `{ id: string, name: string }` | `MacroDetailDto` | 名称非空，长度 ≤ 128 字符 |
@@ -181,9 +181,9 @@
 | `set_key_flash_enabled`（阶段 2 增补） | `{ enabled: boolean }` | `null` | 幂等开启/关闭 `engine://key-flash` 鼠标按键位置高亮推送（旁路观察）：只切换独立 `key_flash_active` 标志并按并集同步钩子离散事件开关；绝不改 `self_test_active`、不取消自检模拟会话、不发引擎控制命令、不动宏总开关、不写配置持久化；仅状态变化时记一条 Info 日志 |
 | `set_mouse_identification_mode`（阶段 2 增补，第 44 个命令） | `{ enabled: boolean }` | `null` | 方案页「按键识别模式」：开启后右键 / 中键 / X1 / X2 只识别并高亮（`engine://key-flash`），屏蔽系统默认行为；左键永不屏蔽。**权威前台门控（ADR 0008）**：仅当主窗口可见、未最小化且前台聚焦时 `enabled=true` 才置位/刷新心跳，失焦/最小化/隐藏到托盘时立即强制关闭（50ms 前台观察线程 + 壳层窗口事件即时触发，日志含“主窗口失去前台”），后台调用为 no-op 且不延心跳。识别消费的 Down 只投 `self_test_tx` 不投引擎；物理 Up 仍投 `self_test_tx` 并额外投引擎 `release_tx`（满则兜底 `normal_tx`）供清理物理状态/取消 holdRepeat，绝不触发新宏。切换独立 `identification_active` 标志并在同一 `sync_lock` 内同步 `hook.set_self_test_enabled(panel \|\| flash \|\| ident)` 与 `hook.set_mouse_identification_enabled(ident)`；前端仅在本窗口前台且停留方案页时保持 5 秒心跳，失焦/隐藏立即停止且不复活外部自动关闭。超过 20 秒未续期由监控线程自动关闭并写 Warning；`enabled=false`、急停、`set_master_enabled`、方案切换成功、热键切方案、隐藏托盘/退出均强制关闭并 `clear_suppression()`；绝不阻塞等待引擎线程，仅状态翻转时写一条 Info 日志 |
 
-### 4.6 增补命令索引（12 个）
+### 4.6 增补命令索引（16 个）
 
-以下 12 个命令不在 §4.1–4.5 主表内（主表 44 个 + 本索引 12 个 = 全部 56 个）；完整契约、错误码与语义以 §7.7 对应增补小节及 §8 错误码总表为准，参数键名与返回类型以 `src/types/api.ts` 的 `CommandContractMap` 为准。
+以下 16 个命令不在 §4.1–4.5 主表内（主表 44 个 + 本索引 16 个 = 全部 60 个）；完整契约、错误码与语义以 §7.7 对应增补小节及 §8 错误码总表为准，参数键名与返回类型以 `src/types/api.ts` 的 `CommandContractMap` 为准。
 
 | Command | 阶段与简要用途 | `args` → 返回 | 文档位置 |
 |---|---|---|---|
@@ -199,8 +199,12 @@
 | `create_profile_layer` | 阶段 4（V1.1-4）按住临时层 / Fn 层：新建临时层（`holdTrigger` 仅允许中键/X1/X2） | `{ profileId, name, holdTrigger }` → `Profile` | §7.7「阶段 4 增补：按住临时层 / Fn 层（V1.1-4）」 |
 | `update_profile_layer` | 阶段 4：更新临时层名称/触发键（不改变层 id 与层内绑定） | `{ profileId, layerId, name, holdTrigger }` → `Profile` | §7.7「阶段 4 增补：按住临时层 / Fn 层（V1.1-4）」 |
 | `delete_profile_layer` | 阶段 4：删除临时层（层 id 不存在报 `LAYER_NOT_FOUND`） | `{ profileId, layerId }` → `Profile` | §7.7「阶段 4 增补：按住临时层 / Fn 层（V1.1-4）」 |
+| `prepare_external_launch_authorization` | V1.2（ADR 0010）外部程序启动：校验路径并返回规范化路径与两步确认信息（不落盘） | `{ path }` → `ExternalLaunchAuthorizationPreviewDto` | §7.7「V1.2 增补：受控外部程序启动」 |
+| `authorize_external_launch` | V1.2：显式授权一个已校验的绝对 `.exe` 路径（加入允许列表并持久化，不自动开启总开关） | `{ path }` → `AppSettings` | 同上 |
+| `revoke_external_launch` | V1.2：撤销允许列表中的路径（规范化路径大小写不敏感，幂等） | `{ path }` → `AppSettings` | 同上 |
+| `set_external_launch_enabled` | V1.2：切换外部程序启动总开关并持久化（默认关闭） | `{ enabled }` → `AppSettings` | 同上 |
 
-> 备注：阶段 4 未新增其他命令名，仅给主表已有的 `upsert_binding` / `remove_binding` 追加可选 `layerId?` 参数（见 §4.3）；阶段 5（开机自启接线与性能基准）命令数量不变，仍为 56 个。
+> 备注：阶段 4 未新增其他命令名，仅给主表已有的 `upsert_binding` / `remove_binding` 追加可选 `layerId?` 参数（见 §4.3）；阶段 5（开机自启接线与性能基准）命令数量不变，仍为 56 个；V1.2 新增 4 个外部程序启动授权命令后总计 **60** 个。
 
 ---
 
@@ -232,11 +236,11 @@ const unlisten = await listenEvent(EVENT_NAMES.profileChanged, (p) => {
 
 ### 6.1 IR 与校验（`core_types::*`）
 
-- `IrProgram { ir_version: u32, root: IrNode }`（JSON：`{"irVersion":1,"root":...}`）
+- `IrProgram { ir_version: u32, root: IrNode }`（JSON：`{"irVersion":1,"root":...}`）；`IrProgram::launch_app_paths()` / `launch_app_nodes()` 收集 `launch_app` 路径与节点位置。
   - 严格反序列化入口：`IrProgram::from_json_value(value) -> Result<IrProgram, Diagnostic>` 与 `from_json_str(&str)`（未知 `type` 必定报 `IR_UNKNOWN_NODE_TYPE` 并带 `nodePath`）。
   - 树路径操作：`node_at_path(path)`、`replace_at_path(path, node)`、`insert_after_at_path(path, node)`、`remove_at_path(path)`、`move_at_path(path, ±1)`。
   - **路径格式**：根节点路径为 `""`；`root` 为 `sequence` 时，其第 0 个子节点路径为 `"0"`，第 2 个子节点下第 1 个子节点为 `"2.0"`（非 Sequence 根也遵守同一规则：`""` 为根，根容器的子项从 `"0"` 开始）。
-- `IrNode` 16 种 `type` 精确字符串：`sequence`、`key_down`、`key_up`、`key_tap`、`type_text`、`mouse_down`、`mouse_up`、`mouse_click`、`mouse_move_relative`、`mouse_move_absolute`、`mouse_wheel_vertical`、`mouse_wheel_horizontal`、`delay_ms`、`random_delay_ms`、`repeat_times`、`release_modifiers`。
+- `IrNode` 17 种 `type` 精确字符串：`sequence`、`launch_app`（V1.2 增量：`{ path: String, style: LaunchStyle }`，`style ∈ "normal" | "hidden" | "maximized" | "minimized" | "noActivate"`；`irVersion` 保持 1，旧版本加载含 `launch_app` 的配置返回 `IR_UNKNOWN_NODE_TYPE` 明确报错）、`key_down`、`key_up`、`key_tap`、`type_text`、`mouse_down`、`mouse_up`、`mouse_click`、`mouse_move_relative`、`mouse_move_absolute`、`mouse_wheel_vertical`、`mouse_wheel_horizontal`、`delay_ms`、`random_delay_ms`、`repeat_times`、`release_modifiers`。
 - `KeyRef`（`tag = "kind"`）：`{"kind":"named","name":"LCTRL"}` / `{"kind":"virtualKey","code":65}` / `{"kind":"scanCode","code":30,"extended":false}`。`KeyRef::named("ctrl")` 自动归一为 `"LCTRL"`。
 - `MacroMouseButton`：`"Left" | "Middle" | "Right" | "X1" | "X2"`（动作注入用）。
 - `PhysicalMouseButton`：`"Left" | "Middle" | "Right" | "X1" | "X2"`（触发器与物理事件用），`to_vk()` 对应 Win32 鼠标 VK。
@@ -261,6 +265,7 @@ const unlisten = await listenEvent(EVENT_NAMES.profileChanged, (p) => {
 | 绝对坐标 | `gHubNormalized65535` ∈ [0, 65535]；`virtualDesktopPixels` ∈ [i32::MIN, i32::MAX] 且有限 | `IR_VALIDATION_FAILED` |
 | 滚轮 `clicks` | 非 0 且绝对值 ≤ 120 | `IR_VALIDATION_FAILED` |
 | `KeyRef` | 必须可经 `keys::resolve_key_ref` 解析（VK `1..=254`；**扫描码 `1..=255` 任意值，不要求命中键名表（ADR 0003）**；`named` 在键名表中） | `IR_VALIDATION_FAILED` |
+| `launch_app.path`（V1.2 ADR 0010） | 带盘符本地绝对路径（`X://...` 或 `X:/...`），必须以 `.exe` 结尾（大小写不敏感），≤ 1024 字符；禁止相对路径/裸 exe 名、UNC/设备路径（`\\server`/`\\.\`/`\\?\`）、命令行参数、`"`/`{`/`}`/控制字符/换行、`< > \| ? * :`、空路径段与 `.`/`..` 段 | `IR_VALIDATION_FAILED` |
 
 辅助函数：`count_ir_nodes(&program) -> u32`（含容器）、`estimate_leaf_actions(&program) -> u64`（展开后非容器叶子数）。
 
@@ -411,6 +416,7 @@ const unlisten = await listenEvent(EVENT_NAMES.profileChanged, (p) => {
    - 方向：`UP`、`DOWN`、`LEFT`、`RIGHT`。
    - 功能键：`F1`～`F24`（严格匹配 `F` 后跟 `1..=24` 整数且无前导零要求限制——`F01` 不属于规范标签，报 `XMBC_UNKNOWN_TAG`；实现直接生成 24 项白名单映射表最稳）。
    - 小键盘：`NUM0`～`NUM9` → 同名；`NUM+`→`NUMADD`、`NUM-`→`NUMSUB`、`NUM*`→`NUMMUL`、`NUM.`→`NUMDEC`、**`NUM/`→`NUMDIV`**（ADR 0003 新增）、`NUMENTER`→`NUMENTER`。
+   - 媒体键/音量键/浏览器键（V1.2 ADR 0010，14 个官方标签，标签头大小写不敏感、不消费参数错误）：`MEDIAPLAY`→`MEDIAPLAY`、`MEDIASTOP`→`MEDIASTOP`、`MEDIANEXT`→`MEDIANEXT`、`MEDIAPREV`→`MEDIAPREV`、`VOL+`→`VOLUMEUP`、`VOL-`→`VOLUMEDOWN`、`MUTE`→`VOLUMEMUTE`、`BACK`→`BROWSERBACK`、`FORWARD`→`BROWSERFORWARD`、`STOP`→`BROWSERSTOP`、`REFRESH`→`BROWSERREFRESH`、`WEBHOME`→`BROWSERHOME`、`SEARCH`→`BROWSERSEARCH`、`FAVORITES`→`BROWSERFAVORITES`（均为 `Named` 键，`scan_code=0`、`extended=true`，VK `0xA6..=0xB3`，扫描码模式回退 VK；`{VOL+}`/`{VOL-}` 含 `+`/`-` 仍按无冒号标签整体识别）。
    - 码值标签（参数标签，必须带 `:` 与合法参数）：
      - `{VKC:n}`：`n` 整数 `1..=254` → `KeyRef::virtual_key(n)`；非法/超范围报 `XMBC_BAD_PARAM`。
      - `{EXT:n}`：`n` 整数 `1..=254` → `KeyRef::virtual_key(n)`（`EXT` 与 `VKC` 都映射为 `VirtualKey`，因为 IR `VirtualKey` 在扩展键上由 `resolve_key_ref`/`is_extended_vk` 处理扩展位）；非法报 `XMBC_BAD_PARAM`。
@@ -430,7 +436,10 @@ const unlisten = await listenEvent(EVENT_NAMES.profileChanged, (p) => {
    - **`{MADD:x,y}`**（ADR 0003 新增）：`arg_raw` 按英文逗号 `,` 分割**必须恰好 2 段**，每段 trim 后解析为 `i64` 整数且绝对值 ≤ `1_000_000`（`±1,000,000` 允许，负号允许，`+10` 可允许或拒绝均按 Rust `i64::from_str` 支持），转 `i32` 生成 `mouse_move_relative { dx, dy }`（不消费 `pending_modifiers` 与 `pending_hold_ms`）。格式错/缺逗号/非整数/超范围报 `XMBC_BAD_PARAM`。
    - **`{CLEAR}`**：**只清空 `pending_modifiers`，不生成任何 IR 节点（绝不生成 `release_modifiers`），不清除 `pending_hold_ms`**。断言 `"{CTRL}{CLEAR}A"` 的 IR 与普通 `"A"` **完全相等**，`"{CTRL}{CLEAR}"` 不报错且生成空 `steps`。
 5. **特殊错误码标签（优先于普通参数校验匹配）**：
-   - 标签头为 `RUN`（`{RUN:...}` 或裸 `{RUN}`）→ **`XMBC_RUN_DISABLED`**（message 写明“MVP 为防止粘贴恶意宏自动执行程序而禁用启动外部程序标签（{RUN}）”）。
+   - **V1.2 外部程序启动标签（ADR 0010）**：
+     - `{RUNADM:...}`（含无参数/无冒号/裸名形式）→ 永远拒绝，**`XMBC_RUNADM_UNSUPPORTED`**（明确说明管理员启动永远不支持）。
+     - `{RUN:<路径>}`、`{RUNHID:<路径>}`、`{RUNMAX:<路径>}`、`{RUNMIN:<路径>}`、`{RUNINA:<路径>}`：缺少冒号/参数或空路径 → `XMBC_BAD_PARAM`；路径未通过上述 `launch_app.path` 安全规则（裸 exe 名/相对路径/带参数/UNC/设备路径/非 `.exe`/非法字符/超长等）→ **`XMBC_RUN_PATH_INVALID`**；合法时编译为 `launch_app { path: 规范化路径, style }`（`RUN→normal`、`RUNHID→hidden`、`RUNMAX→maximized`、`RUNMIN→minimized`、`RUNINA→noActivate`）并在**候选级 `diagnostics`** 追加恰好一条 Warning **`XMBC_RUN_REQUIRES_AUTHORIZATION`**（列出路径，提示保存/导入前需在设置中显式授权）。不再返回历史 `XMBC_RUN_DISABLED`（常量保留）。
+     - 导出器：`launch_app` 按 `style` 反向映射回 `{RUN:path}`/`{RUNHID:path}`/`{RUNMAX:path}`/`{RUNMIN:path}`/`{RUNINA:path}`，往返 IR 完全一致。
    - **`{PRESS}` / `{RELEASE}`（ADR 0007，已正式支持，不再返回 `XMBC_UNVERIFIED_TAG`）**：官方 2.20.5 帮助原文为 `{PRESS} Press down the following key` / `{RELEASE} Release (let go of) the following key` / `NOTE: You must {RELEASE} any key you {PRESS} in the same sequence!`，且用户真实 XMBC 宏 `{PRESS}e{WAITMS:310}{RELEASE}e...` 已验证有效。
      - 标签头大小写不敏感、**不接受参数**：`{PRESS:abc}`、`{RELEASE:e}` 等带冒号形式返回 `XMBC_BAD_PARAM`（提示这两个标签不接受参数）。
      - **run 语义**：`{PRESS}` 进入 press run（产出 `key_down`），`{RELEASE}` 进入 release run（产出 `key_up`）。run 中的连续普通 ASCII 按键字符（字母/数字/空格/Tab/标点，沿用裸字符映射）全部按当前 run 产出，直到遇到任意 `{...}` 标签、非 ASCII 文本或文本结束。run 中遇到单个具名/码值键盘标签（`{SPACE}`、`{RETURN}`、`{F1}` 等或 `{VKC:n}`/`{SC:n}`/`{SCE:n}`）时，该标签按当前 run 产出一次后 run 立即结束。run 中遇到其他标签（`{WAITMS...}`、`{HOLDMS...}`、`{LMB...}`、`{CTRL}`、`{CLEAR}`、新的 `{PRESS}`/`{RELEASE}` 等）：若本轮 run 已产出至少一个按键，先结束 run 再按该标签原规则处理；若未产出任何按键，返回 `XMBC_BAD_PARAM`（`{PRESS}`/`{RELEASE}` 后必须紧跟至少一个键盘按键）。`{CLEAR}` 额外结束当前 run（仍只清 `pending_modifiers`，不清空“已按住键集合”）；若 run 未产出按键就遇到 `{CLEAR}` 仍按未产出规则报 `XMBC_BAD_PARAM`。
@@ -439,7 +448,7 @@ const unlisten = await listenEvent(EVENT_NAMES.profileChanged, (p) => {
      - **导出往返**：非修饰且构成合法配对的 `key_down`/`key_up` 导出为 `{PRESS}<键>{CLEAR}` / `{RELEASE}<键>{CLEAR}`（`{CLEAR}` 作为 run 终止分隔符，防止后续普通字符按键被卷入 run）；键标签沿用 `key_label`（普通键单字符、具名键 `named_key_tag`、`VKC/SC/SCE` 现有格式）。不平衡、重复/反序、修饰键裸 `key_down`/`key_up` 未命中现有 peephole 时仍返回 `XMBC_EXPORT_UNSUPPORTED`。
      - `core_types::error_codes::XMBC_UNVERIFIED_TAG` 常量保留不删（避免破坏公共 API），当前解析器已无触发路径。
    - 标签头为 `CB`（`{CB:...}`）→ `XMBC_UNSUPPORTED_TAG`（剪贴板覆盖风险，MVP 不支持）。
-   - 标签头或全名属于官方存在但 MVP 不实现的标签集合：`VOL+`、`VOL-`、`MUTE`、`BRIGHTNESS+`、`BRIGHTNESS-`、`MXADD`、`MYADD`、`MXSET`、`MYSET`、`NUMLOCKON`、`NUMLOCKOFF`、`CAPSLOCKON`、`CAPSLOCKOFF`、`SCROLLLOCKON`、`SCROLLLOCKOFF` → **`XMBC_UNSUPPORTED_TAG`**（message 说明官方有此标签但 MVP 范围不支持，绝不静默忽略）。
+   - 标签头或全名属于官方存在但当前范围不支持的标签集合：`BRIGHTNESS+`、`BRIGHTNESS-`、`MXADD`、`MYADD`、`MXSET`、`MYSET`、`NUMLOCKON`、`NUMLOCKOFF`、`CAPSLOCKON`、`CAPSLOCKOFF`、`SCROLLLOCKON`、`SCROLLLOCKOFF` → **`XMBC_UNSUPPORTED_TAG`**（message 说明官方有此标签但当前范围不支持，绝不静默忽略）。V1.2 起 `VOL+`/`VOL-`/`MUTE` 与媒体/浏览器键已移出该集合。
 6. **缺失冒号与未知标签**：
    - 已知参数标签头 `WAIT`、`WAITMS`、`HOLD`、`HOLDMS`、`VKC`、`EXT`、`SC`、`SCE`、`MADD` **未带 `:` 冒号**（如 `{WAITMS}`）→ 报 `XMBC_BAD_PARAM`（提示缺少参数与冒号）；但若标签头是 `{WAITMS100}` 这种整体不是已知标签头的（`tag_head == "WAITMS100"`）→ **`XMBC_UNKNOWN_TAG`**（官方示例漏冒号笔误，不支持无冒号语法）。
    - 不在以上任何白名单/分类中的标签（`{FOO}`、`{ENTER}`、`{ESC}`、`{LCTRL}`、`{LALT}`、`{LSHIFT}`、`{A}`、`{F25}`、`{F00}`、`{NUM0..}` 等）→ **`XMBC_UNKNOWN_TAG`**。
@@ -671,6 +680,22 @@ const unlisten = await listenEvent(EVENT_NAMES.profileChanged, (p) => {
 - **前端**：设置页 `launchAtStartup` 文案改为真实行为说明（HKCU Run 值名 `MacroBridge`、带引号当前 exe 全路径、不带参数、关闭移除、建议安装稳定路径如 Program Files）。
 - **性能基准**：新增 Criterion 基准 `source-xmbc/benches/parse_100kb.rs`、`source-ghub-lua/benches/parse_100kb.rs`、`engine/benches/interpreter.rs`、`profile-store/benches/config_io.rs`，以及独立端到端探针 `app-service/examples/mvp_perf_probe.rs`（QpcClock 统计 P50/P95/P99）；实测结果与未覆盖项见 `docs/benchmarks-mvp.md`。基准仅作为 dev-dependency/bench/example，不进入普通 `cargo test` 与发布产物。
 
+
+#### V1.2 增补：媒体/音量/浏览器键与受控外部程序启动（ADR 0010）
+
+- **媒体/音量/浏览器键（14 个）**：`keys.rs` 新增 `MEDIANEXT`/`MEDIAPREV`/`MEDIASTOP`/`MEDIAPLAY`（VK `0xB0..=0xB3`）、`VOLUMEMUTE`/`VOLUMEDOWN`/`VOLUMEUP`（VK `0xAD..=0xAF`）、`BROWSERBACK`/`BROWSERFORWARD`/`BROWSERREFRESH`/`BROWSERSTOP`/`BROWSERSEARCH`/`BROWSERFAVORITES`/`BROWSERHOME`（VK `0xA6..=0xAC`）；全部 `scan_code=0`、`extended=true`，扫描码模式自动回退 VK。`is_extended_vk` 覆盖 `0xA6..=0xB3`，`{VKC:n}` 与 `resolve_key_ref` 反查一致。
+- **新增 IR 节点**：`launch_app { path, style }`（`LaunchStyle` 5 值），`KNOWN_IR_NODE_TYPES` 17 项；旧版本加载含该节点的配置返回 `IR_UNKNOWN_NODE_TYPE`（明确报错，不静默跳过）；`irVersion` / `schemaVersion` 不变。
+- **新增设置字段**（`AppSettings`，均 `#[serde(default)]` 向后兼容）：
+  - `externalLaunchEnabled: bool = false`（默认关闭的总开关）；
+  - `externalLaunchAllowedPaths: Vec<String> = []`（最多 32 条；`validate()` 要求每条为已规范化绝对 `.exe` 路径、大小写不敏感去重、≤ 1024 字符）。
+  - `update_settings` 若收到与当前值不同的上述两个字段返回 `CONFIG_SCHEMA_INVALID`，授权变更只能经下列 4 个专用命令。
+- **新增命令（4 个，总命令 60）**：`prepare_external_launch_authorization { path } → ExternalLaunchAuthorizationPreviewDto { normalizedPath, fileName, fileSizeBytes, warning }`；`authorize_external_launch { path } → AppSettings`；`revoke_external_launch { path } → AppSettings`；`set_external_launch_enabled { enabled } → AppSettings`。全部经 `mutate_config` 事务写盘（`persist_lock` 原子发布）；只读模式返回 `CONFIG_READ_ONLY`；`resolve_existing_exe_path` 校验文件存在、普通文件、非符号链接/重解析点、`canonicalize` 一致。
+- **配置包隔离**：导出 JSON 不含任何授权字段；`preview_import_bundle` 与 `merge_bundle` 追加 `BUNDLE_EXTERNAL_LAUNCH_RESET` Info 诊断；`merge_bundle`/`commit_import_bundle` 强制重置本机授权为关闭 + 空列表，绝不继承。
+- **保存/编辑防护**：`save_macro_candidate`/`save_macro_candidates`/`apply_macro_ir_draft`/`recompile_macro_from_xmbc` 遇到未授权 `launch_app` 返回 `EXTERNAL_LAUNCH_NOT_AUTHORIZED`（`details.unauthorizedPaths` 与 `details.externalLaunchEnabled`）。
+- **引擎与运行时**：`EngineNotification::LaunchAppRequested { taskId, macroId, path, style }`；引擎不调用 OS API、不阻塞。`EngineHostContext.externalLaunchQueue` 非阻塞入队容量 64，满/断开记录 Error `EXTERNAL_LAUNCH_QUEUE_FULL`；后台线程 `macrobridge-ext-launch` fail-closed 复核（总开关、允许列表、路径规范化、运行时文件校验），拒绝写 Warning `EXTERNAL_LAUNCH_DENIED`，成功写 Info `EXTERNAL_LAUNCH_ALLOWED`，失败写 Warning `EXTERNAL_LAUNCH_FAILED`；同一路径 60 秒滚动窗口最多 6 次，超限 Warning `EXTERNAL_LAUNCH_RATE_LIMITED`。
+- **平台启动器**：`win-platform::launcher::WinExternalLauncher` → `CreateProcessW(lpApplicationName=完整绝对路径, lpCommandLine=NULL)`，不经 shell、不拼参数；`hidden` 用 `SW_HIDE + CREATE_NO_WINDOW`，`normal`/`maximized`/`minimized`/`noActivate` 用对应 `SW_*`；启动后立即关闭句柄不等待进程；真实启动测试 `#[ignore]`，自动测试注入 Mock `ExternalLauncher`。
+- **前端**：`ExternalLaunchAuthModal.vue` 两步确认（步骤 1 `prepare` 校验；步骤 2 展示完整规范化路径/文件名/大小/风险提示，勾选风险确认后才可点击确认并调用 `authorize_external_launch`，可同时开启总开关；取消不调用后端）；设置页「外部程序启动（高风险）」区块显示总开关/允许列表/逐条撤销/添加授权；`MacroSourceTab` 导入含 `launch_app` 候选前检测并弹出该弹窗引导，完成后自动重试导入；Mock 同步实现 4 个新命令与路径/授权重置语义。
+
 ---
 
 ## 8. 错误码总表
@@ -678,7 +703,7 @@ const unlisten = await listenEvent(EVENT_NAMES.profileChanged, (p) => {
 ### 8.1 PRD 19.2 基线错误码（常量全在 `core_types::error_codes`）
 
 - 输入层：`INPUT_TOO_LARGE`、`INPUT_ENCODING_INVALID`
-- XMBC：`XMBC_UNKNOWN_TAG`、`XMBC_UNSUPPORTED_TAG`、`XMBC_RUN_DISABLED`、`XMBC_BAD_PARAM`、`XMBC_DANGLING_MODIFIER`、`XMBC_MALFORMED_BRACE`、`XMBC_UNVERIFIED_TAG`（常量保留，`{PRESS}`/`{RELEASE}` 正式支持后当前无触发路径）
+- XMBC：`XMBC_UNKNOWN_TAG`、`XMBC_UNSUPPORTED_TAG`、`XMBC_RUN_DISABLED`（历史常量保留，V1.2 起不再返回）、`XMBC_RUN_PATH_INVALID`、`XMBC_RUNADM_UNSUPPORTED`、`XMBC_RUN_REQUIRES_AUTHORIZATION`（Warning）、`XMBC_BAD_PARAM`、`XMBC_DANGLING_MODIFIER`、`XMBC_MALFORMED_BRACE`、`XMBC_UNVERIFIED_TAG`（常量保留，`{PRESS}`/`{RELEASE}` 正式支持后当前无触发路径）
 - Lua：`LUA_SYNTAX_ERROR`、`LUA_NO_ON_EVENT`、`LUA_DUPLICATE_ON_EVENT`、`LUA_UNSUPPORTED_API`、`LUA_DYNAMIC_CONDITION`、`LUA_DYNAMIC_VARIABLE`、`LUA_UNSUPPORTED_LOOP_KIND`、`LUA_DYNAMIC_LOOP_UNSUPPORTED`、`LUA_FOR_LOOP_TOO_LARGE`、`LUA_STATIC_BUDGET_EXCEEDED`、`LUA_RECURSION_UNSUPPORTED`、`LUA_MUTABLE_LOCAL_UNSUPPORTED`、`LUA_UNKNOWN_KEY_NAME`、`LUA_UNKNOWN_SCANCODE`、`LUA_BAD_API_ARG`、`LUA_TOP_LEVEL_ACTION`、`LUA_UNSUPPORTED_TABLE`
 - IR 与执行：`IR_UNKNOWN_NODE_TYPE`、`IR_VALIDATION_FAILED`、`IR_NODE_LIMIT_EXCEEDED`、`INPUT_SEND_PARTIAL`、`ENGINE_RATE_LIMIT_TRIPPED`、`ENGINE_MAX_TASKS_REACHED`
 - 配置与热键：`CONFIG_SCHEMA_INVALID`、`CONFIG_VERSION_TOO_NEW`、`PROFILE_NAME_CONFLICT`、`BINDING_TRIGGER_CONFLICT`、`MACRO_IN_USE`、`HOTKEY_CONFLICT`、`EMERGENCY_HOTKEY_REQUIRED`
@@ -710,6 +735,14 @@ const unlisten = await listenEvent(EVENT_NAMES.profileChanged, (p) => {
 | `REQUEST_CANCELLED` | Error | 长任务被取消（前端可静默或提示“已取消”，不弹错误红框） |
 | `HOOK_INSTALL_FAILED` | Error | 安装钩子失败（权限或会话受限） |
 | `UAC_CANCELLED` / `ELEVATION_FAILED` | Error / Info（用户主动取消可用 Info 提示） | UAC 取消（Win32 1223）/ 提权失败（当前进程保持运行不退出） |
+| `EXTERNAL_LAUNCH_NOT_AUTHORIZED` | Error | 保存/编辑含 `launch_app` 的宏时总开关未开启或路径不在允许列表 |
+| `EXTERNAL_LAUNCH_INVALID_PATH` | Error | 授权相关命令路径非法（不存在/非普通 `.exe`/重解析点/`canonicalize` 不一致/语法违规） |
+| `EXTERNAL_LAUNCH_DENIED` | Warning（日志码） | 运行时 fail-closed 拒绝启动（总开关/允许列表/运行时文件校验不通过） |
+| `EXTERNAL_LAUNCH_ALLOWED` | Info（日志码） | 运行时授权通过并已调用启动器 |
+| `EXTERNAL_LAUNCH_RATE_LIMITED` | Warning（日志码） | 同一路径 60 秒滚动窗口超过 6 次启动 |
+| `EXTERNAL_LAUNCH_FAILED` | Warning（日志码/命令错误） | 平台层启动失败或当前实例未注入启动器 |
+| `EXTERNAL_LAUNCH_QUEUE_FULL` | Error（日志码） | 外部启动请求队列已满或工作线程已断开 |
+| `BUNDLE_EXTERNAL_LAUNCH_RESET` | Info（诊断码） | 配置包导入预览/合并提示已强制重置本机外部启动授权 |
 | `MOCK_PREVIEW_NOTE` | Info（仅前端 Mock） | 仅出现在前端 `mock.ts` 预览，真实后端不会发此码 |
 
 ---

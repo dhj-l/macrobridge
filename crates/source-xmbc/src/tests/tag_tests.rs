@@ -600,3 +600,86 @@ fn tag_head_surrounding_whitespace_trimmed_and_accepted() {
         vec![down_named("LCTRL"), tap_named("A", 10), up_named("LCTRL")]
     );
 }
+
+#[test]
+fn media_volume_browser_tags_map_to_canonical_named_keys() {
+    // 媒体键
+    assert_eq!(ok_steps("{MEDIAPLAY}"), vec![tap_named("MEDIAPLAY", 10)]);
+    assert_eq!(ok_steps("{MEDIASTOP}"), vec![tap_named("MEDIASTOP", 10)]);
+    assert_eq!(ok_steps("{MEDIANEXT}"), vec![tap_named("MEDIANEXT", 10)]);
+    assert_eq!(ok_steps("{MEDIAPREV}"), vec![tap_named("MEDIAPREV", 10)]);
+    // 音量键（含 + / - 的标签名不会被参数解析误判）
+    assert_eq!(ok_steps("{VOL+}"), vec![tap_named("VOLUMEUP", 10)]);
+    assert_eq!(ok_steps("{VOL-}"), vec![tap_named("VOLUMEDOWN", 10)]);
+    assert_eq!(ok_steps("{MUTE}"), vec![tap_named("VOLUMEMUTE", 10)]);
+    // 浏览器键
+    assert_eq!(ok_steps("{BACK}"), vec![tap_named("BROWSERBACK", 10)]);
+    assert_eq!(ok_steps("{FORWARD}"), vec![tap_named("BROWSERFORWARD", 10)]);
+    assert_eq!(ok_steps("{STOP}"), vec![tap_named("BROWSERSTOP", 10)]);
+    assert_eq!(ok_steps("{REFRESH}"), vec![tap_named("BROWSERREFRESH", 10)]);
+    assert_eq!(ok_steps("{WEBHOME}"), vec![tap_named("BROWSERHOME", 10)]);
+    assert_eq!(ok_steps("{SEARCH}"), vec![tap_named("BROWSERSEARCH", 10)]);
+    assert_eq!(
+        ok_steps("{FAVORITES}"),
+        vec![tap_named("BROWSERFAVORITES", 10)]
+    );
+}
+
+#[test]
+fn media_and_browser_keys_use_vk_fallback_and_respect_modifier_and_hold() {
+    for name in [
+        "MEDIAPLAY",
+        "MEDIASTOP",
+        "MEDIANEXT",
+        "MEDIAPREV",
+        "VOLUMEUP",
+        "VOLUMEDOWN",
+        "VOLUMEMUTE",
+        "BROWSERBACK",
+        "BROWSERFORWARD",
+        "BROWSERREFRESH",
+        "BROWSERSTOP",
+        "BROWSERSEARCH",
+        "BROWSERFAVORITES",
+        "BROWSERHOME",
+    ] {
+        let resolved = resolve_key_ref(&KeyRef::named(name)).unwrap();
+        assert_eq!(resolved.scan_code, 0, "{name} 必须走 VK 回退");
+        assert!(resolved.extended, "{name}");
+        assert!(resolved.vk >= 0xA6 && resolved.vk <= 0xB3, "{name}");
+    }
+    // 标签名大小写不敏感（官方标签名本身，不是内部规范键名）
+    assert_eq!(ok_steps("{mediaplay}"), vec![tap_named("MEDIAPLAY", 10)]);
+    assert_eq!(ok_steps("{vol+}"), vec![tap_named("VOLUMEUP", 10)]);
+    assert_eq!(ok_steps("{WebHome}"), vec![tap_named("BROWSERHOME", 10)]);
+    // 消费 {HOLDMS} 与待生效修饰键
+    assert_eq!(
+        ok_steps("{HOLDMS:25}{MEDIANEXT}"),
+        vec![tap_named("MEDIANEXT", 25)]
+    );
+    assert_eq!(
+        ok_steps("{CTRL}{VOL+}"),
+        vec![
+            down_named("LCTRL"),
+            tap_named("VOLUMEUP", 10),
+            up_named("LCTRL")
+        ]
+    );
+    // 不再落到 XMBC_UNKNOWN_TAG / XMBC_UNSUPPORTED_TAG（上方 ok_steps 成功即解析为 Named 键）
+}
+
+#[test]
+fn brightness_and_lock_switch_tags_remain_unsupported_after_v12() {
+    for tag in [
+        "{BRIGHTNESS+}",
+        "{BRIGHTNESS-}",
+        "{NUMLOCKON}",
+        "{NUMLOCKOFF}",
+        "{CAPSLOCKON}",
+        "{CAPSLOCKOFF}",
+        "{SCROLLLOCKON}",
+        "{SCROLLLOCKOFF}",
+    ] {
+        assert_eq!(err_code(tag), "XMBC_UNSUPPORTED_TAG", "{tag}");
+    }
+}

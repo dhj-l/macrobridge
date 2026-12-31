@@ -10,8 +10,9 @@ use crate::error_codes as codes;
 use crate::validator::ProgramValidator;
 use crate::IR_VERSION;
 
-pub const KNOWN_IR_NODE_TYPES: [&str; 16] = [
+pub const KNOWN_IR_NODE_TYPES: [&str; 17] = [
     "sequence",
+    "launch_app",
     "key_down",
     "key_up",
     "key_tap",
@@ -148,6 +149,47 @@ impl IrProgram {
             }
             _ => false,
         }
+    }
+
+    /// 收集树中全部 `launch_app` 节点路径（按深度优先顺序，保留重复；供授权校验与导出器准备）。
+    pub fn launch_app_paths(&self) -> Vec<&str> {
+        let mut out = Vec::new();
+        let mut stack: Vec<&IrNode> = vec![&self.root];
+        while let Some(node) = stack.pop() {
+            match node {
+                IrNode::LaunchApp { path, .. } => out.push(path.as_str()),
+                IrNode::Sequence { steps } | IrNode::RepeatTimes { steps, .. } => {
+                    for s in steps.iter().rev() {
+                        stack.push(s);
+                    }
+                }
+                _ => {}
+            }
+        }
+        out
+    }
+
+    /// 收集树中全部 `launch_app` 节点的 `(nodePath, path, style)`（供播放前授权校验诊断定位）。
+    pub fn launch_app_nodes(&self) -> Vec<(String, &str, LaunchStyle)> {
+        let mut out = Vec::new();
+        let mut stack: Vec<(String, &IrNode)> = vec![(String::new(), &self.root)];
+        while let Some((path, node)) = stack.pop() {
+            match node {
+                IrNode::LaunchApp { path: p, style } => out.push((path, p.as_str(), *style)),
+                IrNode::Sequence { steps } | IrNode::RepeatTimes { steps, .. } => {
+                    for (idx, child) in steps.iter().enumerate().rev() {
+                        let child_path = if path.is_empty() {
+                            idx.to_string()
+                        } else {
+                            format!("{path}.{idx}")
+                        };
+                        stack.push((child_path, child));
+                    }
+                }
+                _ => {}
+            }
+        }
+        out
     }
 
     pub fn remove_at_path(&mut self, path: &str) -> Option<IrNode> {
@@ -313,6 +355,13 @@ pub enum IrNode {
         count: u32,
         steps: Vec<IrNode>,
     },
+    /// V1.2：请求宿主启动外部程序（默认关闭 + 显式授权 + 运行时 fail-closed 复核）。
+    /// **增量兼容**：旧程序无需迁移；旧版本加载含 `launch_app` 的配置会因未知节点类型
+    /// `IR_UNKNOWN_NODE_TYPE` 明确报错（见 ADR 0010），绝不静默跳过。
+    LaunchApp {
+        path: String,
+        style: LaunchStyle,
+    },
     ReleaseModifiers,
 }
 
@@ -334,6 +383,7 @@ impl IrNode {
             Self::DelayMs { .. } => "delay_ms",
             Self::RandomDelayMs { .. } => "random_delay_ms",
             Self::RepeatTimes { .. } => "repeat_times",
+            Self::LaunchApp { .. } => "launch_app",
             Self::ReleaseModifiers => "release_modifiers",
         }
     }
@@ -344,6 +394,22 @@ impl IrNode {
             _ => None,
         }
     }
+}
+
+/// 外部程序启动窗口样式（对应 XMBC `{RUN}`/`{RUNHID}`/`{RUNMAX}`/`{RUNMIN}`/`{RUNINA}`）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize, JsonSchema)]
+pub enum LaunchStyle {
+    #[default]
+    #[serde(rename = "normal")]
+    Normal,
+    #[serde(rename = "hidden")]
+    Hidden,
+    #[serde(rename = "maximized")]
+    Maximized,
+    #[serde(rename = "minimized")]
+    Minimized,
+    #[serde(rename = "noActivate")]
+    NoActivate,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
@@ -546,6 +612,82 @@ mod tests {
             "root": { "steps": [] }
         });
         assert!(IrProgram::from_json_value(no_type).is_err());
+    }
+
+    #[test]
+    fn launch_app_ir_json_fields_are_exact() {
+        let node = IrNode::LaunchApp {
+            path: r"C:\Tools\App.exe".to_string(),
+            style: LaunchStyle::Hidden,
+        };
+        let v = serde_json::to_value(&node).unwrap();
+        assert_eq!(
+            v,
+            serde_json::json!({
+                "type": "launch_app",
+                "path": "C:\\Tools\\App.exe",
+                "style": "hidden"
+            })
+        );
+        // 所有样式序列化名固定（camelCase）
+        for (style, expected) in [
+            (LaunchStyle::Normal, "normal"),
+            (LaunchStyle::Hidden, "hidden"),
+            (LaunchStyle::Maximized, "maximized"),
+            (LaunchStyle::Minimized, "minimized"),
+            (LaunchStyle::NoActivate, "noActivate"),
+        ] {
+            assert_eq!(
+                serde_json::to_value(style).unwrap(),
+                serde_json::json!(expected)
+            );
+            let parsed: LaunchStyle = serde_json::from_value(serde_json::json!(expected)).unwrap();
+            assert_eq!(parsed, style);
+        }
+        // 反序列化严格拒绝未知字段/非法样式
+        let ok: IrNode = serde_json::from_str(
+            r#"{"type":"launch_app","path":"C:\\App.exe","style":"noActivate"}"#,
+        )
+        .unwrap();
+        assert!(matches!(ok, IrNode::LaunchApp { .. }));
+        assert!(serde_json::from_str::<IrNode>(
+            r#"{"type":"launch_app","path":"C:\\App.exe","style":"noActivate","extra":1}"#
+        )
+        .is_err());
+        assert!(serde_json::from_str::<IrNode>(
+            r#"{"type":"launch_app","path":"C:\\App.exe","style":"bogus"}"#
+        )
+        .is_err());
+        // 从 JSON 严格解析并收集路径
+        let program = IrProgram::from_json_value(serde_json::json!({
+            "irVersion": 1,
+            "root": {
+                "type": "sequence",
+                "steps": [
+                    { "type": "delay_ms", "ms": 10 },
+                    {
+                        "type": "repeat_times",
+                        "count": 2,
+                        "steps": [
+                            { "type": "launch_app", "path": "C:\\Tools\\A.exe", "style": "normal" },
+                            { "type": "launch_app", "path": "D:\\Tools\\B.exe", "style": "maximized" }
+                        ]
+                    }
+                ]
+            }
+        }))
+        .unwrap();
+        assert_eq!(
+            program.launch_app_paths(),
+            vec![r"C:\Tools\A.exe", r"D:\Tools\B.exe"]
+        );
+        let nodes = program.launch_app_nodes();
+        assert_eq!(nodes.len(), 2);
+        assert_eq!(nodes[0].0, "1.0");
+        assert_eq!(nodes[0].1, r"C:\Tools\A.exe");
+        assert_eq!(nodes[0].2, LaunchStyle::Normal);
+        assert_eq!(nodes[1].0, "1.1");
+        assert_eq!(nodes[1].2, LaunchStyle::Maximized);
     }
 
     #[test]

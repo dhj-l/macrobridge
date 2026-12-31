@@ -208,6 +208,16 @@ pub fn node_label_zh(node: &IrNode) -> String {
         IrNode::DelayMs { ms } => format!("等待 {ms} ms"),
         IrNode::RandomDelayMs { min_ms, max_ms } => format!("随机等待 {min_ms}～{max_ms} ms"),
         IrNode::RepeatTimes { count, .. } => format!("有限循环 × {count}"),
+        IrNode::LaunchApp { path, style } => {
+            let style_label = match style {
+                crate::LaunchStyle::Normal => "普通窗口",
+                crate::LaunchStyle::Hidden => "隐藏窗口",
+                crate::LaunchStyle::Maximized => "最大化",
+                crate::LaunchStyle::Minimized => "最小化",
+                crate::LaunchStyle::NoActivate => "不激活窗口",
+            };
+            format!("启动外部程序 {path}（{style_label}，需显式授权）")
+        }
         IrNode::ReleaseModifiers => "释放当前持有的修饰键".to_string(),
     }
 }

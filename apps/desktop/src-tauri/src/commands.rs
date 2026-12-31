@@ -1,4 +1,4 @@
-//! Tauri Command 薄封装（共 56 个命令：42 个阶段 0 冻结命令 + 阶段 2～4 增补命令；名称、参数 camelCase 映射与返回类型严格对齐 `api.ts`）。
+//! Tauri Command 薄封装（共 60 个命令：42 个阶段 0 冻结命令 + 阶段 2～5 与 V1.2 增补命令；名称、参数 camelCase 映射与返回类型严格对齐 `api.ts`）。
 //!
 //! 全部声明为 `async fn`；解析、文件 IO、引擎 request-reply 等待一律转入 `spawn_blocking`，
 //! 绝不在 Tauri 主线程或 WebView 回调线程执行长耗时操作。
@@ -9,9 +9,10 @@ use app_service::AppService;
 use core_types::dto::{ParseOptionsDto, ParseOutcomeDto, SourceInputDto};
 use core_types::{
     AdapterInfo, ApiError, AppSettings, AutoSwitchStatusDto, Binding, DetectionDto, DryRunTraceDto,
-    EngineStatusDto, ExportXmbcDto, ImportPreviewDto, ImportResolutionDto, LogEntryDto,
-    MacroDetailDto, MacroSummaryDto, Profile, ProfileAutoSwitchRule, ProfilesStateDto,
-    RunningTaskDto, SaveCandidateRequest, SaveCandidatesRequest, TestSessionDto, TriggerSpec,
+    EngineStatusDto, ExportXmbcDto, ExternalLaunchAuthorizationPreviewDto, ImportPreviewDto,
+    ImportResolutionDto, LogEntryDto, MacroDetailDto, MacroSummaryDto, Profile,
+    ProfileAutoSwitchRule, ProfilesStateDto, RunningTaskDto, SaveCandidateRequest,
+    SaveCandidatesRequest, TestSessionDto, TriggerSpec,
 };
 use tauri::{AppHandle, State};
 
@@ -535,6 +536,44 @@ pub async fn save_recorded_macro(
     blocking(move || svc.save_recorded_macro(name)).await
 }
 
+// ===== V1.2 增补：受控外部程序启动显式授权（4 个命令） =====
+
+#[tauri::command]
+pub async fn prepare_external_launch_authorization(
+    s: ServiceState<'_>,
+    path: String,
+) -> Result<ExternalLaunchAuthorizationPreviewDto, ApiError> {
+    let svc = s.inner().clone();
+    blocking(move || svc.prepare_external_launch_authorization(path)).await
+}
+
+#[tauri::command]
+pub async fn authorize_external_launch(
+    s: ServiceState<'_>,
+    path: String,
+) -> Result<AppSettings, ApiError> {
+    let svc = s.inner().clone();
+    blocking(move || svc.authorize_external_launch(path)).await
+}
+
+#[tauri::command]
+pub async fn revoke_external_launch(
+    s: ServiceState<'_>,
+    path: String,
+) -> Result<AppSettings, ApiError> {
+    let svc = s.inner().clone();
+    blocking(move || svc.revoke_external_launch(path)).await
+}
+
+#[tauri::command]
+pub async fn set_external_launch_enabled(
+    s: ServiceState<'_>,
+    enabled: bool,
+) -> Result<AppSettings, ApiError> {
+    let svc = s.inner().clone();
+    blocking(move || svc.set_external_launch_enabled(enabled)).await
+}
+
 /// 供单元测试核对本文件命令函数数量与契约名称完全一致。
 #[cfg(test)]
 pub fn registered_command_names_in_source_order() -> Vec<&'static str> {
@@ -595,6 +634,10 @@ pub fn registered_command_names_in_source_order() -> Vec<&'static str> {
         "stop_recording",
         "get_recording_state",
         "save_recorded_macro",
+        "prepare_external_launch_authorization",
+        "authorize_external_launch",
+        "revoke_external_launch",
+        "set_external_launch_enabled",
     ]
 }
 
@@ -603,7 +646,7 @@ mod tests {
     #[test]
     fn all_command_names_match_core_ipc_contract_exactly() {
         let ours = super::registered_command_names_in_source_order();
-        assert_eq!(ours.len(), 56);
+        assert_eq!(ours.len(), 60);
         let mut a = ours.clone();
         let mut b: Vec<&'static str> = core_types::ipc::ALL_COMMAND_NAMES.to_vec();
         a.sort_unstable();

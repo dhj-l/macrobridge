@@ -67,6 +67,7 @@ fn start_harness_with(
         foreground_provider: None,
         auto_switch_lock_override: None,
         startup_item_writer: None,
+        external_launcher: None,
     })
     .expect("start app-service");
     *service_slot.lock().unwrap() = Some(service.clone());
@@ -704,6 +705,7 @@ fn recording_runtime_harness() -> (Harness, MockClock) {
         foreground_provider: None,
         auto_switch_lock_override: None,
         startup_item_writer: None,
+        external_launcher: None,
     })
     .expect("start app-service with mock clock");
     (

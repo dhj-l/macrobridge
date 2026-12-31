@@ -17,6 +17,7 @@ pub mod dpi;
 pub mod foreground;
 pub mod hook;
 pub mod hotkey;
+pub mod launcher;
 pub mod permissions;
 pub mod routing;
 pub mod send_input_backend;

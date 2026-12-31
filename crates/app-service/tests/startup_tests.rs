@@ -77,6 +77,7 @@ fn start_with(writer: Arc<MockStartupWriter>, dir: Option<tempfile::TempDir>) ->
         foreground_provider: None,
         auto_switch_lock_override: None,
         startup_item_writer: Some(writer.clone()),
+        external_launcher: None,
     })
     .expect("start app-service");
     Harness {

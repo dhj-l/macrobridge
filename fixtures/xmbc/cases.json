@@ -59,7 +59,7 @@
     "input": "{RUN:notepad.exe}",
     "expect": {
       "ok": false,
-      "errorCode": "XMBC_RUN_DISABLED",
+      "errorCode": "XMBC_RUN_PATH_INVALID",
       "warningsContain": []
     }
   },
@@ -724,9 +724,23 @@
     "expect": { "ok": false, "errorCode": "XMBC_UNSUPPORTED_TAG", "warningsContain": [] }
   },
   {
-    "id": "xmbc-vol-plus-unsupported",
+    "id": "xmbc-vol-plus-now-supported",
     "input": "{VOL+}",
-    "expect": { "ok": false, "errorCode": "XMBC_UNSUPPORTED_TAG", "warningsContain": [] }
+    "expect": {
+      "ok": true,
+      "irSnapshot": {
+        "irVersion": 1,
+        "root": {
+          "type": "sequence",
+          "steps": [
+            { "type": "key_tap", "key": { "kind": "named", "name": "VOLUMEUP" }, "holdMs": 10 }
+          ]
+        }
+      },
+      "exportText": "{HOLDMS:10}{VOL+}",
+      "exportOk": true,
+      "warningsContain": []
+    }
   },
   {
     "id": "xmbc-cb-clipboard-unsupported",
@@ -736,7 +750,7 @@
   {
     "id": "xmbc-run-without-colon-still-disabled",
     "input": "{RUN}",
-    "expect": { "ok": false, "errorCode": "XMBC_RUN_DISABLED", "warningsContain": [] }
+    "expect": { "ok": false, "errorCode": "XMBC_BAD_PARAM", "warningsContain": [] }
   },
   {
     "id": "xmbc-press-with-param-unverified",
@@ -929,6 +943,94 @@
       "ok": true,
       "warningsContain": [],
       "exportOk": true
+    }
+  }
+,
+  {
+    "id": "xmbc-media-volume-browser-tags-supported",
+    "input": "{MEDIAPLAY}{MEDIASTOP}{MEDIANEXT}{MEDIAPREV}{VOL+}{VOL-}{MUTE}{BACK}{FORWARD}{STOP}{REFRESH}{WEBHOME}{SEARCH}{FAVORITES}",
+    "expect": {
+      "ok": true,
+      "exportOk": true,
+      "warningsContain": []
+    }
+  },
+  {
+    "id": "xmbc-media-browser-tags-export-roundtrip",
+    "input": "{HOLDMS:20}{MEDIAPLAY}{VOL-}{MUTE}{SEARCH}",
+    "expect": {
+      "ok": true,
+      "irSnapshot": {
+        "irVersion": 1,
+        "root": {
+          "type": "sequence",
+          "steps": [
+            { "type": "key_tap", "key": { "kind": "named", "name": "MEDIAPLAY" }, "holdMs": 20 },
+            { "type": "key_tap", "key": { "kind": "named", "name": "VOLUMEDOWN" }, "holdMs": 10 },
+            { "type": "key_tap", "key": { "kind": "named", "name": "VOLUMEMUTE" }, "holdMs": 10 },
+            { "type": "key_tap", "key": { "kind": "named", "name": "BROWSERSEARCH" }, "holdMs": 10 }
+          ]
+        }
+      },
+      "exportText": "{HOLDMS:20}{MEDIAPLAY}{HOLDMS:10}{VOL-}{HOLDMS:10}{MUTE}{HOLDMS:10}{SEARCH}",
+      "exportOk": true,
+      "warningsContain": []
+    }
+  },
+  {
+    "id": "xmbc-brightness-lock-switch-still-unsupported",
+    "input": "{BRIGHTNESS+}",
+    "expect": {
+      "ok": false,
+      "errorCode": "XMBC_UNSUPPORTED_TAG",
+      "warningsContain": []
+    }
+  }
+,
+  {
+    "id": "xmbc-run-absolute-exe-compiles-launch-app",
+    "input": "{RUN:C:\\Tools\\App.exe}",
+    "expect": {
+      "ok": true,
+      "irSnapshot": {
+        "irVersion": 1,
+        "root": {
+          "type": "sequence",
+          "steps": [
+            { "type": "launch_app", "path": "C:\\Tools\\App.exe", "style": "normal" }
+          ]
+        }
+      },
+      "exportText": "{RUN:C:\\Tools\\App.exe}",
+      "exportOk": true,
+      "warningsContain": ["XMBC_RUN_REQUIRES_AUTHORIZATION"]
+    }
+  },
+  {
+    "id": "xmbc-run-styles-compile-and-export",
+    "input": "{RUNINA:C:\\A\\a.exe}{RUNMAX:C:/B/b.exe}{RUNMIN:C:\\C\\c.exe}{RUNHID:C:\\D\\d.exe}",
+    "expect": {
+      "ok": true,
+      "exportOk": true,
+      "warningsContain": ["XMBC_RUN_REQUIRES_AUTHORIZATION"]
+    }
+  },
+  {
+    "id": "xmbc-runadm-always-rejected",
+    "input": "{RUNADM:C:\\Tools\\App.exe}",
+    "expect": {
+      "ok": false,
+      "errorCode": "XMBC_RUNADM_UNSUPPORTED",
+      "warningsContain": []
+    }
+  },
+  {
+    "id": "xmbc-run-relative-path-rejected",
+    "input": "{RUN:tools\\app.exe}",
+    "expect": {
+      "ok": false,
+      "errorCode": "XMBC_RUN_PATH_INVALID",
+      "warningsContain": []
     }
   }
 ]

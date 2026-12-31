@@ -287,6 +287,8 @@ pub struct EngineHostContext {
     pub hotkey_nav_tx: Sender<HotkeyNavRequest>,
     /// 取消进行中的按键录制（急停/关闭总开关等热键路径共用）。
     pub cancel_recording: Arc<dyn Fn(&str) + Send + Sync>,
+    /// V1.2：`launch_app` 请求的非阻塞队列（后台 `macrobridge-ext-launch` 线程 fail-closed 复核后启动）。
+    pub external_launch_queue: crate::external_launch::LaunchQueue,
 }
 
 pub struct EngineHostChannels {
@@ -1128,6 +1130,22 @@ fn process_notifications(
             } => {
                 ctx.runtime_manager
                     .reject_session(session_id, message.as_str());
+            }
+            EngineNotification::LaunchAppRequested {
+                task_id,
+                macro_id,
+                path,
+                style,
+            } => {
+                // 引擎宿主线程绝不同步启动进程：只非阻塞投递到外部启动工作线程队列，
+                // 队列满/断开由 LaunchQueue 记录 Error，绝不静默丢弃或 panic。
+                ctx.external_launch_queue
+                    .enqueue(crate::external_launch::LaunchRequest {
+                        task_id: task_id.clone(),
+                        macro_id: macro_id.clone(),
+                        path: path.clone(),
+                        style: *style,
+                    });
             }
         }
     }

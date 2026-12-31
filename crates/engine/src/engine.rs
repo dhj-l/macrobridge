@@ -7,7 +7,7 @@ use core_types::keys::resolve_key_ref;
 use core_types::{
     AppSettings, Binding, Clock, CompiledProgram, EngineControlCommand, EngineHeldInputs,
     EngineNotification, EngineRunState, EngineRuntimeStats, HookEvent, HookEventKind, InputAction,
-    InputSink, KeyRef, LogLevel, MacroEngine, MacroMouseButton, MacroRunSummary,
+    InputSink, KeyRef, LaunchStyle, LogLevel, MacroEngine, MacroMouseButton, MacroRunSummary,
     PhysicalMouseButton, PhysicalTriggerKey, PlaybackMode, ProfileSwitchSource, RetriggerPolicy,
     RunOutcome, RuntimeRoute, RuntimeRoutingTable, SendMeta, TaskRunState, TriggerSpec,
 };
@@ -561,6 +561,12 @@ impl EngineCore {
     fn run_task_slice(&mut self, handle: u64, now: u64, out: &mut Vec<EngineNotification>) {
         let default_hold = self.settings.click_hold_ms;
         let slice_start_clock = self.clock.now_micros();
+        // 引擎不执行任何外部启动：只在本切片内收集 launch_app 请求，切片结束后统一发宿主通知。
+        let (launch_task_id, launch_macro_id) = match self.tasks.get(&handle) {
+            Some(t) => (t.task_id.clone(), t.macro_id.clone()),
+            None => (String::new(), None),
+        };
+        let mut launches: Vec<(String, LaunchStyle)> = Vec::new();
 
         let Some((batch, next_ledger, completion, pause_unclosed)) = (|| {
             let task = self.tasks.get_mut(&handle)?;
@@ -570,6 +576,9 @@ impl EngineCore {
             let rng = &mut self.rng;
             let mut rand_range = |min: u32, max: u32| rng.range_inclusive(min, max);
             let mut work_units = 0usize;
+            let mut on_launch = |path: &str, style: LaunchStyle| {
+                launches.push((path.to_string(), style));
+            };
 
             let pause = loop {
                 if work_units >= SLICE_MAX_WORK_UNITS {
@@ -586,6 +595,7 @@ impl EngineCore {
                     &mut task.step_count,
                     default_hold,
                     &mut rand_range,
+                    &mut on_launch,
                 );
                 if consumed {
                     work_units += 1;
@@ -672,6 +682,16 @@ impl EngineCore {
             self.push_dirty(out);
             return;
         };
+
+        // `launch_app` 仅发出通知（引擎不阻塞、不调用任何 OS API）；通知顺序与节点顺序一致。
+        for (path, style) in launches {
+            out.push(EngineNotification::LaunchAppRequested {
+                task_id: launch_task_id.clone(),
+                macro_id: launch_macro_id.clone(),
+                path,
+                style,
+            });
+        }
 
         if !batch.is_empty() {
             self.refill_tokens(now);

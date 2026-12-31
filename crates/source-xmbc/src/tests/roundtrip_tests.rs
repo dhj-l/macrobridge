@@ -189,3 +189,37 @@ fn candidate_xmbc_preview_matches_export_xmbc_for_exportable_and_non_exportable(
         assert_eq!(cand.xmbc_preview.preview_text, exp.text);
     }
 }
+
+#[test]
+fn roundtrip_media_volume_browser_tags_root_identical() {
+    assert_root_roundtrip(
+        "{MEDIAPLAY}{MEDIASTOP}{MEDIANEXT}{MEDIAPREV}{VOL+}{VOL-}{MUTE}{BACK}{FORWARD}{STOP}{REFRESH}{WEBHOME}{SEARCH}{FAVORITES}",
+    );
+    // 显式导出文本必须映射回相同官方标签（含 + / - 的 {VOL+}/{VOL-}）
+    let p = ok_program("{VOL+}{VOL-}{MUTE}{WEBHOME}");
+    let exp = export_xmbc(&p);
+    assert!(exp.ok);
+    assert_eq!(
+        exp.text.as_deref(),
+        Some("{HOLDMS:10}{VOL+}{HOLDMS:10}{VOL-}{HOLDMS:10}{MUTE}{HOLDMS:10}{WEBHOME}")
+    );
+    // 修饰键 peephole 与普通点击混合往返
+    assert_root_roundtrip("{CTRL}{MEDIAPLAY}{VOL+}{SHIFT}{BACK}");
+}
+
+#[test]
+fn roundtrip_run_series_launch_app_styles_root_identical() {
+    let src = r"{RUN:C:\Tools\App.exe}{RUNHID:C:\Tools\Hid.exe}{RUNMAX:C:\Tools\Max.exe}{RUNMIN:C:\Tools\Min.exe}{RUNINA:C:\Tools\NoAct.exe}{WAITMS:20}";
+    let p = ok_program(src);
+    let exp = export_xmbc(&p);
+    assert!(exp.ok, "{:?}", exp.diagnostics);
+    assert_eq!(
+        exp.text.as_deref(),
+        Some(src),
+        "launch_app 必须反向导出回同标签与同路径"
+    );
+    assert_root_roundtrip(src);
+    // 导出文本再次解析后与首次 IR 完全一致（含节点顺序与 LaunchStyle）
+    let p2 = ok_program(exp.text.as_deref().unwrap());
+    assert_eq!(p.root, p2.root);
+}

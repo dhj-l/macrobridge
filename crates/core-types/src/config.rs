@@ -8,6 +8,10 @@ use serde::{Deserialize, Serialize};
 use crate::adapter::{MacroSourceKind, TriggerHint};
 use crate::diagnostic::Diagnostic;
 use crate::error_codes as codes;
+use crate::external_launch::{
+    external_launch_path_eq, is_normalized_external_launch_path, normalize_external_launch_path,
+    MAX_EXTERNAL_LAUNCH_ALLOWED_PATHS,
+};
 use crate::input::KeyboardMode;
 use crate::ir::{IrProgram, KeyRef, MacroMouseButton};
 use crate::keys::{is_letter_or_digit_vk, resolve_key_ref, PhysicalMouseButton};
@@ -703,6 +707,12 @@ pub struct AppSettings {
     /// 按应用自动切换方案设置（阶段 1 新增；缺省默认值保证旧配置兼容）。
     #[serde(default)]
     pub auto_switch: AutoSwitchSettings,
+    /// V1.2 外部程序启动总开关（高风险，默认关闭；缺省 `false` 保证旧配置兼容）。
+    #[serde(default)]
+    pub external_launch_enabled: bool,
+    /// V1.2 已显式授权允许启动的外部程序绝对 `.exe` 路径（默认空，最多 32 条；缺省空保证旧配置兼容）。
+    #[serde(default)]
+    pub external_launch_allowed_paths: Vec<String>,
 }
 
 impl Default for AppSettings {
@@ -725,6 +735,8 @@ impl Default for AppSettings {
                 MacroMouseButton::X2,
             ],
             auto_switch: AutoSwitchSettings::default(),
+            external_launch_enabled: false,
+            external_launch_allowed_paths: Vec::new(),
         }
     }
 }
@@ -758,6 +770,40 @@ impl AppSettings {
         }
         out.extend(self.hotkeys.validate());
         out.extend(self.auto_switch.validate());
+        // V1.2 外部程序启动授权列表：仅接受已规范化绝对 .exe 路径、最多 32 条且大小写不敏感去重。
+        if self.external_launch_allowed_paths.len() > MAX_EXTERNAL_LAUNCH_ALLOWED_PATHS {
+            out.push(Diagnostic::error(
+                codes::CONFIG_SCHEMA_INVALID,
+                format!(
+                    "externalLaunchAllowedPaths 最多允许 {MAX_EXTERNAL_LAUNCH_ALLOWED_PATHS} 条（当前 {} 条）",
+                    self.external_launch_allowed_paths.len()
+                ),
+            ));
+        }
+        for (idx, path) in self.external_launch_allowed_paths.iter().enumerate() {
+            if !is_normalized_external_launch_path(path) {
+                let detail = normalize_external_launch_path(path)
+                    .err()
+                    .unwrap_or_else(|| "路径未规范化为反斜杠形式".to_string());
+                out.push(Diagnostic::error(
+                    codes::CONFIG_SCHEMA_INVALID,
+                    format!(
+                        "externalLaunchAllowedPaths[{idx}] 不是已规范化的绝对 .exe 路径（{path}）：{detail}"
+                    ),
+                ));
+            }
+            if self
+                .external_launch_allowed_paths
+                .iter()
+                .take(idx)
+                .any(|prev| external_launch_path_eq(prev, path))
+            {
+                out.push(Diagnostic::error(
+                    codes::CONFIG_SCHEMA_INVALID,
+                    format!("externalLaunchAllowedPaths[{idx}] 与前面的路径重复（大小写不敏感）：{path}"),
+                ));
+            }
+        }
         out
     }
 }

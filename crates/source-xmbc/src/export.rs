@@ -4,9 +4,11 @@
 //! 与带精确 `nodePath` 的 Error 诊断，绝不截断或只导出一半。
 
 use core_types::error_codes as codes;
+use core_types::external_launch::normalize_external_launch_path;
 use core_types::keys::{canonical_named_key_name, key_info_by_name, resolve_key_ref};
 use core_types::{
-    Diagnostic, ExportResult, IrNode, IrProgram, KeyRef, MacroMouseButton, DEFAULT_CLICK_HOLD_MS,
+    Diagnostic, ExportResult, IrNode, IrProgram, KeyRef, LaunchStyle, MacroMouseButton,
+    DEFAULT_CLICK_HOLD_MS,
 };
 
 /// `repeat_times` 展开后的最大叶子步骤数（契约 7.1）。
@@ -105,6 +107,21 @@ fn named_key_tag(canonical: &str) -> Option<&'static str> {
         "F22" => Some("{F22}"),
         "F23" => Some("{F23}"),
         "F24" => Some("{F24}"),
+        // 媒体键 / 音量键 / 浏览器键（V1.2）
+        "MEDIAPLAY" => Some("{MEDIAPLAY}"),
+        "MEDIASTOP" => Some("{MEDIASTOP}"),
+        "MEDIANEXT" => Some("{MEDIANEXT}"),
+        "MEDIAPREV" => Some("{MEDIAPREV}"),
+        "VOLUMEUP" => Some("{VOL+}"),
+        "VOLUMEDOWN" => Some("{VOL-}"),
+        "VOLUMEMUTE" => Some("{MUTE}"),
+        "BROWSERBACK" => Some("{BACK}"),
+        "BROWSERFORWARD" => Some("{FORWARD}"),
+        "BROWSERSTOP" => Some("{STOP}"),
+        "BROWSERREFRESH" => Some("{REFRESH}"),
+        "BROWSERHOME" => Some("{WEBHOME}"),
+        "BROWSERSEARCH" => Some("{SEARCH}"),
+        "BROWSERFAVORITES" => Some("{FAVORITES}"),
         _ => None,
     }
 }
@@ -288,6 +305,24 @@ fn export_leaf(node: &IrNode, path: &str) -> Result<(String, u64), Vec<Diagnosti
             "如需导出为 XMBC 文本，请将绝对移动改为 mouse_move_relative 相对移动（{MADD:x,y}）",
             path,
         )]),
+        IrNode::LaunchApp { path, style } => {
+            // 路径在进入 IR 前已经过同一规则校验；这里再防御性校验一次，绝不导出非法字符。
+            if let Err(reason) = normalize_external_launch_path(path) {
+                return Err(vec![unsupported_diag(
+                    format!("launch_app 路径非法，拒绝导出为 XMBC 文本：{reason}"),
+                    "请将 path 改为带盘符的本地绝对 .exe 路径（不拼命令行参数）后重试",
+                    path,
+                )]);
+            }
+            let tag = match style {
+                LaunchStyle::Normal => "RUN",
+                LaunchStyle::Hidden => "RUNHID",
+                LaunchStyle::Maximized => "RUNMAX",
+                LaunchStyle::Minimized => "RUNMIN",
+                LaunchStyle::NoActivate => "RUNINA",
+            };
+            Ok((format!("{{{tag}:{path}}}"), 1))
+        }
         IrNode::ReleaseModifiers => Err(vec![unsupported_diag(
             "release_modifiers（释放修饰键账本）无纯 XMBC 等价标签，拒绝导出",
             "XMBC {CLEAR} 仅清除解析器待生效修饰状态、不能释放物理按住键，请移除该步骤或改用明确键标签",

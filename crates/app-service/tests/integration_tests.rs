@@ -108,6 +108,7 @@ fn start_harness(dir: tempfile::TempDir) -> Harness {
         foreground_provider: None,
         auto_switch_lock_override: None,
         startup_item_writer: None,
+        external_launcher: None,
     })
     .expect("start app-service with mock sink");
     Harness {
@@ -189,11 +190,19 @@ fn read_disk_config(dir: &std::path::Path) -> serde_json::Value {
 // ===== 1. 44 命令注册（42 冻结 + 阶段 2 增补 set_key_flash_enabled / set_mouse_identification_mode）与主路径全覆盖冒烟 =====
 
 #[test]
-fn contract_has_exactly_56_command_names() {
-    assert_eq!(core_types::ipc::ALL_COMMAND_NAMES.len(), 56);
+fn contract_has_exactly_60_command_names() {
+    assert_eq!(core_types::ipc::ALL_COMMAND_NAMES.len(), 60);
     let unique: std::collections::HashSet<&&str> =
         core_types::ipc::ALL_COMMAND_NAMES.iter().collect();
-    assert_eq!(unique.len(), 56);
+    assert_eq!(unique.len(), 60);
+    for name in [
+        "prepare_external_launch_authorization",
+        "authorize_external_launch",
+        "revoke_external_launch",
+        "set_external_launch_enabled",
+    ] {
+        assert!(core_types::ipc::ALL_COMMAND_NAMES.contains(&name));
+    }
     assert!(core_types::ipc::ALL_COMMAND_NAMES.contains(&"set_key_flash_enabled"));
     assert!(core_types::ipc::ALL_COMMAND_NAMES.contains(&"set_mouse_identification_mode"));
     assert!(core_types::ipc::ALL_COMMAND_NAMES.contains(&"create_profile_layer"));
@@ -917,13 +926,15 @@ fn hotkey_bridge_actions_prev_next_direct_and_toggle() {
     // 越界直达槽位忽略并记 Debug 日志。
     s.dispatch_hotkey_action(HotkeyAction::DirectProfile(50))
         .unwrap();
-    std::thread::sleep(Duration::from_millis(80));
+    wait_until("越界槽位忽略并记录 Debug 日志", 1_000, || {
+        s.get_recent_logs(100)
+            .map(|logs| {
+                logs.iter()
+                    .any(|l| l.level == core_types::LogLevel::Debug && l.message.contains("越界"))
+            })
+            .unwrap_or(false)
+    });
     assert_eq!(s.get_engine_status().unwrap().active_profile_id, p2);
-    assert!(s
-        .get_recent_logs(100)
-        .unwrap()
-        .iter()
-        .any(|l| l.level == core_types::LogLevel::Debug && l.message.contains("越界")));
 
     s.dispatch_hotkey_action(HotkeyAction::ToggleMaster)
         .unwrap();
@@ -1777,6 +1788,7 @@ fn engine_status_snapshot_passes_through_ui_access_flag() {
         foreground_provider: None,
         auto_switch_lock_override: None,
         startup_item_writer: None,
+        external_launcher: None,
     })
     .unwrap();
     assert!(service.get_engine_status().unwrap().ui_access);
@@ -2122,6 +2134,7 @@ fn logs_never_contain_type_text_plaintext_and_batch_events_flow() {
         foreground_provider: None,
         auto_switch_lock_override: None,
         startup_item_writer: None,
+        external_launcher: None,
     })
     .unwrap();
     let secret = "机密密码敏感字符测试";

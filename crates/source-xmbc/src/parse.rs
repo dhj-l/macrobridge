@@ -3,6 +3,7 @@
 use std::collections::HashSet;
 
 use core_types::error_codes as codes;
+use core_types::external_launch::normalize_external_launch_path;
 use core_types::keys::ascii_char_to_stroke;
 use core_types::{
     cancelled_outcome, is_parse_cancelled, BindingDefaults, DetectionResult, ExportPreviewStatus,
@@ -22,9 +23,6 @@ const PARAM_TAG_HEADS: &[&str] = &[
 ];
 
 const UNSUPPORTED_TAG_HEADS: &[&str] = &[
-    "VOL+",
-    "VOL-",
-    "MUTE",
     "BRIGHTNESS+",
     "BRIGHTNESS-",
     "MXADD",
@@ -123,6 +121,23 @@ fn named_target_tag(tag_head: &str) -> Option<&'static str> {
         "NUM." => Some("NUMDEC"),
         "NUM/" => Some("NUMDIV"),
         "NUMENTER" => Some("NUMENTER"),
+        // 媒体键（官方 2.20.5）：{MEDIAPLAY}/{MEDIASTOP}/{MEDIANEXT}/{MEDIAPREV}
+        "MEDIAPLAY" => Some("MEDIAPLAY"),
+        "MEDIASTOP" => Some("MEDIASTOP"),
+        "MEDIANEXT" => Some("MEDIANEXT"),
+        "MEDIAPREV" => Some("MEDIAPREV"),
+        // 音量键：{VOL+}/{VOL-}/{MUTE}
+        "VOL+" => Some("VOLUMEUP"),
+        "VOL-" => Some("VOLUMEDOWN"),
+        "MUTE" => Some("VOLUMEMUTE"),
+        // 浏览器键：{BACK}/{FORWARD}/{STOP}/{REFRESH}/{WEBHOME}/{SEARCH}/{FAVORITES}
+        "BACK" => Some("BROWSERBACK"),
+        "FORWARD" => Some("BROWSERFORWARD"),
+        "STOP" => Some("BROWSERSTOP"),
+        "REFRESH" => Some("BROWSERREFRESH"),
+        "WEBHOME" => Some("BROWSERHOME"),
+        "SEARCH" => Some("BROWSERSEARCH"),
+        "FAVORITES" => Some("BROWSERFAVORITES"),
         _ => None,
     }
 }
@@ -171,13 +186,26 @@ fn mouse_tag_action(tag_head: &str) -> Option<(MouseTagAction, Option<&'static s
 
 fn is_known_xmbc_tag_head(tag_head: &str) -> bool {
     tag_head == "CLEAR"
-        || tag_head == "RUN"
+        || launch_style_for_tag_head(tag_head).is_some()
+        || tag_head == "RUNADM"
         || tag_head == "PRESS"
         || tag_head == "RELEASE"
         || modifier_tag_to_canonical(tag_head).is_some()
         || named_target_tag(tag_head).is_some()
         || mouse_tag_action(tag_head).is_some()
         || PARAM_TAG_HEADS.contains(&tag_head)
+}
+
+/// `{RUN*:...}` 标签头到窗口样式的映射（`{RUNADM}` 永远拒绝，不在其中）。
+fn launch_style_for_tag_head(tag_head: &str) -> Option<core_types::LaunchStyle> {
+    match tag_head {
+        "RUN" => Some(core_types::LaunchStyle::Normal),
+        "RUNHID" => Some(core_types::LaunchStyle::Hidden),
+        "RUNMAX" => Some(core_types::LaunchStyle::Maximized),
+        "RUNMIN" => Some(core_types::LaunchStyle::Minimized),
+        "RUNINA" => Some(core_types::LaunchStyle::NoActivate),
+        _ => None,
+    }
 }
 
 enum AbortReason {
@@ -214,6 +242,8 @@ struct TagParser<'a> {
     key_run_tag: (&'static str, (usize, usize)),
     /// 由 `{PRESS}` 按下且尚未被 `{RELEASE}` 松开的按键（按按下顺序保存）及其 `{PRESS}` 标签 span。
     pressed_keys: Vec<(KeyRef, (usize, usize))>,
+    /// 本次解析遇到的合法 `{RUN*:...}` 外部程序路径（用于追加一条授权提示 Warning）。
+    launch_app_paths: Vec<String>,
 }
 
 impl<'a> TagParser<'a> {
@@ -673,32 +703,57 @@ impl<'a> TagParser<'a> {
         }
 
         // 规则 5：特殊错误码标签优先于普通参数校验匹配。
-        match tag_head {
-            "RUN" => {
+        if tag_head == "RUNADM" {
+            return Err(self.fail(
+                codes::XMBC_RUNADM_UNSUPPORTED,
+                "管理员启动标签 {RUNADM:...} 永远不支持（无法在不提权的前提下安全约束管理员进程）",
+                start,
+                end,
+                "请删除 {RUNADM:...}；如需以普通权限启动程序可改用 {RUN:完整绝对路径.exe} 并在设置中显式授权",
+            ));
+        }
+        if let Some(style) = launch_style_for_tag_head(tag_head) {
+            if !has_colon || arg_raw.is_empty() {
                 return Err(self.fail(
-                    codes::XMBC_RUN_DISABLED,
-                    "MVP 为防止粘贴恶意宏自动执行程序而禁用启动外部程序标签（{RUN}）",
+                    codes::XMBC_BAD_PARAM,
+                    format!("启动外部程序标签 {{{tag_head}}} 缺少可执行文件完整绝对路径参数"),
                     start,
                     end,
-                    "请删除 {RUN:...} 标签；如需操作其他软件，请手动启动目标程序后再执行宏",
+                    "请写成带盘符的绝对路径形式，例如 {RUN:C://Tools//App.exe}（不支持相对路径、裸 exe 名、命令行参数或 UNC 路径）",
                 ));
             }
-            "CB" => {
-                return Err(self.fail(
-                    codes::XMBC_UNSUPPORTED_TAG,
-                    "官方剪贴板标签 {CB:...} 会修改并可能覆盖系统剪贴板，MVP 不支持",
+            return match normalize_external_launch_path(arg_raw) {
+                Ok(path) => {
+                    self.steps.push(IrNode::LaunchApp {
+                        path: path.clone(),
+                        style,
+                    });
+                    self.launch_app_paths.push(path);
+                    Ok(())
+                }
+                Err(reason) => Err(self.fail(
+                    codes::XMBC_RUN_PATH_INVALID,
+                    format!("启动外部程序标签 {{{tag_head}:{arg_raw}}} 路径非法：{reason}"),
                     start,
                     end,
-                    "请移除 {CB:...} 剪贴板标签，改为手动准备剪贴板内容",
-                ));
-            }
-            _ => {}
+                    "请填写带盘符的本地绝对 .exe 路径（如 {RUN:C://Tools//App.exe}），大小写不敏感、不支持命令行参数、相对路径、裸 exe 名或 UNC/设备路径",
+                )),
+            };
+        }
+        if tag_head == "CB" {
+            return Err(self.fail(
+                codes::XMBC_UNSUPPORTED_TAG,
+                "官方剪贴板标签 {CB:...} 会修改并可能覆盖系统剪贴板，当前版本不支持",
+                start,
+                end,
+                "请移除 {CB:...} 剪贴板标签，改为手动准备剪贴板内容",
+            ));
         }
         if UNSUPPORTED_TAG_HEADS.contains(&tag_head) {
             return Err(self.fail(
                 codes::XMBC_UNSUPPORTED_TAG,
                 format!(
-                    "官方 XMBC 2.20.5 存在标签 {{{tag_head}}}（音量/亮度/分轴移动/锁定开关类），但 MVP 范围明确不支持，绝不静默忽略"
+                    "官方 XMBC 2.20.5 存在标签 {{{tag_head}}}（亮度/分轴移动/锁定开关类），但超出当前支持范围，绝不静默忽略"
                 ),
                 start,
                 end,
@@ -1063,6 +1118,7 @@ impl XmbcAdapter {
             key_run_produced: false,
             key_run_tag: ("{PRESS}", (0, 0)),
             pressed_keys: Vec::new(),
+            launch_app_paths: Vec::new(),
         };
 
         match parser.run() {
@@ -1127,13 +1183,39 @@ impl XmbcAdapter {
 
         let export_result = export_xmbc(&program);
         let xmbc_preview = ExportPreviewStatus::from_export(&export_result);
-        let candidate = ParsedMacroCandidate::new(
+        let mut candidate = ParsedMacroCandidate::new(
             "xmbc:main",
             "XMBC 导入宏",
             program,
             xmbc_preview,
             default_binding_suggestion(),
         );
+        if !parser.launch_app_paths.is_empty() {
+            let paths_preview = parser
+                .launch_app_paths
+                .iter()
+                .take(4)
+                .cloned()
+                .collect::<Vec<_>>()
+                .join("、");
+            let extra = if parser.launch_app_paths.len() > 4 {
+                format!(" 等共 {} 个", parser.launch_app_paths.len())
+            } else {
+                String::new()
+            };
+            candidate.diagnostics.push(
+                core_types::Diagnostic::warning(
+                    codes::XMBC_RUN_REQUIRES_AUTHORIZATION,
+                    format!(
+                        "该宏包含 {} 个启动外部程序的标签（{paths_preview}{extra}）；保存/导入前需在「设置 → 外部程序启动（高风险）」中显式授权该路径并开启总开关",
+                        parser.launch_app_paths.len()
+                    ),
+                )
+                .with_suggestion(
+                    "请核对每个 .exe 绝对路径确属你信任的程序；未授权时保存会被拒绝，运行时会再次 fail-closed 复核",
+                ),
+            );
+        }
 
         let mut outcome = ParseOutcome::new(ADAPTER_ID, ADAPTER_VERSION);
         outcome.candidates = vec![candidate];

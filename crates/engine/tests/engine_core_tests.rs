@@ -474,3 +474,65 @@ fn running_task_dto_reports_fields_and_counts() {
     assert!(!t.is_live_test);
     assert_eq!(h.engine.runtime_stats().active_task_count, 1);
 }
+
+#[test]
+fn launch_app_emits_notification_without_input_or_blocking_and_continues() {
+    use core_types::{EngineNotification, LaunchStyle};
+    let b = mouse_binding("b1", PhysicalMouseButton::X1, PlaybackMode::OnPress, "m1");
+    let prog = seq(vec![
+        IrNode::LaunchApp {
+            path: r"C:\Tools\App.exe".to_string(),
+            style: LaunchStyle::Maximized,
+        },
+        delay(5),
+        IrNode::KeyTap {
+            key: named("A"),
+            hold_ms: Some(10),
+        },
+    ]);
+    let mut h = Harness::simple(vec![("m1", prog)], vec![b]);
+    h.mouse(PhysicalMouseButton::X1, true);
+    // 引擎绝不生成任何输入动作，只在同一 tick 发出宿主通知并继续调度后续节点（不阻塞、不睡眠）。
+    assert!(h.actions().is_empty());
+    let launches: Vec<(String, Option<String>, String, LaunchStyle)> = h
+        .notes
+        .iter()
+        .filter_map(|n| match n {
+            EngineNotification::LaunchAppRequested {
+                task_id,
+                macro_id,
+                path,
+                style,
+            } => Some((task_id.clone(), macro_id.clone(), path.clone(), *style)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        launches,
+        vec![(
+            "b1".to_string(),
+            Some("m1".to_string()),
+            r"C:\Tools\App.exe".to_string(),
+            LaunchStyle::Maximized
+        )]
+    );
+    assert_eq!(h.engine.running_tasks().len(), 1);
+    // 后续节点照常执行：5ms 延迟到期后继续点击 A 键
+    h.advance_ms(4);
+    assert!(h.actions().is_empty());
+    h.advance_ms(1);
+    assert_eq!(
+        h.actions(),
+        vec![InputAction::KeyDown {
+            key: KeyRef::named("A")
+        }]
+    );
+    h.advance_ms(10);
+    assert_eq!(
+        &h.actions()[1..],
+        &[InputAction::KeyUp {
+            key: KeyRef::named("A")
+        }]
+    );
+    h.sink.assert_no_stuck_inputs();
+}

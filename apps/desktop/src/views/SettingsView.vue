@@ -42,6 +42,7 @@ import { copyTextToClipboard, isTauriEnv } from "../utils/platform";
 import { openComplianceModal } from "../utils/compliance";
 import HotkeyCaptureModal from "../components/HotkeyCaptureModal.vue";
 import ImportBundleModal from "../components/ImportBundleModal.vue";
+import ExternalLaunchAuthModal from "../components/ExternalLaunchAuthModal.vue";
 import DiagnosticList from "../components/DiagnosticList.vue";
 
 const engineStore = useEngineStore();
@@ -66,6 +67,13 @@ const exporting = ref(false);
 const selfTestRunning = ref(false);
 let didStartSelfTest = false;
 const simulateLoading = ref(false);
+
+// V1.2 外部程序启动（高风险）授权状态（独立于 update_settings 草稿，直接走专用授权命令）
+const externalAuthModalOpen = ref(false);
+const externalAuthPaths = ref<string[]>([]);
+const externalAuthHint = ref("");
+const externalToggling = ref(false);
+const revokingPath = ref<string | null>(null);
 
 onMounted(async () => {
   loading.value = true;
@@ -96,6 +104,8 @@ async function loadSettings() {
   try {
     const s = await invokeCommand("get_settings", {});
     if (!s.autoSwitch) s.autoSwitch = defaultAutoSwitchSettings();
+    if (typeof s.externalLaunchEnabled !== "boolean") s.externalLaunchEnabled = false;
+    if (!Array.isArray(s.externalLaunchAllowedPaths)) s.externalLaunchAllowedPaths = [];
     settingsDraft.value = structuredClone(s);
     savedJson.value = JSON.stringify(s);
     engineStore.settings = structuredClone(s);
@@ -284,6 +294,84 @@ function discardSettingsChanges() {
   settingsDraft.value = JSON.parse(savedJson.value) as AppSettings;
   saveError.value = null;
   message.info("已放弃未保存的设置更改");
+}
+
+// ===== 外部程序启动（高风险）专门授权流程（两步确认，绝不经 update_settings 修改） =====
+const externalLaunchEnabled = computed(
+  () => settingsDraft.value?.externalLaunchEnabled === true,
+);
+const externalAllowedPaths = computed<string[]>(
+  () => settingsDraft.value?.externalLaunchAllowedPaths ?? [],
+);
+
+/** 仅同步授权字段到草稿与已保存快照（不把授权误记为未保存草稿，也不覆盖其它未保存修改）。 */
+function applyExternalLaunchSettings(updated: AppSettings) {
+  const s = settingsDraft.value;
+  if (s) {
+    s.externalLaunchEnabled = updated.externalLaunchEnabled;
+    s.externalLaunchAllowedPaths = [...(updated.externalLaunchAllowedPaths ?? [])];
+  }
+  if (savedJson.value) {
+    try {
+      const saved = JSON.parse(savedJson.value) as AppSettings;
+      saved.externalLaunchEnabled = updated.externalLaunchEnabled;
+      saved.externalLaunchAllowedPaths = [...(updated.externalLaunchAllowedPaths ?? [])];
+      savedJson.value = JSON.stringify(saved);
+    } catch {
+      // 忽略损坏的本地快照字符串
+    }
+  }
+  if (engineStore.settings) {
+    engineStore.settings.externalLaunchEnabled = updated.externalLaunchEnabled;
+    engineStore.settings.externalLaunchAllowedPaths = [...(updated.externalLaunchAllowedPaths ?? [])];
+  }
+}
+
+async function toggleExternalEnabled(enabled: boolean) {
+  if (externalToggling.value) return;
+  externalToggling.value = true;
+  try {
+    const updated = await invokeCommand("set_external_launch_enabled", { enabled });
+    applyExternalLaunchSettings(updated);
+    message.success(
+      enabled
+        ? `外部程序启动总开关已开启（已授权路径 ${(updated.externalLaunchAllowedPaths ?? []).length} 条）`
+        : "外部程序启动总开关已关闭（运行时会拒绝所有 launch_app 节点）",
+    );
+  } catch (e) {
+    const err = toApiError(e);
+    message.error(`切换外部程序启动总开关失败（${err.code}）：${err.message}`);
+  } finally {
+    externalToggling.value = false;
+  }
+}
+
+function openExternalAuthModal() {
+  externalAuthPaths.value = [];
+  externalAuthHint.value =
+    "从设置页新增授权：请填写完整绝对 .exe 路径，完成两步确认后才会写入允许列表。";
+  externalAuthModalOpen.value = true;
+}
+
+function onExternalAuthorized(updated: AppSettings) {
+  applyExternalLaunchSettings(updated);
+  externalAuthModalOpen.value = false;
+  message.success("外部程序启动授权已更新并持久化");
+}
+
+async function revokeExternalPath(path: string) {
+  if (revokingPath.value) return;
+  revokingPath.value = path;
+  try {
+    const updated = await invokeCommand("revoke_external_launch", { path });
+    applyExternalLaunchSettings(updated);
+    message.success("已撤销该外部程序路径的启动授权");
+  } catch (e) {
+    const err = toApiError(e);
+    message.error(`撤销授权失败（${err.code}）：${err.message}`);
+  } finally {
+    revokingPath.value = null;
+  }
 }
 
 // ===== 自检向导 =====
@@ -661,6 +749,59 @@ const hotkeyBasicFields = [
         </div>
       </div>
 
+      <!-- 2.8 外部程序启动（高风险，默认关闭） -->
+      <div class="panel">
+        <div class="panel-header">
+          <h2 class="panel-title">外部程序启动（高风险）</h2>
+          <div class="btn-row" style="align-items: center">
+            <NTag :type="externalLaunchEnabled ? 'error' : 'default'" size="small">
+              {{ externalLaunchEnabled ? "总开关：已开启" : "总开关：默认关闭" }}
+            </NTag>
+            <NSwitch
+              :value="externalLaunchEnabled"
+              :loading="externalToggling"
+              @update:value="(v: boolean) => toggleExternalEnabled(v)"
+            />
+          </div>
+        </div>
+        <NAlert type="warning" :bordered="false">
+          <div>
+            XMBC <span class="mono">{RUN:...}</span> / <span class="mono">{RUNHID:...}</span> 等标签会编译为
+            <span class="mono">launch_app</span> 步骤。默认关闭：必须同时满足总开关开启 + 路径在下方允许列表 +
+            运行时文件仍是未被替换的普通 .exe，才会启动；任一不满足一律拒绝并写日志。
+          </div>
+          <div style="margin-top: 4px">
+            每次新增授权都需「核对完整规范化路径 + 勾选风险确认」两步确认；<span class="mono">{RUNADM:...}</span> 管理员启动永远拒绝；配置包导入/导出不会继承或携带本页授权。
+          </div>
+        </NAlert>
+        <div class="btn-row" style="margin-top: 10px; align-items: center">
+          <NButton size="small" secondary type="primary" @click="openExternalAuthModal">
+            添加授权路径…
+          </NButton>
+          <span class="muted small-text">最多 32 条；仅支持带盘符的本地绝对 .exe 路径，不支持命令行参数</span>
+        </div>
+        <div v-if="externalAllowedPaths.length === 0" class="muted small-text" style="margin-top: 8px">
+          尚未授权任何外部程序路径。
+        </div>
+        <div
+          v-for="p in externalAllowedPaths"
+          :key="p"
+          class="kv-row"
+          style="align-items: center; gap: 8px; margin-top: 6px"
+        >
+          <span class="mono small-text" style="flex: 1; min-width: 0; word-break: break-all">{{ p }}</span>
+          <NButton
+            size="tiny"
+            secondary
+            type="error"
+            :loading="revokingPath === p"
+            @click="revokeExternalPath(p)"
+          >
+            撤销
+          </NButton>
+        </div>
+      </div>
+
       <!-- 3. 罗技按键映射自检向导 -->
       <div class="panel">
         <div class="panel-header">
@@ -877,6 +1018,14 @@ const hotkeyBasicFields = [
     <ImportBundleModal
       :show="importBundleOpen"
       @update:show="(v: boolean) => (importBundleOpen = v)"
+    />
+
+    <ExternalLaunchAuthModal
+      :show="externalAuthModalOpen"
+      :paths="externalAuthPaths"
+      :source-hint="externalAuthHint"
+      @update:show="(v: boolean) => (externalAuthModalOpen = v)"
+      @authorized="onExternalAuthorized"
     />
 
     <!-- 配置与日志目录复制指引 -->

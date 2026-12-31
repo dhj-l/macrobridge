@@ -104,6 +104,19 @@
           "minimum": 0,
           "type": "integer"
         },
+        "externalLaunchAllowedPaths": {
+          "default": [],
+          "description": "V1.2 已显式授权允许启动的外部程序绝对 `.exe` 路径（默认空，最多 32 条；缺省空保证旧配置兼容）。",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "externalLaunchEnabled": {
+          "default": false,
+          "description": "V1.2 外部程序启动总开关（高风险，默认关闭；缺省 `false` 保证旧配置兼容）。",
+          "type": "boolean"
+        },
         "ghubActionButtonMap": {
           "description": "罗技动作编号 1..=5 对应宏鼠标键（默认 `[Left, Middle, Right, X1, X2]`，高级覆盖）。",
           "items": {
@@ -381,6 +394,22 @@
             },
             "result": {
               "$ref": "#/definitions/MacroDetailDto"
+            }
+          },
+          "required": [
+            "args",
+            "result"
+          ],
+          "type": "object"
+        },
+        "authorize_external_launch": {
+          "additionalProperties": false,
+          "properties": {
+            "args": {
+              "$ref": "#/definitions/PathArgs"
+            },
+            "result": {
+              "$ref": "#/definitions/AppSettings"
             }
           },
           "required": [
@@ -836,6 +865,22 @@
           ],
           "type": "object"
         },
+        "prepare_external_launch_authorization": {
+          "additionalProperties": false,
+          "properties": {
+            "args": {
+              "$ref": "#/definitions/PathArgs"
+            },
+            "result": {
+              "$ref": "#/definitions/ExternalLaunchAuthorizationPreviewDto"
+            }
+          },
+          "required": [
+            "args",
+            "result"
+          ],
+          "type": "object"
+        },
         "preview_import_bundle": {
           "additionalProperties": false,
           "properties": {
@@ -964,6 +1009,22 @@
           ],
           "type": "object"
         },
+        "revoke_external_launch": {
+          "additionalProperties": false,
+          "properties": {
+            "args": {
+              "$ref": "#/definitions/PathArgs"
+            },
+            "result": {
+              "$ref": "#/definitions/AppSettings"
+            }
+          },
+          "required": [
+            "args",
+            "result"
+          ],
+          "type": "object"
+        },
         "save_macro_candidate": {
           "additionalProperties": false,
           "properties": {
@@ -1007,6 +1068,22 @@
             },
             "result": {
               "$ref": "#/definitions/MacroDetailDto"
+            }
+          },
+          "required": [
+            "args",
+            "result"
+          ],
+          "type": "object"
+        },
+        "set_external_launch_enabled": {
+          "additionalProperties": false,
+          "properties": {
+            "args": {
+              "$ref": "#/definitions/SetExternalLaunchEnabledArgs"
+            },
+            "result": {
+              "$ref": "#/definitions/AppSettings"
             }
           },
           "required": [
@@ -1344,7 +1421,11 @@
         "start_recording",
         "stop_recording",
         "get_recording_state",
-        "save_recorded_macro"
+        "save_recorded_macro",
+        "prepare_external_launch_authorization",
+        "authorize_external_launch",
+        "revoke_external_launch",
+        "set_external_launch_enabled"
       ],
       "type": "object"
     },
@@ -1930,6 +2011,36 @@
         "ok",
         "byteLength",
         "diagnostics"
+      ],
+      "type": "object"
+    },
+    "ExternalLaunchAuthorizationPreviewDto": {
+      "description": "V1.2 外部程序启动授权预检结果（`prepare_external_launch_authorization` 返回，不落盘）。",
+      "properties": {
+        "fileName": {
+          "description": "文件名（仅展示用）。",
+          "type": "string"
+        },
+        "fileSizeBytes": {
+          "description": "文件大小（字节，仅展示用）。",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "normalizedPath": {
+          "description": "校验并规范化后的完整绝对 `.exe` 路径（反斜杠形式）。",
+          "type": "string"
+        },
+        "warning": {
+          "description": "固定高风险提示文案（前端二次确认必须原样展示）。",
+          "type": "string"
+        }
+      },
+      "required": [
+        "normalizedPath",
+        "fileName",
+        "fileSizeBytes",
+        "warning"
       ],
       "type": "object"
     },
@@ -2695,6 +2806,28 @@
         },
         {
           "additionalProperties": false,
+          "description": "V1.2：请求宿主启动外部程序（默认关闭 + 显式授权 + 运行时 fail-closed 复核）。\n**增量兼容**：旧程序无需迁移；旧版本加载含 `launch_app` 的配置会因未知节点类型\n`IR_UNKNOWN_NODE_TYPE` 明确报错（见 ADR 0010），绝不静默跳过。",
+          "properties": {
+            "path": {
+              "type": "string"
+            },
+            "style": {
+              "$ref": "#/definitions/LaunchStyle"
+            },
+            "type": {
+              "const": "launch_app",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "path",
+            "style"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
           "properties": {
             "type": {
               "const": "release_modifiers",
@@ -2795,6 +2928,17 @@
       "enum": [
         "virtualKey",
         "scanCode"
+      ],
+      "type": "string"
+    },
+    "LaunchStyle": {
+      "description": "外部程序启动窗口样式（对应 XMBC `{RUN}`/`{RUNHID}`/`{RUNMAX}`/`{RUNMIN}`/`{RUNINA}`）。",
+      "enum": [
+        "normal",
+        "hidden",
+        "maximized",
+        "minimized",
+        "noActivate"
       ],
       "type": "string"
     },
@@ -4199,6 +4343,19 @@
         "keyUp"
       ],
       "type": "string"
+    },
+    "SetExternalLaunchEnabledArgs": {
+      "additionalProperties": false,
+      "description": "V1.2：外部程序启动总开关入参。",
+      "properties": {
+        "enabled": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "enabled"
+      ],
+      "type": "object"
     },
     "SetKeyFlashEnabledArgs": {
       "additionalProperties": false,

@@ -14,10 +14,10 @@ use crate::config::{
 };
 use crate::dto::{
     AdapterInfo, AutoSwitchStatusDto, DetectionDto, DryRunTraceDto, EngineStatusDto, ExportXmbcDto,
-    ImportPreviewDto, ImportResolutionDto, LogEntryDto, MacroDetailDto, MacroSummaryDto,
-    ProfilesStateDto, RecordingOptionsDto, RecordingStateDto, RecordingSummaryDto, RunningTaskDto,
-    SaveCandidateRequest, SaveCandidatesRequest, TestSessionDto, XmbcConfigCommitResultDto,
-    XmbcConfigPreviewDto,
+    ExternalLaunchAuthorizationPreviewDto, ImportPreviewDto, ImportResolutionDto, LogEntryDto,
+    MacroDetailDto, MacroSummaryDto, ProfilesStateDto, RecordingOptionsDto, RecordingStateDto,
+    RecordingSummaryDto, RunningTaskDto, SaveCandidateRequest, SaveCandidatesRequest,
+    TestSessionDto, XmbcConfigCommitResultDto, XmbcConfigPreviewDto,
 };
 use crate::events::{
     EngineStatusEvent, LogsBatchEvent, ProfileChangedEvent, SelfTestEvent, TasksChangedEvent,
@@ -310,6 +310,16 @@ pub struct CancelRequestArgs {
     pub request_id: String,
 }
 
+/// V1.2：外部程序启动授权的 `{ path }` 入参复用 [`PathArgs`]（`prepare`/`authorize`/`revoke` 共用）。
+pub type ExternalLaunchPathArgs = PathArgs;
+
+/// V1.2：外部程序启动总开关入参。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct SetExternalLaunchEnabledArgs {
+    pub enabled: bool,
+}
+
 /// 所有冻结的 Tauri Command 名称（PRD 16.2 全集 + 批量导入补充命令 + PRD 16.1 `cancel_request`）。
 pub const ALL_COMMAND_NAMES: &[&str] = &[
     "list_adapters",
@@ -368,6 +378,10 @@ pub const ALL_COMMAND_NAMES: &[&str] = &[
     "stop_recording",
     "get_recording_state",
     "save_recorded_macro",
+    "prepare_external_launch_authorization",
+    "authorize_external_launch",
+    "revoke_external_launch",
+    "set_external_launch_enabled",
 ];
 
 fn cmd<R: JsonSchema>(gen: &mut SchemaGenerator) -> Value {
@@ -610,6 +624,22 @@ pub fn collect_all_schemas() -> Value {
     cmd_props.insert(
         "save_recorded_macro".into(),
         cmd_with::<SaveRecordedMacroArgs, MacroDetailDto>(&mut gen),
+    );
+    cmd_props.insert(
+        "prepare_external_launch_authorization".into(),
+        cmd_with::<ExternalLaunchPathArgs, ExternalLaunchAuthorizationPreviewDto>(&mut gen),
+    );
+    cmd_props.insert(
+        "authorize_external_launch".into(),
+        cmd_with::<ExternalLaunchPathArgs, AppSettingsDto>(&mut gen),
+    );
+    cmd_props.insert(
+        "revoke_external_launch".into(),
+        cmd_with::<ExternalLaunchPathArgs, AppSettingsDto>(&mut gen),
+    );
+    cmd_props.insert(
+        "set_external_launch_enabled".into(),
+        cmd_with::<SetExternalLaunchEnabledArgs, AppSettingsDto>(&mut gen),
     );
 
     let mut ev_props = Map::new();

@@ -1,6 +1,8 @@
 use std::time::Instant;
 
-use core_types::{DryRunActionDto, DryRunTraceDto, IrProgram, MAX_DRY_RUN_TRACE_ITEMS};
+use core_types::{
+    DryRunActionDto, DryRunTraceDto, IrProgram, LaunchStyle, MAX_DRY_RUN_TRACE_ITEMS,
+};
 
 use crate::interpreter::{frames_for_root, step_work_unit, StepPause};
 use crate::ledger::Ledger;
@@ -26,6 +28,7 @@ pub fn dry_run(program: &IrProgram, skip_delays: bool, click_hold_ms: u32) -> Dr
     let mut actions = Vec::new();
     let mut completed = false;
     let mut limit_reason: Option<&str> = None;
+    let mut launch_app_count: u64 = 0;
 
     loop {
         if action_count >= HARD_ACTION_LIMIT {
@@ -39,6 +42,9 @@ pub fn dry_run(program: &IrProgram, skip_delays: bool, click_hold_ms: u32) -> Dr
         step_calls = step_calls.saturating_add(1);
         let mut batch = Vec::new();
         let mut step_count = 0u64;
+        let mut on_launch = |_path: &str, _style: LaunchStyle| {
+            launch_app_count = launch_app_count.saturating_add(1);
+        };
         let (pause, _consumed) = step_work_unit(
             &program.root,
             &mut frames,
@@ -47,6 +53,7 @@ pub fn dry_run(program: &IrProgram, skip_delays: bool, click_hold_ms: u32) -> Dr
             &mut step_count,
             click_hold_ms,
             &mut rand_range,
+            &mut on_launch,
         );
 
         for action in batch {
@@ -99,6 +106,11 @@ pub fn dry_run(program: &IrProgram, skip_delays: bool, click_hold_ms: u32) -> Dr
         format!("random_delay_ms 使用固定确定性种子 {DRY_RUN_PRNG_SEED} 在闭区间 [minMs, maxMs] 取值"),
         "text 输入按字符拆分为 TypeChar，摘要仅展示字符码点 label_zh()，不包含 type_text 明文字符串".to_string(),
     ];
+    if launch_app_count > 0 {
+        notes.push(format!(
+            "Dry Run 绝不启动外部程序：launch_app 节点仅计数占位（共 {launch_app_count} 次），未调用任何 OS API"
+        ));
+    }
     if let Some(reason) = limit_reason {
         notes.push(reason.to_string());
     }

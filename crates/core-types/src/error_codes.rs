@@ -11,7 +11,28 @@ pub const INPUT_ENCODING_ANSI_FALLBACK: &str = "INPUT_ENCODING_ANSI_FALLBACK";
 // XMBC
 pub const XMBC_UNKNOWN_TAG: &str = "XMBC_UNKNOWN_TAG";
 pub const XMBC_UNSUPPORTED_TAG: &str = "XMBC_UNSUPPORTED_TAG";
+/// 历史错误码（MVP 曾禁用全部 `{RUN}`）；V1.2 起不再由解析器返回，保留常量避免破坏公共 API。
 pub const XMBC_RUN_DISABLED: &str = "XMBC_RUN_DISABLED";
+/// V1.2：`{RUN*:...}` 路径语法非法（非盘符绝对路径、非 `.exe`、含非法字符/参数、超长等）。
+pub const XMBC_RUN_PATH_INVALID: &str = "XMBC_RUN_PATH_INVALID";
+/// V1.2：`{RUNADM:...}` 管理员启动永远拒绝。
+pub const XMBC_RUNADM_UNSUPPORTED: &str = "XMBC_RUNADM_UNSUPPORTED";
+/// V1.2：`{RUN*:...}` 语法合法并编译为 `launch_app` 时的 Warning 诊断码（需显式授权后才可保存/执行）。
+pub const XMBC_RUN_REQUIRES_AUTHORIZATION: &str = "XMBC_RUN_REQUIRES_AUTHORIZATION";
+/// V1.2：保存/编辑含 `launch_app` 的宏时，若总开关未开启或路径不在授权列表则拒绝。
+pub const EXTERNAL_LAUNCH_NOT_AUTHORIZED: &str = "EXTERNAL_LAUNCH_NOT_AUTHORIZED";
+/// V1.2：外部启动授权命令收到非法路径（不存在/非普通 `.exe`/重解析点等）。
+pub const EXTERNAL_LAUNCH_INVALID_PATH: &str = "EXTERNAL_LAUNCH_INVALID_PATH";
+/// V1.2：运行时拒绝启动（总开关关闭/路径未授权/文件不存在/非 `.exe`），fail-closed 写 Warning 日志。
+pub const EXTERNAL_LAUNCH_DENIED: &str = "EXTERNAL_LAUNCH_DENIED";
+/// V1.2：运行时已授权启动成功（Info 日志码）。
+pub const EXTERNAL_LAUNCH_ALLOWED: &str = "EXTERNAL_LAUNCH_ALLOWED";
+/// V1.2：同一路径启动频率超过限流阈值，拒绝并写 Warning 日志。
+pub const EXTERNAL_LAUNCH_RATE_LIMITED: &str = "EXTERNAL_LAUNCH_RATE_LIMITED";
+/// V1.2：已授权但平台层启动失败（如文件被移除/权限不足）。
+pub const EXTERNAL_LAUNCH_FAILED: &str = "EXTERNAL_LAUNCH_FAILED";
+/// V1.2：外部启动请求队列已满或工作线程已停止，记录 Error（绝不静默丢弃或 panic）。
+pub const EXTERNAL_LAUNCH_QUEUE_FULL: &str = "EXTERNAL_LAUNCH_QUEUE_FULL";
 pub const XMBC_BAD_PARAM: &str = "XMBC_BAD_PARAM";
 pub const XMBC_DANGLING_MODIFIER: &str = "XMBC_DANGLING_MODIFIER";
 pub const XMBC_MALFORMED_BRACE: &str = "XMBC_MALFORMED_BRACE";

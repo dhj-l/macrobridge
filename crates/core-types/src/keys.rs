@@ -105,6 +105,8 @@ pub enum KeyCategory {
     Lock,
     System,
     Punctuation,
+    Media,
+    Browser,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -359,6 +361,24 @@ fn build_table() -> KeyTable {
     push("BREAK", 0x03, 0, true, System);
     push("CTRLBREAK", 0x03, 0, true, System);
 
+    // 媒体键（VK_MEDIA_* 0xB0..=0xB3）、音量键（VK_VOLUME_* 0xAD..=0xAF）与浏览器键
+    // （VK_BROWSER_* 0xA6..=0xAC）：这些是 VK 级多媒体按键，没有稳定的单字节 Set 1 扫描码，
+    // 与 PAUSE/PRTSCN 一致统一 scan_code = 0、extended = true，扫描码模式下自动回退 VK 发送。
+    push("MEDIANEXT", 0xB0, 0, true, Media);
+    push("MEDIAPREV", 0xB1, 0, true, Media);
+    push("MEDIASTOP", 0xB2, 0, true, Media);
+    push("MEDIAPLAY", 0xB3, 0, true, Media);
+    push("VOLUMEMUTE", 0xAD, 0, true, Media);
+    push("VOLUMEDOWN", 0xAE, 0, true, Media);
+    push("VOLUMEUP", 0xAF, 0, true, Media);
+    push("BROWSERBACK", 0xA6, 0, true, Browser);
+    push("BROWSERFORWARD", 0xA7, 0, true, Browser);
+    push("BROWSERREFRESH", 0xA8, 0, true, Browser);
+    push("BROWSERSTOP", 0xA9, 0, true, Browser);
+    push("BROWSERSEARCH", 0xAA, 0, true, Browser);
+    push("BROWSERFAVORITES", 0xAB, 0, true, Browser);
+    push("BROWSERHOME", 0xAC, 0, true, Browser);
+
     // 常用标点（OEM 键，供 ASCII 普通字符击键转换使用）
     push("SEMICOLON", 0xBA, 0x27, false, Punctuation);
     push("EQUALS", 0xBB, 0x0D, false, Punctuation);
@@ -463,6 +483,8 @@ pub fn is_extended_vk(vk: u16) -> bool {
             | 0x6F
             | 0x2C
             | 0x03
+            // 浏览器键 0xA6..=0xAC 与音量/媒体键 0xAD..=0xB3
+            | 0xA6..=0xB3
     )
 }
 
@@ -1032,6 +1054,49 @@ mod tests {
         // 边界之外仍拒绝
         assert!(resolve_key_ref(&KeyRef::scan_code(0, false)).is_none());
         assert!(resolve_key_ref(&KeyRef::scan_code(256, false)).is_none());
+    }
+
+    #[test]
+    fn media_volume_browser_keys_use_vk_fallback_scan_code_zero() {
+        // (规范键名, VK, 分号后是否扩展)
+        let expected: [(&str, u16); 14] = [
+            ("MEDIANEXT", 0xB0),
+            ("MEDIAPREV", 0xB1),
+            ("MEDIASTOP", 0xB2),
+            ("MEDIAPLAY", 0xB3),
+            ("VOLUMEMUTE", 0xAD),
+            ("VOLUMEDOWN", 0xAE),
+            ("VOLUMEUP", 0xAF),
+            ("BROWSERBACK", 0xA6),
+            ("BROWSERFORWARD", 0xA7),
+            ("BROWSERREFRESH", 0xA8),
+            ("BROWSERSTOP", 0xA9),
+            ("BROWSERSEARCH", 0xAA),
+            ("BROWSERFAVORITES", 0xAB),
+            ("BROWSERHOME", 0xAC),
+        ];
+        for (name, vk) in expected {
+            assert_eq!(canonical_named_key_name(name), Some(name));
+            let info = key_info_by_name(name).expect("键表存在该规范键名");
+            assert_eq!(info.vk, vk, "{name}");
+            assert_eq!(info.scan_code, 0, "{name} 必须走 VK 回退");
+            assert!(info.extended, "{name}");
+            let resolved = resolve_key_ref(&KeyRef::named(name)).unwrap();
+            assert_eq!(resolved.vk, vk);
+            assert_eq!(resolved.scan_code, 0);
+            assert!(resolved.extended);
+            // VK 反查应映射回同一规范名
+            let by_vk = resolve_key_ref(&KeyRef::virtual_key(vk)).unwrap();
+            assert_eq!(by_vk.canonical_name, Some(name));
+            assert_eq!(by_vk.scan_code, 0);
+            assert!(is_extended_vk(vk));
+        }
+        // 键名大小写不敏感
+        assert_eq!(canonical_named_key_name("mediaplay"), Some("MEDIAPLAY"));
+        assert_eq!(canonical_named_key_name("VolumeUp"), Some("VOLUMEUP"));
+        assert_eq!(canonical_named_key_name("browserBack"), Some("BROWSERBACK"));
+        // 键表本身不注册任何 scan_code（scan_code=0 走 VK 回退，避免误触其他物理键）
+        assert!(key_info_by_name("MEDIAPLAY").is_some_and(|i| i.scan_code == 0));
     }
 
     #[test]

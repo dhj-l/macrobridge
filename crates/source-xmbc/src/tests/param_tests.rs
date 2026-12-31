@@ -1,6 +1,6 @@
-use core_types::{IrNode, KeyRef, ParseOptions};
+use core_types::{IrNode, KeyRef, ParseOptions, Severity};
 
-use super::{down_named, err_code, ok_steps, parse_with_options};
+use super::{down_named, err_code, ok_steps, parse, parse_with_options, tap_named};
 
 #[test]
 fn vkc_min_1_valid() {
@@ -522,11 +522,120 @@ fn option_click_hold_ms_over_600000_rejected_bad_param() {
 }
 
 #[test]
-fn run_tag_disabled_with_and_without_param_and_colon() {
-    assert_eq!(err_code("{RUN:notepad.exe}"), "XMBC_RUN_DISABLED");
-    assert_eq!(err_code("{RUN}"), "XMBC_RUN_DISABLED");
-    assert_eq!(err_code("{run:cmd.exe /c calc}"), "XMBC_RUN_DISABLED");
-    assert_eq!(err_code("{RUN:}"), "XMBC_RUN_DISABLED");
+fn run_tags_require_absolute_exe_paths_and_never_return_legacy_disabled_code() {
+    // 裸 exe 名/带参数/相对路径 -> 路径非法（绝不返回旧的 XMBC_RUN_DISABLED）
+    assert_eq!(err_code("{RUN:notepad.exe}"), "XMBC_RUN_PATH_INVALID");
+    assert_eq!(err_code("{run:cmd.exe /c calc}"), "XMBC_RUN_PATH_INVALID");
+    assert_eq!(
+        err_code("{RUN:C:\\Tools\\app.exe --flag}"),
+        "XMBC_RUN_PATH_INVALID"
+    );
+    assert_eq!(
+        err_code("{RUN:\\\\server\\share\\app.exe}"),
+        "XMBC_RUN_PATH_INVALID"
+    );
+    assert_eq!(err_code("{RUN:relative\\app.exe}"), "XMBC_RUN_PATH_INVALID");
+    assert_eq!(
+        err_code("{RUN:C:\\Tools\\app.bat}"),
+        "XMBC_RUN_PATH_INVALID"
+    );
+    assert_eq!(
+        err_code("{RUNHID:C:\\Tools\\app.txt}"),
+        "XMBC_RUN_PATH_INVALID"
+    );
+    // 缺少参数/空路径 -> XMBC_BAD_PARAM
+    assert_eq!(err_code("{RUN}"), "XMBC_BAD_PARAM");
+    assert_eq!(err_code("{RUN:}"), "XMBC_BAD_PARAM");
+    assert_eq!(err_code("{RUNMIN:   }"), "XMBC_BAD_PARAM");
+    for tag in ["{RUN:notepad.exe}", "{RUN}", "{RUN:}"] {
+        assert_ne!(err_code(tag), "XMBC_RUN_DISABLED", "{tag}");
+    }
+}
+
+#[test]
+fn run_styles_compile_to_launch_app_with_warning() {
+    use core_types::{IrNode, LaunchStyle};
+    let cases = [
+        ("{RUN:C:\\Tools\\App.exe}", LaunchStyle::Normal),
+        ("{RUNHID:C:\\Tools\\App.exe}", LaunchStyle::Hidden),
+        ("{RUNMAX:C:\\Tools\\App.exe}", LaunchStyle::Maximized),
+        ("{RUNMIN:C:\\Tools\\App.exe}", LaunchStyle::Minimized),
+        ("{RUNINA:C:\\Tools\\App.exe}", LaunchStyle::NoActivate),
+    ];
+    for (src, style) in cases {
+        let outcome = parse(src);
+        assert!(
+            !outcome.has_global_errors(),
+            "{src} diagnostics: {:?}",
+            outcome.diagnostics
+        );
+        assert_eq!(outcome.candidates.len(), 1);
+        let cand = &outcome.candidates[0];
+        assert!(
+            !cand.has_errors(),
+            "{src} candidate: {:?}",
+            cand.diagnostics
+        );
+        assert_eq!(
+            ok_steps(src),
+            vec![IrNode::LaunchApp {
+                path: "C:\\Tools\\App.exe".to_string(),
+                style,
+            }],
+            "{src}"
+        );
+        let warning = cand
+            .diagnostics
+            .iter()
+            .find(|d| d.code == "XMBC_RUN_REQUIRES_AUTHORIZATION")
+            .unwrap_or_else(|| panic!("{src} 缺少授权提示 Warning: {:?}", cand.diagnostics));
+        assert_eq!(warning.severity, Severity::Warning);
+        assert!(warning.suggestion.is_some());
+    }
+    // 小写标签头与正斜杠路径规范化
+    assert_eq!(
+        ok_steps("{runhid:c:/Program Files/My App/app.EXE}"),
+        vec![IrNode::LaunchApp {
+            path: "c:\\Program Files\\My App\\app.EXE".to_string(),
+            style: LaunchStyle::Hidden,
+        }]
+    );
+    // 中文路径与空格允许
+    assert_eq!(
+        ok_steps("{RUN:D:\\工具 目录\\应用.exe}"),
+        vec![IrNode::LaunchApp {
+            path: "D:\\工具 目录\\应用.exe".to_string(),
+            style: LaunchStyle::Normal,
+        }]
+    );
+    // 多个 RUN 节点只追加一条 Warning
+    let outcome = parse("{RUN:C:\\A\\a.exe}{RUNHID:C:\\B\\b.exe}");
+    let warnings: Vec<_> = outcome.candidates[0]
+        .diagnostics
+        .iter()
+        .filter(|d| d.code == "XMBC_RUN_REQUIRES_AUTHORIZATION")
+        .collect();
+    assert_eq!(warnings.len(), 1);
+}
+
+#[test]
+fn runadm_is_always_rejected_with_dedicated_code() {
+    for src in [
+        "{RUNADM:C:\\Tools\\App.exe}",
+        "{runadm:C:/Tools/App.exe}",
+        "{RUNADM}",
+        "{RUNADM:notepad.exe}",
+    ] {
+        assert_eq!(err_code(src), "XMBC_RUNADM_UNSUPPORTED", "{src}");
+        let outcome = parse(src);
+        assert!(outcome.candidates.is_empty());
+        let d = outcome
+            .diagnostics
+            .iter()
+            .find(|d| d.severity == Severity::Error)
+            .unwrap();
+        assert!(d.suggestion.is_some(), "{src}");
+    }
 }
 
 #[test]
@@ -556,10 +665,13 @@ fn cb_clipboard_unsupported() {
 }
 
 #[test]
-fn volume_and_mute_official_unsupported_tags() {
-    assert_eq!(err_code("{VOL+}"), "XMBC_UNSUPPORTED_TAG");
-    assert_eq!(err_code("{VOL-}"), "XMBC_UNSUPPORTED_TAG");
-    assert_eq!(err_code("{MUTE}"), "XMBC_UNSUPPORTED_TAG");
+fn volume_and_mute_tags_are_now_supported_as_named_keys() {
+    assert_eq!(ok_steps("{VOL+}"), vec![tap_named("VOLUMEUP", 10)]);
+    assert_eq!(ok_steps("{VOL-}"), vec![tap_named("VOLUMEDOWN", 10)]);
+    assert_eq!(ok_steps("{MUTE}"), vec![tap_named("VOLUMEMUTE", 10)]);
+    // 带参数的写法仍被拒绝（具名按键标签不接受参数），不会误当成未知标签
+    assert_eq!(err_code("{VOL+:1}"), "XMBC_BAD_PARAM");
+    assert_eq!(err_code("{MUTE:1}"), "XMBC_BAD_PARAM");
 }
 
 #[test]
@@ -594,5 +706,6 @@ fn lock_state_switch_tags_unsupported() {
 #[test]
 fn unknown_tags_distinct_from_unsupported_and_param_errors() {
     assert_eq!(err_code("{FOO}"), "XMBC_UNKNOWN_TAG");
-    assert_eq!(err_code("{MEDIAPLAY}"), "XMBC_UNKNOWN_TAG");
+    assert_eq!(err_code("{MEDIA}"), "XMBC_UNKNOWN_TAG");
+    assert_eq!(err_code("{WEB}"), "XMBC_UNKNOWN_TAG");
 }

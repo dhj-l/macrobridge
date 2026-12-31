@@ -14,9 +14,11 @@ import {
   invokeCommand,
   toApiError,
   type AdapterInfo,
+  type AppSettings,
   type AppliedFix,
   type DetectionDto,
   type Diagnostic,
+  type IrNode,
   type MacroDetailDto,
   type ParseOptions,
   type ParseOutcome,
@@ -41,6 +43,7 @@ import {
 } from "../utils/labels";
 import DiagnosticList from "./DiagnosticList.vue";
 import RecompileXmbcBox from "./RecompileXmbcBox.vue";
+import ExternalLaunchAuthModal from "./ExternalLaunchAuthModal.vue";
 
 const props = withDefaults(
   defineProps<{
@@ -106,6 +109,11 @@ const nameMap = reactive<Record<string, string>>({});
 const importing = ref(false);
 const importedCount = ref(0);
 const lastImportedIds = ref<string[]>([]);
+// V1.2：含 launch_app 候选导入前的外部程序授权引导（两步确认弹窗）
+const launchAuthOpen = ref(false);
+const launchAuthPaths = ref<string[]>([]);
+const launchAuthHint = ref("");
+const launchAuthEnableOnly = ref(false);
 const lastParsedContext = ref<{
   input: SourceInput;
   adapterId: string;
@@ -324,6 +332,68 @@ const canImport = computed(() => {
   return Boolean(aid);
 });
 
+function collectCandidateLaunchPaths(candidates: ParsedMacroCandidate[]): string[] {
+  const out: string[] = [];
+  const walk = (node: IrNode) => {
+    if (node.type === "launch_app") {
+      if (node.path && !out.some((p) => p.toLowerCase() === node.path.toLowerCase())) {
+        out.push(node.path);
+      }
+      return;
+    }
+    if (node.type === "sequence" || node.type === "repeat_times") {
+      for (const child of node.steps) walk(child);
+    }
+  };
+  for (const c of candidates) walk(c.program.root);
+  return out;
+}
+
+function isPathAllowed(settings: AppSettings, path: string): boolean {
+  const allowed = settings.externalLaunchAllowedPaths ?? [];
+  return allowed.some((p) => p.toLowerCase() === path.toLowerCase());
+}
+
+/**
+ * 导入前授权门控：返回 true 表示需要弹窗引导授权（已打开弹窗，调用方应中止本次导入）。
+ */
+function gateExternalLaunchAuthorization(chosen: ParsedMacroCandidate[], settings: AppSettings): boolean {
+  const paths = collectCandidateLaunchPaths(chosen);
+  if (paths.length === 0) return false;
+  const unauthorized = paths.filter((p) => !isPathAllowed(settings, p));
+  if (unauthorized.length > 0) {
+    launchAuthPaths.value = unauthorized;
+    launchAuthEnableOnly.value = false;
+    launchAuthHint.value =
+      "所选宏包含 launch_app（XMBC {RUN*:...}）外部程序启动步骤：请先逐个完成两步确认授权，授权成功后会自动继续导入。";
+    launchAuthOpen.value = true;
+    return true;
+  }
+  if (!settings.externalLaunchEnabled) {
+    launchAuthPaths.value = [];
+    launchAuthEnableOnly.value = true;
+    launchAuthHint.value =
+      "所选宏的启动路径均已授权，但「外部程序启动」总开关处于关闭状态；需显式确认开启后才能保存。";
+    launchAuthOpen.value = true;
+    return true;
+  }
+  return false;
+}
+
+function onLaunchAuthorized() {
+  launchAuthOpen.value = false;
+  message.success("外部程序启动授权已更新，正在重试导入…");
+  void importSelected();
+}
+
+function onLaunchAuthModalShow(v: boolean) {
+  launchAuthOpen.value = v;
+  if (!v) {
+    launchAuthPaths.value = [];
+    launchAuthEnableOnly.value = false;
+  }
+}
+
 async function importSelected() {
   const ctx = lastParsedContext.value;
   if (!ctx || !outcome.value) return;
@@ -337,6 +407,17 @@ async function importSelected() {
   if (chosen.some(candidateHasError)) {
     message.error("所选候选中包含编译未通过的宏，已阻止导入");
     return;
+  }
+  // V1.2：检测 launch_app 需显式授权；未满足时打开两步确认弹窗并中止本次导入，授权后自动重试
+  if (collectCandidateLaunchPaths(chosen).length > 0) {
+    try {
+      const settings = await invokeCommand("get_settings", {});
+      if (gateExternalLaunchAuthorization(chosen, settings)) return;
+    } catch (e) {
+      const err = toApiError(e);
+      message.error(`读取外部程序启动授权状态失败（${err.code}）：${err.message}`);
+      return;
+    }
   }
   const items: { candidateKey: string; name: string }[] = [];
   for (const c of chosen) {
@@ -391,6 +472,16 @@ async function importSelected() {
     message.error(`导入失败（${err.code}）：${err.message}`);
     if (diags.length > 0) {
       parseError.value = { code: err.code, message: err.message, diagnostics: diags };
+    }
+    if (err.code === "EXTERNAL_LAUNCH_NOT_AUTHORIZED") {
+      const detail = err.details as { unauthorizedPaths?: unknown } | undefined;
+      const paths = Array.isArray(detail?.unauthorizedPaths)
+        ? detail!.unauthorizedPaths.filter((p): p is string => typeof p === "string")
+        : collectCandidateLaunchPaths(chosen);
+      launchAuthPaths.value = paths;
+      launchAuthEnableOnly.value = paths.length === 0;
+      launchAuthHint.value = "后端拒绝保存：所选宏包含未授权或总开关关闭的 launch_app 步骤，请完成两步确认授权后重试。";
+      launchAuthOpen.value = true;
     }
   } finally {
     importing.value = false;
@@ -967,5 +1058,14 @@ function toggleIgnorePeripheral(v: boolean) {
         适配器：{{ adapterDisplayName(recommendedDetection.adapterId) }}
       </div>
     </template>
+
+    <ExternalLaunchAuthModal
+      :show="launchAuthOpen"
+      :paths="launchAuthPaths"
+      :source-hint="launchAuthHint"
+      :enable-only="launchAuthEnableOnly"
+      @update:show="onLaunchAuthModalShow"
+      @authorized="onLaunchAuthorized"
+    />
   </div>
 </template>

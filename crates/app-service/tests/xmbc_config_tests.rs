@@ -36,6 +36,7 @@ fn start_harness() -> Harness {
         foreground_provider: None,
         auto_switch_lock_override: None,
         startup_item_writer: None,
+        external_launcher: None,
     })
     .expect("start app-service");
     Harness {

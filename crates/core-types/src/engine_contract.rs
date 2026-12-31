@@ -685,6 +685,14 @@ pub enum EngineNotification {
         session_id: String,
         message: String,
     },
+    /// V1.2：`launch_app` 节点执行时引擎不调用任何 OS API，只发出该通知，由宿主
+    /// （`app-service`）在后台线程做授权复核后经平台层启动器异步启动。
+    LaunchAppRequested {
+        task_id: String,
+        macro_id: Option<String>,
+        path: String,
+        style: crate::ir::LaunchStyle,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]

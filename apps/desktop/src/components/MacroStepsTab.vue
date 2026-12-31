@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, ref, watch } from "vue";
+import { computed, onBeforeUnmount, ref, watch } from "vue";
 import {
   NAlert,
   NButton,
@@ -19,6 +19,7 @@ import {
   type IrNode,
   type IrProgram,
   type KeyRef,
+  type LaunchStyle,
   type MacroDetailDto,
   type MacroMouseButton,
 } from "../api";
@@ -27,7 +28,9 @@ import {
   childPath,
   cloneIrProgram,
   cloneIrNode,
+  copyIrNodeAtPath,
   createDefaultNode,
+  cutIrNodeAtPath,
   insertAfterAtPath,
   insertIntoContainer,
   isContainerNode,
@@ -37,13 +40,17 @@ import {
   normalizeNodePath,
   parentPathOf,
   parsePathIndices,
+  pasteIrAfter,
+  pasteIrIntoContainer,
   removeAtPath,
   replaceNodeAtPath,
   flattenIr,
   validateIrDraftClient,
+  type IrClipboard,
 } from "../utils/irDraft";
 import {
   IR_NODE_TYPE_LABELS,
+  LAUNCH_STYLE_LABELS,
   irNodeLabel,
   mouseButtonLabel,
 } from "../utils/labels";
@@ -106,6 +113,41 @@ const isSelectedContainer = computed(() =>
   selectedNode.value ? isContainerNode(selectedNode.value) : false,
 );
 
+// ===== 块复制 / 剪切 / 粘贴（PRD V1.1-3；剪贴板仅存在组件内存中，不落盘） =====
+const clipboard = ref<IrClipboard | null>(null);
+
+const hasClipboard = computed(() => clipboard.value !== null);
+const canPasteAfterSelected = computed(
+  () => hasClipboard.value && selectedNode.value !== null,
+);
+const canPasteIntoSelected = computed(
+  () => hasClipboard.value && isSelectedContainer.value,
+);
+
+const copyNodeTitle = computed(() =>
+  selectedNode.value
+    ? "复制所选节点及其全部子步骤到内存剪贴板（不修改草稿）"
+    : "请先选中一个有效节点",
+);
+const cutNodeTitle = computed(() => {
+  if (!selectedNode.value) return "请先选中一个有效节点";
+  if (normalizeNodePath(selectedPath.value) === "") return "根节点不可剪切";
+  return "剪切所选节点及其全部子步骤到内存剪贴板（从草稿中移除，可点击「放弃草稿」还原）";
+});
+const pasteAfterTitle = computed(() => {
+  if (!hasClipboard.value) return "剪贴板为空：请先复制或剪切一个节点";
+  if (!selectedNode.value) return "所选路径不存在，无法粘贴到其后";
+  return "将剪贴板节点深拷贝后粘贴到所选节点之后（同父级同级插入）";
+});
+const pasteIntoTitle = computed(() => {
+  if (!hasClipboard.value) return "剪贴板为空：请先复制或剪切一个节点";
+  if (!selectedNode.value) return "所选路径不存在，无法粘贴进容器";
+  if (!isSelectedContainer.value) {
+    return "所选节点不是容器节点（sequence / repeat_times），无法粘贴进容器";
+  }
+  return "将剪贴板节点深拷贝后粘贴到所选容器子步骤末尾";
+});
+
 function loadNodeFormFromSelection() {
   const found = nodeAtPath(draftProgram.value.root, selectedPath.value);
   nodeForm.value = found ? cloneIrNode(found) : createDefaultNode("sequence");
@@ -142,6 +184,18 @@ watch(
   },
   { immediate: true },
 );
+
+// 切换宏 / 组件卸载时清空内存剪贴板，避免跨宏粘贴
+watch(
+  () => props.macro.id,
+  () => {
+    clipboard.value = null;
+  },
+);
+
+onBeforeUnmount(() => {
+  clipboard.value = null;
+});
 
 watch(selectedPath, () => {
   loadNodeFormFromSelection();
@@ -254,31 +308,78 @@ function doInsertIntoContainer() {
   }
 }
 
+/** 删除/剪切后挑选合理相邻路径：优先同父级前一个兄弟，否则父容器末尾，再否则首个可选节点。 */
+function selectionAfterRemove(root: IrNode, normalizedRemovedPath: string): string {
+  const idxList = parsePathIndices(normalizedRemovedPath);
+  const lastIdx = idxList[idxList.length - 1];
+  const parent = parentPathOf(normalizedRemovedPath) ?? "";
+  const parentNode = nodeAtPath(root, parent);
+  if (parentNode && isContainerNode(parentNode) && parentNode.steps.length > 0) {
+    return childPath(parent, Math.min(Math.max(0, lastIdx - 1), parentNode.steps.length - 1));
+  }
+  return findFirstSelectablePath(root);
+}
+
 function doRemove(path: string) {
   const normalized = normalizeNodePath(path);
   if (normalized === "") {
     message.warning("根节点不可删除");
     return;
   }
-  const idxList = parsePathIndices(normalized);
-  const lastIdx = idxList[idxList.length - 1];
-  const parent = parentPathOf(normalized) ?? "";
   try {
     const res = removeAtPath(draftProgram.value.root, normalized);
-    const parentNode = nodeAtPath(res.root, parent);
-    let nextSelected = "";
-    if (parentNode && isContainerNode(parentNode) && parentNode.steps.length > 0) {
-      nextSelected = childPath(
-        parent,
-        Math.min(Math.max(0, lastIdx - 1), parentNode.steps.length - 1),
-      );
-    } else {
-      nextSelected = findFirstSelectablePath(res.root);
-    }
-    updateDraftRoot(res.root, nextSelected);
+    updateDraftRoot(res.root, selectionAfterRemove(res.root, normalized));
   } catch (e) {
     message.error(toApiError(e).message);
   }
+}
+
+function doCopyNode() {
+  const target = normalizeNodePath(selectedPath.value);
+  const res = copyIrNodeAtPath(draftProgram.value.root, target);
+  if (!res.ok) {
+    message.warning(res.error);
+    return;
+  }
+  clipboard.value = res.clipboard;
+  message.success(`已复制节点（路径 ${target || "根"}）及全部子步骤到内存剪贴板`);
+}
+
+function doCutNode() {
+  const target = normalizeNodePath(selectedPath.value);
+  const res = cutIrNodeAtPath(draftProgram.value.root, target);
+  if (!res.ok) {
+    message.warning(res.error);
+    return;
+  }
+  const nextSelected = selectionAfterRemove(res.root, target);
+  clipboard.value = res.clipboard;
+  updateDraftRoot(res.root, nextSelected);
+  message.success(`已剪切节点（原路径 ${target}）到内存剪贴板`);
+}
+
+function doPasteAfter() {
+  const res = pasteIrAfter(draftProgram.value.root, clipboard.value, selectedPath.value);
+  if (!res.ok) {
+    message.error(res.error);
+    return;
+  }
+  updateDraftRoot(res.root, res.insertedPath);
+  message.success(`已粘贴到所选节点之后（新路径 ${res.insertedPath}）`);
+}
+
+function doPasteIntoContainer() {
+  const res = pasteIrIntoContainer(
+    draftProgram.value.root,
+    clipboard.value,
+    selectedPath.value,
+  );
+  if (!res.ok) {
+    message.error(res.error);
+    return;
+  }
+  updateDraftRoot(res.root, res.insertedPath);
+  message.success(`已粘贴到所选容器末尾（新路径 ${res.insertedPath}）`);
 }
 
 function doMove(delta: -1 | 1, path?: string) {
@@ -420,6 +521,18 @@ const mouseButtonOptions: { label: string; value: MacroMouseButton }[] = (
   ["Left", "Middle", "Right", "X1", "X2"] as MacroMouseButton[]
 ).map((b) => ({ label: mouseButtonLabel(b), value: b }));
 
+const launchStyleOptions: { label: string; value: LaunchStyle }[] = (
+  ["normal", "hidden", "maximized", "minimized", "noActivate"] as LaunchStyle[]
+).map((v) => ({ label: `${LAUNCH_STYLE_LABELS[v]}（${v}）`, value: v }));
+
+function launchStyleProp(): LaunchStyle {
+  return (nodeForm.value as unknown as { style?: LaunchStyle }).style ?? "normal";
+}
+
+function launchPathProp(): string {
+  return (nodeForm.value as unknown as { path?: string }).path ?? "";
+}
+
 const spaceOptions: { label: string; value: CoordSpace }[] = [
   { label: "G HUB 归一化坐标 0..65535（gHubNormalized65535）", value: "gHubNormalized65535" },
   { label: "虚拟桌面像素坐标（virtualDesktopPixels，允许负坐标）", value: "virtualDesktopPixels" },
@@ -511,6 +624,48 @@ function onLocateDiagnostic(nodePath: string) {
         >
           {{ isSelectedContainer ? "在所选容器末尾插入" : "在根序列末尾插入" }}
         </NButton>
+      </div>
+      <div class="form-row" style="margin-bottom: 0; margin-top: 8px">
+        <span class="small-text muted">块操作：</span>
+        <NButton
+          size="small"
+          secondary
+          :disabled="!selectedNode"
+          :title="copyNodeTitle"
+          @click="doCopyNode"
+        >
+          复制节点
+        </NButton>
+        <NButton
+          size="small"
+          secondary
+          :disabled="!selectedNode || normalizeNodePath(selectedPath) === ''"
+          :title="cutNodeTitle"
+          @click="doCutNode"
+        >
+          剪切节点
+        </NButton>
+        <NButton
+          size="small"
+          secondary
+          :disabled="!canPasteAfterSelected"
+          :title="pasteAfterTitle"
+          @click="doPasteAfter"
+        >
+          粘贴到所选后
+        </NButton>
+        <NButton
+          size="small"
+          secondary
+          :disabled="!canPasteIntoSelected"
+          :title="pasteIntoTitle"
+          @click="doPasteIntoContainer"
+        >
+          粘贴到容器内
+        </NButton>
+        <span class="small-text muted">
+          {{ clipboard ? `剪贴板：${clipboard.mode === "cut" ? "剪切" : "复制"}自路径 ${clipboard.sourcePath || "根"}` : "剪贴板为空" }}
+        </span>
       </div>
     </div>
 
@@ -770,6 +925,26 @@ function onLocateDiagnostic(nodePath: string) {
           />
           <div class="muted small-text" style="margin-top: 4px">
             子步骤在左侧缩进显示；选中该循环节点后可用上方「在所选容器末尾插入」向循环内添加子动作。
+          </div>
+        </div>
+
+        <div v-if="nodeForm.type === 'launch_app'" class="field-block">
+          <span class="field-label">外部程序绝对路径 path（仅带盘符本地绝对 .exe，无参数，保存前须在设置中显式授权）</span>
+          <NInput
+            :value="launchPathProp()"
+            size="small"
+            placeholder="C:/Tools/App.exe"
+            @update:value="(v: string) => updateFormField('path', v)"
+          />
+          <span class="field-label" style="margin-top: 8px">窗口样式 style（LaunchStyle）</span>
+          <NSelect
+            size="small"
+            :value="launchStyleProp()"
+            :options="launchStyleOptions"
+            @update:value="(v: LaunchStyle) => updateFormField('style', v)"
+          />
+          <div class="muted small-text" style="margin-top: 4px">
+            该节点只会在总开关开启、路径已授权且运行时文件校验通过时由后台线程启动；{RUNADM} 管理员启动永远不支持。
           </div>
         </div>
 

@@ -111,7 +111,7 @@ fn run_tag_in_middle_blocks_entire_input_no_partial_candidates() {
     assert!(outcome
         .diagnostics
         .iter()
-        .any(|d| d.code == "XMBC_RUN_DISABLED" && d.severity == Severity::Error));
+        .any(|d| d.code == "XMBC_RUN_PATH_INVALID" && d.severity == Severity::Error));
 }
 
 #[test]

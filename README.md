@@ -2,19 +2,22 @@
 
 MacroBridge 是一款 Windows x64 本地桌面工具，用于把 **XMBC SimKeys 文本** 与 **罗技 G HUB Lua 文本** 中的安全静态子集统一编译为受限 IR（中间表示），再由软件内部状态机解释执行，从而实现跨品牌的鼠标宏复用。
 
-它**不执行任何外部程序或驱动级代码、不提供反作弊绕过能力**：XMBC / G HUB Lua 默认只做静态解析并编译为受限 IR；仅对静态无法表达的 G HUB Lua 脚本提供内置隔离 Lua 5.1 沙箱运行时（禁用 io/os/package/debug/require/load 等能力，只开放白名单键鼠 API、内存与时长上限、可随时取消），所有解析、校验与执行均在严格的安全边界内完成。
+它**不提供驱动级代码、网络访问或反作弊绕过能力**：XMBC / G HUB Lua 默认只做静态解析并编译为受限 IR；仅对静态无法表达的 G HUB Lua 脚本提供内置隔离 Lua 5.1 沙箱运行时（禁用 io/os/package/debug/require/load 等能力，只开放白名单键鼠 API、内存与时长上限、可随时取消）；外部程序启动默认关闭，只有在用户完成两步确认显式授权并开启总开关后，运行时才会经不带参数、不经 shell 的平台启动器执行已授权路径（失败即拒绝），所有解析、校验与执行均在严格的安全边界内完成。
 
 - 发布版本与安装包：[GitHub Releases](https://github.com/dhj-l/macrobridge/releases)
+- 路线图与阻塞项状态：[docs/roadmap-status.md](docs/roadmap-status.md)
+- 真机手工验收清单（UAT V1.2）：[docs/test-plans/uat-v1.2.md](docs/test-plans/uat-v1.2.md)
 - 许可证：[MIT](LICENSE)
 
 ## 主要功能
 
-- **多来源宏导入**：解析 XMBC SimKeys 与 G HUB Lua（安全静态子集），生成统一 IR；对静态无法表达的 G HUB Lua 脚本提供隔离 Lua 5.1 沙箱运行时模式（ADR 0009）；支持导入 XMBC 2.20.5 完整配置文件（`XMBCSettings.xml`）并按层拆分为方案；对不支持的语法明确报错，不静默忽略或伪造结果。
-- **宏库管理**：宏列表与详情、步骤预览、诊断信息、XMBC 导出与回编译、宏试运行、按键录制为宏（3 秒可取消倒计时后开始；录制期间不触发既有宏、不吞原键；全局停止热键 `Ctrl+Alt+Shift+F11`、急停 `Ctrl+Alt+Shift+F12` 取消录制；组合键/长按按真实顺序生成 key_down/key_up，鼠标长按为 down+延时+up，滚轮录为垂直滚轮；自动合并连击、忽略系统热键/自身窗口点击/注入事件）。
+- **多来源宏导入**：解析 XMBC SimKeys 与 G HUB Lua（安全静态子集），生成统一 IR；对静态无法表达的 G HUB Lua 脚本提供隔离 Lua 5.1 沙箱运行时模式（ADR 0009）；支持导入 XMBC 2.20.5 完整配置文件（`XMBCSettings.xml`）并按层拆分为方案；支持官方 2.20.5 的媒体键（`{MEDIAPLAY}`/`{MEDIASTOP}`/`{MEDIANEXT}`/`{MEDIAPREV}`）、音量键（`{VOL+}`/`{VOL-}`/`{MUTE}`）与浏览器键（`{BACK}`/`{FORWARD}`/`{STOP}`/`{REFRESH}`/`{WEBHOME}`/`{SEARCH}`/`{FAVORITES}`）；对不支持的语法明确报错，不静默忽略或伪造结果。
+- **宏库管理**：宏列表与详情、步骤预览与步骤编辑器（增删/改参/上移下移/随机延迟节点，以及**子树复制、剪切、粘贴到所选后或容器内**，粘贴前按 ProgramValidator 同级限制预检节点数与深度）、诊断信息、XMBC 导出与回编译、宏试运行、按键录制为宏（3 秒可取消倒计时后开始；录制期间不触发既有宏、不吞原键；全局停止热键 `Ctrl+Alt+Shift+F11`、急停 `Ctrl+Alt+Shift+F12` 取消录制；组合键/长按按真实顺序生成 key_down/key_up，鼠标长按为 down+延时+up，滚轮录为垂直滚轮；自动合并连击、忽略系统热键/自身窗口点击/注入事件）。
 - **方案配置**：鼠标按键槽位与触发绑定（含单次、按住循环、按下/松开配对、开关切换等模式），支持热键、按键识别模式（点击物理鼠标键直接录入，左键永不屏蔽，识别期间只投递自测事件、不触发宏）、按住临时层（Fn 层，层触发键仅鼠标中键/X1/X2，松开即恢复并安全取消层内循环任务）。
 - **按应用自动切换**：按前台进程名/通配规则自动切换方案（手动切换后默认锁定 30 分钟可解除，不抢焦点、不改变总开关/急停）。
 - **运行控制与监控**：总开关（默认 `Ctrl+Alt+M`）、急停（默认 `Ctrl+Alt+Shift+F12`）、实时任务状态、运行日志与自检。
-- **本地数据管理**：方案/宏配置原子写入、Schema 版本校验、配置包导入导出。
+- **本地数据管理**：方案/宏配置原子写入、Schema 版本校验、配置包导入导出（配置包**不携带也不继承**外部程序启动授权，导入/导出时强制剥离/重置）。
+- **受控外部程序启动（可选、默认关闭、高风险）**：XMBC `{RUN:...}`/`{RUNHID:...}`/`{RUNMAX:...}`/`{RUNMIN:...}`/`{RUNINA:...}` 编译为 `launch_app` 步骤；默认总开关关闭，必须在「设置 → 外部程序启动（高风险）」中经**两步确认**（核对完整规范化路径 + 勾选风险确认）授权路径并显式开启总开关；仅接受带盘符的本地绝对 `.exe` 路径，不支持命令行参数/相对路径/裸 exe 名/UNC 路径，不经 shell；运行时再次 fail-closed 复核（总开关、允许列表、文件仍存在且非重解析点/规范一致），同一路径每 60 秒最多启动 6 次；`{RUNADM:...}` 管理员启动永远拒绝。
 - **开机自启（设置页 `launchAtStartup`）**：开启后把带双引号的当前可执行文件全路径（`"<exe>"`，不带参数）写入 `HKCU\Software\Microsoft\Windows\CurrentVersion\Run` 值名 `MacroBridge`，关闭时移除该值；保存失败会回滚并保持旧设置，只读配置模式禁止修改系统启动项，启动时按当前设置 best-effort 对齐（失败仅记 Warning 不阻塞启动）。建议安装在稳定路径（如 Program Files），避免移动程序后启动项失效。
 
 ## 技术架构
@@ -22,11 +25,11 @@ MacroBridge 是一款 Windows x64 本地桌面工具，用于把 **XMBC SimKeys 
 | 路径 | 职责 |
 |---|---|
 | `crates/core-types` | 领域模型、受限 IR、键表与扫描码、错误码、IPC 契约与 Schema 定义 |
-| `crates/source-xmbc` | XMBC SimKeys 解析与导出（白名单标签，禁用危险标签如 `{RUN:...}`） |
+| `crates/source-xmbc` | XMBC SimKeys 解析与导出（白名单标签；媒体/音量/浏览器键；`{RUN*:...}` 编译为 `launch_app` 并附加授权 Warning，`{RUNADM:...}` 永远拒绝） |
 | `crates/source-ghub-lua` | G HUB Lua 静态子集解析（AST 静态分析）与运行时降级判定 |
 | `crates/ghub-lua-runtime` | G HUB Lua 隔离沙箱运行时（内置 Lua 5.1，白名单键鼠 API、禁用 io/os/package/load 等，带内存/时长上限与取消检查） |
 | `crates/engine` | 纯状态机执行引擎（不直接调用系统输入 API，不阻塞等待） |
-| `crates/win-platform` | Windows 低层钩子、`SendInput`、全局热键、高精度定时器等平台能力 |
+| `crates/win-platform` | Windows 低层钩子、`SendInput`、全局热键、高精度定时器与受控外部程序启动器（`CreateProcessW`，完整绝对路径、无参数、不经 shell）等平台能力 |
 | `crates/profile-store` | 配置存储、原子写盘、导入预览与配置包合并 |
 | `crates/app-service` | 应用服务层：引擎调度、事件聚合、日志、权限与生命周期协调 |
 | `apps/desktop` | Vue 3 + Naive UI 前端界面与 Tauri 2 桌面壳层 |
@@ -39,7 +42,7 @@ MacroBridge 是一款 Windows x64 本地桌面工具，用于把 **XMBC SimKeys 
 - **统一受限 IR**：外部文本只在导入时解析一次，经静态校验后成为不可变强类型 IR，运行时只解释已编译程序。
 - **安全边界**：宏任务具备独立输入账本、逆序释放与释放屏障；自有注入事件通过 `dwExtraInfo` 魔术值识别，避免自触发。
 - **Fail-Closed**：急停、取消、异常保护会取消任务并释放所有已按下输入，总开关关闭后需用户显式恢复。
-- **IPC 契约单一事实源**：以 `crates/core-types` 为准；修改后运行 `pnpm api:generate` 同步 `apps/desktop/src/types/api.ts` 与 `docs/schema/api.schema.json`，`pnpm api:check` 在 CI 中校验无漂移。
+- **IPC 契约单一事实源**：以 `crates/core-types` 为准，共 **60** 个 Tauri IPC 命令（56 个既有命令 + V1.2 的 `prepare_external_launch_authorization`/`authorize_external_launch`/`revoke_external_launch`/`set_external_launch_enabled`）；修改后运行 `pnpm api:generate` 同步 `apps/desktop/src/types/api.ts` 与 `docs/schema/api.schema.json`，`pnpm api:check` 在 CI 中校验无漂移。
 
 ## 环境要求
 
@@ -137,8 +140,8 @@ powershell -NoProfile -ExecutionPolicy Bypass -File scripts/verify-release-artif
 
 ## 安全边界与非目标
 
-- 不运行原始 Lua，不创建任何 Lua 虚拟机；仅对白名单静态子集做解析与静态求值。
-- 不执行外部程序、不提供网络/剪贴板/Shell 等危险操作；XMBC `{RUN:...}` 等标签恒被拒绝。
+- **G HUB Lua 双路径**：可静态编译的脚本走白名单静态子集解析与静态求值（不执行 Lua）；静态无法表达的脚本走**隔离 Lua 5.1 沙箱运行时**（`ghub-lua-runtime`，ADR 0009：禁用 io/os/package/debug/require/load 等能力、仅开放白名单键鼠 API、内存与时长上限、可随时取消/急停）。
+- **外部程序启动默认禁止且受控**：`{RUN*:...}` 仅在默认关闭的总开关 + 用户两步确认显式授权的路径 + 运行时不满足即 fail-closed 的条件下才会经平台启动器执行（完整绝对 `.exe` 路径、无命令行参数、不经 shell/PATH 查找、同一路径 60 秒内最多 6 次）；`{RUNADM:...}` 管理员启动永远拒绝；不提供网络/剪贴板（`{CB:...}` 仍不支持）等危险操作。
 - 不提供内核驱动、不尝试绕过反作弊或操作系统安全机制。
 - 动态循环、未知标签、无法无损导出的 IR 均明确返回错误或列明原因，绝不静默降级。
 - 请仅在合法合规的场景中使用本软件，并遵守相关游戏/软件的服务条款；因使用本软件产生的任何账号处罚或损失由使用者自行承担。

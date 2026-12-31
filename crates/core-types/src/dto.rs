@@ -582,6 +582,20 @@ pub struct LogEntryDto {
     pub message: String,
 }
 
+/// V1.2 外部程序启动授权预检结果（`prepare_external_launch_authorization` 返回，不落盘）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct ExternalLaunchAuthorizationPreviewDto {
+    /// 校验并规范化后的完整绝对 `.exe` 路径（反斜杠形式）。
+    pub normalized_path: String,
+    /// 文件名（仅展示用）。
+    pub file_name: String,
+    /// 文件大小（字节，仅展示用）。
+    pub file_size_bytes: u64,
+    /// 固定高风险提示文案（前端二次确认必须原样展示）。
+    pub warning: String,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct ExportXmbcDto {

@@ -4,6 +4,7 @@ import type {
   InputAction,
   IrNode,
   KeyRef,
+  LaunchStyle,
   LogLevel,
   MacroMouseButton,
   MacroSourceKind,
@@ -197,7 +198,16 @@ export const IR_NODE_TYPE_LABELS: Record<IrNode["type"], string> = {
   delay_ms: "固定延迟",
   random_delay_ms: "随机延迟",
   repeat_times: "有限循环",
+  launch_app: "启动外部程序",
   release_modifiers: "释放修饰键",
+};
+
+export const LAUNCH_STYLE_LABELS: Record<LaunchStyle, string> = {
+  normal: "普通窗口",
+  hidden: "隐藏窗口",
+  maximized: "最大化",
+  minimized: "最小化",
+  noActivate: "不激活窗口",
 };
 
 /**
@@ -237,6 +247,8 @@ export function irNodeLabel(node: IrNode): string {
       return `随机等待 ${node.minMs}～${node.maxMs} ms`;
     case "repeat_times":
       return `有限循环 × ${node.count}`;
+    case "launch_app":
+      return `启动外部程序 ${node.path}（${LAUNCH_STYLE_LABELS[node.style]}；高风险，需显式授权）`;
     case "release_modifiers":
       return "释放本任务持有的 Ctrl/Alt/Shift/Win 修饰键";
   }

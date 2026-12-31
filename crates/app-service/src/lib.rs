@@ -15,6 +15,7 @@ use std::path::PathBuf;
 mod adapter_registry;
 mod auto_switch;
 mod engine_host;
+mod external_launch;
 mod live_test;
 mod logging;
 mod recorder;
@@ -24,6 +25,7 @@ mod state;
 mod xmbc_config;
 
 pub use auto_switch::{ForegroundProvider, NullForegroundProvider, WinForegroundProvider};
+pub use external_launch::LaunchRequest;
 pub use runtime_manager::RuntimeTestOptions;
 pub use service::{AppService, AppServiceOptions, SINGLE_INSTANCE_MUTEX_NAME};
 pub use state::{AppEvent, EventSink, NoopEventSink, NoopShellHooks, ShellHooks};

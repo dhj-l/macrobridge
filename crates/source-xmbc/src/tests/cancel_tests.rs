@@ -142,7 +142,7 @@ fn cancel_takes_precedence_over_subsequent_syntax_error() {
     assert!(!outcome
         .diagnostics
         .iter()
-        .any(|d| d.code == "XMBC_RUN_DISABLED"));
+        .any(|d| d.code == "XMBC_RUN_PATH_INVALID" || d.code == "XMBC_RUN_REQUIRES_AUTHORIZATION"));
     clear_parse_cancel(id);
 }
 

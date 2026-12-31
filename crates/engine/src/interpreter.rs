@@ -1,6 +1,6 @@
 //! 显式帧栈 IR 游标解释（无递归调用、不展开 `repeat_times` 内存）。
 
-use core_types::{CoordSpace, InputAction, IrNode, KeyRef, MacroMouseButton};
+use core_types::{CoordSpace, InputAction, IrNode, KeyRef, LaunchStyle, MacroMouseButton};
 
 use crate::ledger::Ledger;
 
@@ -93,6 +93,7 @@ pub(crate) fn execute_leaf(
     node_path: &[u32],
     default_hold_ms: u32,
     mut rand_ms: impl FnMut(u32, u32) -> u32,
+    on_launch: &mut impl FnMut(&str, LaunchStyle),
 ) -> StepPause {
     *step_count = step_count.saturating_add(1);
     match node {
@@ -190,6 +191,11 @@ pub(crate) fn execute_leaf(
                 StepPause::SleepMs(ms)
             }
         }
+        IrNode::LaunchApp { path, style } => {
+            // 引擎绝不调用任何 OS API：只发出宿主通知，由 app-service 在后台线程复核授权后异步启动。
+            on_launch(path.as_str(), *style);
+            StepPause::None
+        }
         IrNode::ReleaseModifiers => {
             let keys = ledger.modifier_keys();
             for k in keys.into_iter().rev() {
@@ -213,6 +219,7 @@ pub(crate) fn step_work_unit(
     step_count: &mut u64,
     default_hold_ms: u32,
     rand_ms: &mut impl FnMut(u32, u32) -> u32,
+    on_launch: &mut impl FnMut(&str, LaunchStyle),
 ) -> (StepPause, bool) {
     // 纯容器往返（如 repeat 空序列）也必须受结构步预算约束，防 `repeat 100000 { repeat ... {} }` 卡死单步。
     let mut structural_steps = 0usize;
@@ -292,6 +299,7 @@ pub(crate) fn step_work_unit(
                             &path,
                             default_hold_ms,
                             &mut *rand_ms,
+                            on_launch,
                         );
                         return (pause, true);
                     }
@@ -388,6 +396,7 @@ pub(crate) fn step_work_unit(
                             &child_path,
                             default_hold_ms,
                             &mut *rand_ms,
+                            on_launch,
                         );
                         return (pause, true);
                     }

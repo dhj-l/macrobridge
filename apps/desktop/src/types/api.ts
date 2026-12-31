@@ -82,6 +82,16 @@ export type IrNode =
       steps: IrNode[];
       type: "repeat_times";
     }
+  /**
+   * V1.2：请求宿主启动外部程序（默认关闭 + 显式授权 + 运行时 fail-closed 复核）。
+   * **增量兼容**：旧程序无需迁移；旧版本加载含 `launch_app` 的配置会因未知节点类型
+   * `IR_UNKNOWN_NODE_TYPE` 明确报错（见 ADR 0010），绝不静默跳过。
+   */
+  | {
+      path: string;
+      style: LaunchStyle;
+      type: "launch_app";
+    }
   | {
       type: "release_modifiers";
     };
@@ -100,12 +110,18 @@ export type KeyRef =
       kind: "scanCode";
     };
 export type CoordSpace = "gHubNormalized65535" | "virtualDesktopPixels";
+/**
+ * 外部程序启动窗口样式（对应 XMBC `{RUN}`/`{RUNHID}`/`{RUNMAX}`/`{RUNMIN}`/`{RUNINA}`）。
+ */
+export type LaunchStyle = "normal" | "hidden" | "maximized" | "minimized" | "noActivate";
 export type TriggerEventKind = "pressed" | "released";
 /**
  * 物理鼠标键（用于触发器、钩子事件），与动作鼠标键 `MacroMouseButton` 类型分离。
  */
 export type PhysicalMouseButton = "Left" | "Middle" | "Right" | "X1" | "X2";
 export type PlaybackMode = "onPress" | "holdRepeat" | "toggle" | "pressReleasePair";
+export type KeyboardMode = "virtualKey" | "scanCode";
+export type PrecisionMode = "balanced" | "extreme";
 export type RetriggerPolicy = "ignoreIfRunning" | "restart";
 export type TriggerSpec =
   | {
@@ -182,8 +198,6 @@ export type LogLevel = "error" | "warning" | "info" | "debug";
  * 录制器阶段（阶段 3 验收修复：开始前 3 秒倒计时可取消，倒计时期间不录制任何事件）。
  */
 export type RecordingPhaseDto = "idle" | "countingDown" | "recording" | "stopped";
-export type KeyboardMode = "virtualKey" | "scanCode";
-export type PrecisionMode = "balanced" | "extreme";
 export type TaskRunState = "running" | "stopping";
 export type SelfTestEventKind = "mouseDown" | "mouseUp" | "keyDown" | "keyUp";
 export type ProfileSwitchSource =
@@ -201,6 +215,10 @@ export interface CommandContractMap {
   apply_macro_ir_draft: {
     args: ApplyMacroIrDraftArgs;
     result: MacroDetailDto;
+  };
+  authorize_external_launch: {
+    args: PathArgs;
+    result: AppSettings;
   };
   cancel_live_test: {
     args: CancelLiveTestArgs;
@@ -310,6 +328,10 @@ export interface CommandContractMap {
     args: ParseSourceArgs;
     result: ParseOutcome;
   };
+  prepare_external_launch_authorization: {
+    args: PathArgs;
+    result: ExternalLaunchAuthorizationPreviewDto;
+  };
   preview_import_bundle: {
     args: PathArgs;
     result: ImportPreviewDto;
@@ -342,6 +364,10 @@ export interface CommandContractMap {
     args: NoArgs;
     result: null;
   };
+  revoke_external_launch: {
+    args: PathArgs;
+    result: AppSettings;
+  };
   save_macro_candidate: {
     args: SaveMacroCandidateArgs;
     result: MacroDetailDto;
@@ -353,6 +379,10 @@ export interface CommandContractMap {
   save_recorded_macro: {
     args: SaveRecordedMacroArgs;
     result: MacroDetailDto;
+  };
+  set_external_launch_enabled: {
+    args: SetExternalLaunchEnabledArgs;
+    result: AppSettings;
   };
   set_key_flash_enabled: {
     args: SetKeyFlashEnabledArgs;
@@ -487,6 +517,68 @@ export interface TriggerHint {
   event?: TriggerEventKind | null;
   mouseButton?: PhysicalMouseButton | null;
   playbackMode?: PlaybackMode | null;
+}
+export interface PathArgs {
+  path: string;
+}
+export interface AppSettings {
+  /**
+   * 按应用自动切换方案设置（阶段 1 新增；缺省默认值保证旧配置兼容）。
+   */
+  autoSwitch?: AutoSwitchSettings;
+  clickHoldMs: number;
+  /**
+   * V1.2 已显式授权允许启动的外部程序绝对 `.exe` 路径（默认空，最多 32 条；缺省空保证旧配置兼容）。
+   */
+  externalLaunchAllowedPaths?: string[];
+  /**
+   * V1.2 外部程序启动总开关（高风险，默认关闭；缺省 `false` 保证旧配置兼容）。
+   */
+  externalLaunchEnabled?: boolean;
+  /**
+   * 罗技动作编号 1..=5 对应宏鼠标键（默认 `[Left, Middle, Right, X1, X2]`，高级覆盖）。
+   */
+  ghubActionButtonMap: MacroMouseButton[];
+  hotkeys: HotkeySettings;
+  ignoreThirdPartyInjectedTriggers: boolean;
+  keyboardMode: KeyboardMode;
+  launchAtStartup: boolean;
+  maxConcurrentTasks: number;
+  maxInputEventsPerSecond: number;
+  precisionMode: PrecisionMode;
+  restoreMasterStateOnLaunch: boolean;
+}
+/**
+ * 全局「按应用自动切换」设置（阶段 1 V1.1-2）。
+ */
+export interface AutoSwitchSettings {
+  /**
+   * 空 = 按 order 最小的一套方案兜底；填了但不存在时回退到 order 最小并记 Warning 日志。
+   */
+  defaultProfileId?: string;
+  enabled?: boolean;
+  /**
+   * 前台窗口检测间隔（毫秒，范围 100..=2000）。
+   */
+  foregroundPollMs?: number;
+  /**
+   * 手动切换后的锁定分钟数（0 表示一直锁定直到用户明确解除；范围 0..=1440）。
+   */
+  manualLockMinutes?: number;
+}
+export interface HotkeySettings {
+  directProfiles: (HotkeyCombo | null)[];
+  emergencyStop: HotkeyCombo;
+  masterToggle: HotkeyCombo;
+  nextProfile: HotkeyCombo;
+  prevProfile: HotkeyCombo;
+}
+export interface HotkeyCombo {
+  alt: boolean;
+  ctrl: boolean;
+  key: KeyRef;
+  shift: boolean;
+  win: boolean;
 }
 export interface CancelLiveTestArgs {
   sessionId: string;
@@ -712,9 +804,6 @@ export interface TestSessionDto {
   sessionId: string;
   status: TestSessionStatus;
 }
-export interface PathArgs {
-  path: string;
-}
 export interface ExportXmbcDto {
   byteLength: number;
   diagnostics: Diagnostic[];
@@ -807,57 +896,6 @@ export interface RecordingStateDto {
   stopHotkey: string;
   truncated: boolean;
   warnings: string[];
-}
-export interface AppSettings {
-  /**
-   * 按应用自动切换方案设置（阶段 1 新增；缺省默认值保证旧配置兼容）。
-   */
-  autoSwitch?: AutoSwitchSettings;
-  clickHoldMs: number;
-  /**
-   * 罗技动作编号 1..=5 对应宏鼠标键（默认 `[Left, Middle, Right, X1, X2]`，高级覆盖）。
-   */
-  ghubActionButtonMap: MacroMouseButton[];
-  hotkeys: HotkeySettings;
-  ignoreThirdPartyInjectedTriggers: boolean;
-  keyboardMode: KeyboardMode;
-  launchAtStartup: boolean;
-  maxConcurrentTasks: number;
-  maxInputEventsPerSecond: number;
-  precisionMode: PrecisionMode;
-  restoreMasterStateOnLaunch: boolean;
-}
-/**
- * 全局「按应用自动切换」设置（阶段 1 V1.1-2）。
- */
-export interface AutoSwitchSettings {
-  /**
-   * 空 = 按 order 最小的一套方案兜底；填了但不存在时回退到 order 最小并记 Warning 日志。
-   */
-  defaultProfileId?: string;
-  enabled?: boolean;
-  /**
-   * 前台窗口检测间隔（毫秒，范围 100..=2000）。
-   */
-  foregroundPollMs?: number;
-  /**
-   * 手动切换后的锁定分钟数（0 表示一直锁定直到用户明确解除；范围 0..=1440）。
-   */
-  manualLockMinutes?: number;
-}
-export interface HotkeySettings {
-  directProfiles: (HotkeyCombo | null)[];
-  emergencyStop: HotkeyCombo;
-  masterToggle: HotkeyCombo;
-  nextProfile: HotkeyCombo;
-  prevProfile: HotkeyCombo;
-}
-export interface HotkeyCombo {
-  alt: boolean;
-  ctrl: boolean;
-  key: KeyRef;
-  shift: boolean;
-  win: boolean;
 }
 export interface AdapterInfo {
   adapterVersion: string;
@@ -982,6 +1020,27 @@ export interface ExportPreviewStatus {
 export interface SkippedBranch {
   candidateKey: string;
   reason: string;
+}
+/**
+ * V1.2 外部程序启动授权预检结果（`prepare_external_launch_authorization` 返回，不落盘）。
+ */
+export interface ExternalLaunchAuthorizationPreviewDto {
+  /**
+   * 文件名（仅展示用）。
+   */
+  fileName: string;
+  /**
+   * 文件大小（字节，仅展示用）。
+   */
+  fileSizeBytes: number;
+  /**
+   * 校验并规范化后的完整绝对 `.exe` 路径（反斜杠形式）。
+   */
+  normalizedPath: string;
+  /**
+   * 固定高风险提示文案（前端二次确认必须原样展示）。
+   */
+  warning: string;
 }
 export interface ImportPreviewDto {
   bindingCount: number;
@@ -1132,6 +1191,12 @@ export interface SaveCandidatesRequest {
  */
 export interface SaveRecordedMacroArgs {
   name: string;
+}
+/**
+ * V1.2：外部程序启动总开关入参。
+ */
+export interface SetExternalLaunchEnabledArgs {
+  enabled: boolean;
 }
 /**
  * 阶段 2 增补：开启/关闭鼠标按键位置实时高亮推送（幂等）。
@@ -1340,6 +1405,9 @@ export const ERROR_CODES = {
   xmbcUnknownTag: "XMBC_UNKNOWN_TAG",
   xmbcUnsupportedTag: "XMBC_UNSUPPORTED_TAG",
   xmbcRunDisabled: "XMBC_RUN_DISABLED",
+  xmbcRunPathInvalid: "XMBC_RUN_PATH_INVALID",
+  xmbcRunadmUnsupported: "XMBC_RUNADM_UNSUPPORTED",
+  xmbcRunRequiresAuthorization: "XMBC_RUN_REQUIRES_AUTHORIZATION",
   xmbcBadParam: "XMBC_BAD_PARAM",
   xmbcDanglingModifier: "XMBC_DANGLING_MODIFIER",
   xmbcMalformedBrace: "XMBC_MALFORMED_BRACE",
@@ -1360,4 +1428,11 @@ export const ERROR_CODES = {
   engineRateLimitTripped: "ENGINE_RATE_LIMIT_TRIPPED",
   engineEmergencyStopped: "ENGINE_EMERGENCY_STOPPED",
   importPreviewNotFound: "IMPORT_PREVIEW_NOT_FOUND",
+  externalLaunchNotAuthorized: "EXTERNAL_LAUNCH_NOT_AUTHORIZED",
+  externalLaunchInvalidPath: "EXTERNAL_LAUNCH_INVALID_PATH",
+  externalLaunchDenied: "EXTERNAL_LAUNCH_DENIED",
+  externalLaunchAllowed: "EXTERNAL_LAUNCH_ALLOWED",
+  externalLaunchRateLimited: "EXTERNAL_LAUNCH_RATE_LIMITED",
+  externalLaunchFailed: "EXTERNAL_LAUNCH_FAILED",
+  externalLaunchQueueFull: "EXTERNAL_LAUNCH_QUEUE_FULL",
 } as const;
