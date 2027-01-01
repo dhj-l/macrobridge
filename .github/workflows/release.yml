@@ -233,27 +233,53 @@ jobs:
           Copy-Item -LiteralPath $setup -Destination (Join-Path $outDir $setupName) -Force
           Copy-Item -LiteralPath $exe -Destination (Join-Path $outDir "macrobridge-desktop.exe") -Force
 
-          $prevTag = ""
+          $previousTag = ""
+          $previousPublishedAt = ""
+          $probeEap = $ErrorActionPreference
+          $ErrorActionPreference = "Continue"
           try {
-            $prevOut = & git describe --tags --abbrev=0 --exclude "v$version" 2>$null
-            if ($LASTEXITCODE -eq 0 -and $prevOut) { $prevTag = [string]($prevOut | Select-Object -First 1) }
+            $releases = gh release list --limit 50 --json tagName,publishedAt,isDraft | ConvertFrom-Json
+            $prevRelease = @($releases | Where-Object {
+              -not $_.isDraft -and $_.tagName -ne "v$version" -and $_.tagName -match '^v\d+\.\d+\.\d+$'
+            }) | Sort-Object { [version]($_.tagName.Substring(1)) } -Descending | Select-Object -First 1
+            if ($prevRelease) {
+              $previousTag = [string]$prevRelease.tagName
+              $previousPublishedAt = [string]$prevRelease.publishedAt
+            }
           } catch {
-            $prevTag = ""
+            $previousTag = ""
+            $previousPublishedAt = ""
           }
-          $range = if ($prevTag) { "$prevTag..HEAD" } else { "HEAD" }
-          $commitLines = @(& git log $range --no-merges --pretty=format:"- %s (%h)")
-          if ($LASTEXITCODE -ne 0 -or $commitLines.Count -eq 0 -or [string]::IsNullOrWhiteSpace(($commitLines -join ""))) {
+          $ErrorActionPreference = $probeEap
+
+          $commitLines = @()
+          if ($previousTag) {
+            $isAncestor = $false
+            $probeEap = $ErrorActionPreference
+            $ErrorActionPreference = "Continue"
+            try {
+              git merge-base --is-ancestor $previousTag HEAD 2>$null
+              $isAncestor = ($LASTEXITCODE -eq 0)
+            } catch {
+              $isAncestor = $false
+            }
+            $ErrorActionPreference = $probeEap
+            if ($isAncestor) {
+              $commitLines = @(& git log "$previousTag..HEAD" --no-merges --pretty=format:"- %s (%h)")
+            } elseif ($previousPublishedAt) {
+              $commitLines = @(& git log "--since=$previousPublishedAt" HEAD --no-merges --pretty=format:"- %s (%h)")
+            }
+          } else {
+            $commitLines = @(& git log -n 30 HEAD --no-merges --pretty=format:"- %s (%h)")
+          }
+          if ($commitLines.Count -eq 0 -or [string]::IsNullOrWhiteSpace(($commitLines -join ""))) {
             $commitLines = @("- 版本维护与重新构建")
           }
 
           $notes = New-Object System.Collections.Generic.List[string]
           $notes.Add("MacroBridge v$version")
           $notes.Add("")
-          if ($env:TAG_EXISTS -eq "true") {
-            $notes.Add("本版本为已有 Release 的重新构建与附件更新（标签 v$version 保持不变）。")
-            $notes.Add("")
-          }
-          if ($prevTag) { $notes.Add("自 $prevTag 以来的变更：") } else { $notes.Add("主要变更：") }
+          if ($previousTag) { $notes.Add("自 $previousTag 以来的变更：") } else { $notes.Add("主要变更：") }
           foreach ($line in $commitLines) { $notes.Add($line) }
           $notes.Add("")
           $notes.Add("## 附件")
@@ -276,6 +302,7 @@ jobs:
           "sums_name=$sumsName" >> $env:GITHUB_OUTPUT
           Write-Host "Release assets staged at $outDir"
           Write-Host "SHA256 setup=$setupHash exe=$exeHash"
+          $global:LASTEXITCODE = 0
 
       - name: 创建或更新 GitHub Release 并上传附件
         shell: pwsh
