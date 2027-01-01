@@ -4,7 +4,7 @@
 # Checks:
 #   1. target\release\macrobridge-desktop.exe: contains uiAccess="true" + asInvoker,
 #      contains __TAURI_BUNDLE_TYPE_VAR_UNK, Authenticode status Valid.
-#   2. target\release\bundle\nsis\MacroBridge_0.1.0_x64-setup.exe: Authenticode status Valid.
+#   2. target\release\bundle\nsis\MacroBridge_<version>_x64-setup.exe: Authenticode status Valid.
 #   3. C:\Program Files\MacroBridge\macrobridge-desktop.exe (if installed): MUST contain
 #      __TAURI_BUNDLE_TYPE_VAR_NSS and Authenticode status Valid. This is the regression point:
 #      Tauri's NSIS bundler patches UNK -> NSS inside the embedded exe, so signing before
@@ -25,8 +25,14 @@ $ErrorActionPreference = "Stop"
 if ([string]::IsNullOrWhiteSpace($Root)) {
     $Root = Split-Path -Parent $PSScriptRoot
 }
+$tauriConfigPath = Join-Path $Root "apps\desktop\src-tauri\tauri.conf.json"
+$productVersion = [string](Get-Content -LiteralPath $tauriConfigPath -Raw -Encoding UTF8 | ConvertFrom-Json).version
+if ([string]::IsNullOrWhiteSpace($productVersion)) {
+    Write-Host "[FAIL] Cannot read product version from $tauriConfigPath" -ForegroundColor Red
+    exit 1
+}
 $exePath = Join-Path $Root "target\release\macrobridge-desktop.exe"
-$setupPath = Join-Path $Root "target\release\bundle\nsis\MacroBridge_0.1.0_x64-setup.exe"
+$setupPath = Join-Path $Root "target\release\bundle\nsis\MacroBridge_${productVersion}_x64-setup.exe"
 
 $script:failed = 0
 

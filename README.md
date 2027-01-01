@@ -89,15 +89,25 @@ pnpm --dir apps/desktop dev
 ### 质量检查（与 CI 一致）
 
 ```powershell
+node scripts/bump-version.mjs --check
 pnpm api:check
 pnpm --dir apps/desktop typecheck
-pnpm --dir apps/desktop lint
 pnpm --dir apps/desktop test:ui
 pnpm --dir apps/desktop build
 cargo fmt --all -- --check
 cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace -- --test-threads=4
 ```
+
+### CI / CD 与版本发布
+
+- **CI（`.github/workflows/ci.yml`）**：每次 push 到 `main` 及 Pull Request 自动在 GitHub 托管 Windows runner 上执行——版本号一致性检查、`api:check`、前端类型检查 / `test:ui` / 生产构建、`cargo fmt --check`、`clippy -D warnings`、`cargo test --workspace`，并缓存 Cargo 与 pnpm 依赖。
+- **CD（`.github/workflows/release.yml`）**：在 GitHub Actions 页面手动触发 `Release` 工作流（或使用 `gh workflow run release.yml`），支持两种版本控制方式：
+  - **自动递增**：`version` 留空，选择 `bump=patch|minor|major`（默认 `patch`），基于当前版本与最新 `v*` 标签计算下一个版本；
+  - **手动指定**：填写 `version`（如 `0.1.1` 或 `v0.1.1`）；若该版本标签已存在且与当前 `main` 版本一致，则重建并覆盖当前 Release 的附件（不移动标签），否则拒绝覆盖旧版本。
+- Release 工作流会自动：更新 `Cargo.toml` / `Cargo.lock` / `package.json` / `apps/desktop/package.json` / `apps/desktop/src-tauri/tauri.conf.json` 的版本号 → 提交 `chore(release): vX.Y.Z` 并打 `vX.Y.Z` 标签推送到 `main` → 运行发布前快速检查 → 从仓库 Secrets 导入代码签名证书并信任 → 调用 `scripts/build-signed-release.ps1` 构建签名 Release/NSIS → 生成 `MacroBridge-X.Y.Z-SHA256SUMS.txt` 与更新说明 → 创建/更新 Latest GitHub Release 并上传 `MacroBridge_X.Y.Z_x64-setup.exe`、`macrobridge-desktop.exe`、校验和文件。
+- 云端签名依赖仓库 Secrets：`MACROBRIDGE_CERT_PFX_BASE64`（可导出 PFX 证书的 Base64）与 `MACROBRIDGE_CERT_PASSWORD`。对应代码签名证书 Subject 为 `CN=MacroBridge Local Code Signing (dhj-local)`，公钥证书提交在 `docs/certs/MacroBridge-Local-CodeSigning.cer`。
+- 发布前本地预览版本号：`node scripts/bump-version.mjs --show` / `--next patch|minor|major` / `--validate 0.1.1`。
 
 如果 PowerShell 中未加载 MSVC 环境或 `cargo` 不在 `PATH`，可使用仓库脚本：
 
@@ -116,27 +126,29 @@ pnpm --dir apps/desktop tauri build
 产物位于 `target/release/`：
 
 - `macrobridge-desktop.exe`：主程序
-- `bundle/nsis/MacroBridge_0.1.0_x64-setup.exe`：NSIS 安装包（`perMachine` 模式）
+- `bundle/nsis/MacroBridge_<版本号>_x64-setup.exe`：NSIS 安装包（`perMachine` 模式，版本号取自 `apps/desktop/src-tauri/tauri.conf.json`）
 
-### 签名 Release 构建（UIAccess）
+### 签名 Release 与证书信任（UIAccess）
 
-Release 版主程序嵌入 `uiAccess="true"` 清单，用于在无需以管理员身份运行的情况下向更高完整性级别的窗口发送输入。Windows 要求此类程序必须带有受信任的有效签名，因此本地开发需先生成本机自签名证书并信任其根证书，再通过脚本在正确的打包时机签名：
+Release 版主程序嵌入 `uiAccess="true"` 清单，用于在无需以管理员身份运行的情况下向更高完整性级别的窗口发送输入。Windows 要求此类程序必须带有**本机受信任根证书链**的有效签名，否则会拒绝启动（错误 740），因此需要按来源信任对应证书：
 
-```powershell
-# 1. 生成本机自签名开发证书（私钥保留在当前用户证书存储中，不导出）
-powershell -NoProfile -ExecutionPolicy Bypass -File scripts/setup-uiaccess-dev-cert.ps1
+- **安装官方发布的云端签名版本（普通用户）**：克隆或下载仓库后，双击 `scripts\install-release-cert.cmd`（会弹出一次 UAC 确认），把 `docs/certs/MacroBridge-Local-CodeSigning.cer` 公钥证书导入本机 `LocalMachine\Root` 与 `LocalMachine\TrustedPublisher`；之后再运行 GitHub Release 中的 `MacroBridge_X.Y.Z_x64-setup.exe` 即可。公钥证书不包含私钥，可安全分发。
+- **本地开发 / 手动签名构建**：
+  ```powershell
+  # 1. 若当前用户证书存储中没有开发签名证书，则新建一张（已有则复用）
+  powershell -NoProfile -ExecutionPolicy Bypass -File scripts/setup-uiaccess-dev-cert.ps1
 
-# 2. 将根证书导入本机受信任根存储（会触发一次 UAC 确认，可双击运行）
-.\scripts\install-trusted-dev-cert.cmd
+  # 2. 将根证书导入本机受信任根存储（会触发一次 UAC 确认，可双击运行）
+  .\scripts\install-trusted-dev-cert.cmd
 
-# 3. 构建并签名 Release 可执行文件与 NSIS 安装包
-powershell -NoProfile -ExecutionPolicy Bypass -File scripts/build-signed-release.ps1
+  # 3. 构建并签名 Release 可执行文件与 NSIS 安装包（输出路径自动带当前版本号）
+  powershell -NoProfile -ExecutionPolicy Bypass -File scripts/build-signed-release.ps1
 
-# 4. 校验产物签名、清单与安装后副本
-powershell -NoProfile -ExecutionPolicy Bypass -File scripts/verify-release-artifacts.ps1
-```
+  # 4. 校验产物签名、清单与安装后副本
+  powershell -NoProfile -ExecutionPolicy Bypass -File scripts/verify-release-artifacts.ps1
+  ```
 
-说明：上述自签名证书仅适合本机开发与内部测试；面向普通用户的公开发行应使用正规代码签名证书。安装到 `C:\Program Files\MacroBridge` 需要管理员权限。
+说明：上述证书均为自签名证书，仅适合开发与内部测试；面向普通用户的公开发行应使用正规代码签名证书。安装到 `C:\Program Files\MacroBridge` 需要管理员权限。
 
 ## 安全边界与非目标
 

@@ -27,6 +27,12 @@ jobs:
         with:
           components: rustfmt, clippy
 
+      - name: 缓存 Rust 构建产物
+        uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: windows-ci
+          cache-on-failure: true
+
       - name: 安装 pnpm
         uses: pnpm/action-setup@v4
         with:
@@ -41,13 +47,16 @@ jobs:
       - name: 安装前端依赖（冻结锁文件）
         run: pnpm install --frozen-lockfile
 
+      - name: 校验版本号文件一致
+        run: node scripts/bump-version.mjs --check
+
       - name: 校验前端 api.ts / Schema 与 Rust 契约一致
         run: pnpm api:check
 
-      - name: 前端类型检查、lint 与生产构建（先生成 dist 供 tauri-build 使用）
+      - name: 前端类型检查、测试与生产构建（先生成 dist 供 tauri-build 使用）
         run: |
           pnpm --dir apps/desktop typecheck
-          pnpm --dir apps/desktop lint
+          pnpm test:ui
           pnpm --dir apps/desktop build
 
       - name: Rust 格式检查

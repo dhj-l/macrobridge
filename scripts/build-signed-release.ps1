@@ -30,7 +30,7 @@
 # Normal user flow:
 #   1) Double-click scripts\install-trusted-dev-cert.cmd  (one UAC prompt, imports root cert)
 #   2) Run this script (normal PowerShell is enough; it does not modify trust stores)
-#   3) Double-click target\release\bundle\nsis\MacroBridge_0.1.0_x64-setup.exe (installs perMachine)
+#   3) Double-click target\release\bundle\nsis\MacroBridge_<version>_x64-setup.exe (installs perMachine)
 
 [CmdletBinding()]
 param(
@@ -47,8 +47,14 @@ if ((Test-Path -LiteralPath $cargoBin) -and ($env:PATH -notlike "*$cargoBin*")) 
 
 $root = Split-Path -Parent $PSScriptRoot
 $desktopDir = Join-Path $root "apps\desktop"
+$tauriConfigPath = Join-Path $desktopDir "src-tauri\tauri.conf.json"
+$productVersion = [string](Get-Content -LiteralPath $tauriConfigPath -Raw -Encoding UTF8 | ConvertFrom-Json).version
+if ([string]::IsNullOrWhiteSpace($productVersion)) {
+    Write-Host "[ERROR] Cannot read product version from $tauriConfigPath." -ForegroundColor Red
+    exit 4
+}
 $exePath = Join-Path $root "target\release\macrobridge-desktop.exe"
-$setupPath = Join-Path $root "target\release\bundle\nsis\MacroBridge_0.1.0_x64-setup.exe"
+$setupPath = Join-Path $root "target\release\bundle\nsis\MacroBridge_${productVersion}_x64-setup.exe"
 $signScript = Join-Path $PSScriptRoot "sign-macrobridge.ps1"
 $manifestScript = Join-Path $PSScriptRoot "check-exe-manifest.ps1"
 $verifyScript = Join-Path $PSScriptRoot "verify-release-artifacts.ps1"

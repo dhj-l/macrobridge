@@ -1,0 +1,302 @@
+name: Release
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "手动指定版本号（如 0.1.1 或 v0.1.1）；留空时按下方 bump 自动递增"
+        required: false
+        default: ""
+      bump:
+        description: "未手动指定版本号时的递增方式"
+        required: true
+        type: choice
+        default: patch
+        options:
+          - patch
+          - minor
+          - major
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+  RUST_BACKTRACE: 1
+
+jobs:
+  release:
+    name: 云端构建签名并发布 Release
+    runs-on: windows-latest
+    timeout-minutes: 60
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+    steps:
+      - name: Checkout main
+        uses: actions/checkout@v4
+        with:
+          ref: main
+          fetch-depth: 0
+
+      - name: 安装锁定 Rust 工具链 1.101.0
+        uses: dtolnay/rust-toolchain@1.101.0
+        with:
+          components: rustfmt
+
+      - name: 缓存 Rust 构建产物
+        uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: windows-release
+          cache-on-failure: true
+
+      - name: 安装 pnpm
+        uses: pnpm/action-setup@v4
+        with:
+          version: 10.2.0
+
+      - name: 安装 Node.js 24
+        uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+          cache: pnpm
+
+      - name: 安装前端依赖（冻结锁文件）
+        run: pnpm install --frozen-lockfile
+
+      - name: 解析目标版本号
+        id: ver
+        shell: pwsh
+        env:
+          INPUT_VERSION: ${{ inputs.version }}
+          INPUT_BUMP: ${{ inputs.bump }}
+        run: |
+          $ErrorActionPreference = "Stop"
+          $manual = ("" + $env:INPUT_VERSION).Trim() -replace '^[vV]', ''
+          if ($manual) {
+            $version = (node scripts/bump-version.mjs --validate $manual).Trim()
+          } else {
+            $bump = if ($env:INPUT_BUMP) { $env:INPUT_BUMP.Trim().ToLowerInvariant() } else { "patch" }
+            $version = (node scripts/bump-version.mjs --next $bump).Trim()
+          }
+          if ($LASTEXITCODE -ne 0 -or $version -notmatch '^\d+\.\d+\.\d+$') {
+            throw "无法解析目标版本号：$version"
+          }
+          $current = (node scripts/bump-version.mjs --show).Trim()
+          $tagExists = [bool](git tag --list "v$version")
+          "version=$version" >> $env:GITHUB_OUTPUT
+          "current=$current" >> $env:GITHUB_OUTPUT
+          "tag_exists=$($tagExists.ToString().ToLowerInvariant())" >> $env:GITHUB_OUTPUT
+          Write-Host "Target version: v$version (current main: $current, tagExists=$tagExists)"
+
+      - name: 准备版本号变更或确认重建已有版本
+        id: prep
+        shell: pwsh
+        env:
+          VERSION: ${{ steps.ver.outputs.version }}
+          CURRENT: ${{ steps.ver.outputs.current }}
+          TAG_EXISTS: ${{ steps.ver.outputs.tag_exists }}
+        run: |
+          $ErrorActionPreference = "Stop"
+          $version = $env:VERSION
+          $newTag = $false
+          $releaseExists = $false
+          if ($env:TAG_EXISTS -eq "true") {
+            if ($env:CURRENT -ne $version) {
+              throw "标签 v$version 已存在，但当前 main 版本为 $($env:CURRENT)。不能覆盖旧版本，请使用更大的版本号；如需重建当前版本，请输入当前版本 $($env:CURRENT)。"
+            }
+            node scripts/bump-version.mjs --check
+            if ($LASTEXITCODE -ne 0) { throw "版本号一致性检查失败" }
+            try {
+              gh release view "v$version" *> $null
+              $releaseExists = ($LASTEXITCODE -eq 0)
+            } catch {
+              $releaseExists = $false
+            }
+            Write-Host "已存在标签 v$version 且与 main 版本一致：将重建并更新该 Release 的附件（不移动标签）。"
+          } else {
+            $newTag = $true
+            node scripts/bump-version.mjs --set $version
+            if ($LASTEXITCODE -ne 0) { throw "写入版本号失败" }
+            node scripts/bump-version.mjs --check
+            if ($LASTEXITCODE -ne 0) { throw "写入后版本号一致性检查失败" }
+            Write-Host "将创建新版本 v$version"
+          }
+          "new_tag=$($newTag.ToString().ToLowerInvariant())" >> $env:GITHUB_OUTPUT
+          "release_exists=$($releaseExists.ToString().ToLowerInvariant())" >> $env:GITHUB_OUTPUT
+
+      - name: 提交版本号变更并推送 main 与 tag
+        if: steps.prep.outputs.new_tag == 'true'
+        shell: pwsh
+        env:
+          VERSION: ${{ steps.ver.outputs.version }}
+        run: |
+          $ErrorActionPreference = "Stop"
+          $version = $env:VERSION
+          $changed = @(git status --porcelain)
+          if ($changed.Count -eq 0) { throw "版本号未产生任何变更（目标 v$version）" }
+          Write-Host ($changed -join "`n")
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add Cargo.toml Cargo.lock package.json apps/desktop/package.json apps/desktop/src-tauri/tauri.conf.json
+          git commit -m "chore(release): v$version"
+          if ($LASTEXITCODE -ne 0) { throw "git commit 失败" }
+          git push origin HEAD:main
+          if ($LASTEXITCODE -ne 0) { throw "git push main 失败" }
+          git tag -a "v$version" -m "MacroBridge v$version"
+          if ($LASTEXITCODE -ne 0) { throw "git tag 失败" }
+          git push origin "refs/tags/v$version"
+          if ($LASTEXITCODE -ne 0) { throw "git push tag 失败" }
+
+      - name: 发布前快速检查
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          pnpm api:check
+          if ($LASTEXITCODE -ne 0) { throw "api:check 失败" }
+          pnpm test:ui
+          if ($LASTEXITCODE -ne 0) { throw "test:ui 失败" }
+          pnpm --dir apps/desktop typecheck
+          if ($LASTEXITCODE -ne 0) { throw "typecheck 失败" }
+          cargo fmt --all -- --check
+          if ($LASTEXITCODE -ne 0) { throw "cargo fmt 失败" }
+
+      - name: 导入云端签名证书并信任根证书
+        shell: pwsh
+        env:
+          CERT_PFX_B64: ${{ secrets.MACROBRIDGE_CERT_PFX_BASE64 }}
+          CERT_PASSWORD: ${{ secrets.MACROBRIDGE_CERT_PASSWORD }}
+        run: |
+          $ErrorActionPreference = "Stop"
+          if (-not $env:CERT_PFX_B64 -or -not $env:CERT_PASSWORD) {
+            throw "缺少仓库 Secrets：MACROBRIDGE_CERT_PFX_BASE64 / MACROBRIDGE_CERT_PASSWORD"
+          }
+          $pfxPath = Join-Path $env:RUNNER_TEMP "macrobridge-codesign.pfx"
+          [System.IO.File]::WriteAllBytes($pfxPath, [Convert]::FromBase64String($env:CERT_PFX_B64))
+          $ss = New-Object System.Security.SecureString
+          foreach ($ch in $env:CERT_PASSWORD.ToCharArray()) { $ss.AppendChar($ch) }
+          $ss.MakeReadOnly()
+          try {
+            $cert = Import-PfxCertificate -FilePath $pfxPath -CertStoreLocation Cert:\CurrentUser\My -Password $ss
+          } finally {
+            Remove-Item -LiteralPath $pfxPath -Force -ErrorAction SilentlyContinue
+          }
+          $cerPath = Join-Path $env:RUNNER_TEMP "macrobridge-codesign.cer"
+          Export-Certificate -Cert $cert -FilePath $cerPath -Type CERT -Force | Out-Null
+          Import-Certificate -FilePath $cerPath -CertStoreLocation Cert:\LocalMachine\Root | Out-Null
+          Import-Certificate -FilePath $cerPath -CertStoreLocation Cert:\LocalMachine\TrustedPublisher | Out-Null
+          Remove-Item -LiteralPath $cerPath -Force -ErrorAction SilentlyContinue
+          $ready = Get-ChildItem Cert:\CurrentUser\My | Where-Object {
+            $_.Thumbprint -eq $cert.Thumbprint -and $_.HasPrivateKey -and $_.NotAfter -gt (Get-Date)
+          } | Select-Object -First 1
+          if (-not $ready) { throw "签名证书导入失败" }
+          Write-Host "Signing certificate ready: $($ready.Subject) thumbprint=$($ready.Thumbprint)"
+
+      - name: 构建并签名 Release 可执行文件与 NSIS 安装包
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          & ".\scripts\build-signed-release.ps1"
+          if ($LASTEXITCODE -ne 0) { throw "build-signed-release.ps1 失败（退出码 $LASTEXITCODE）" }
+
+      - name: 整理发布附件、SHA-256 与更新说明
+        id: assets
+        shell: pwsh
+        env:
+          VERSION: ${{ steps.ver.outputs.version }}
+          TAG_EXISTS: ${{ steps.ver.outputs.tag_exists }}
+        run: |
+          $ErrorActionPreference = "Stop"
+          $version = $env:VERSION
+          $outDir = Join-Path $env:RUNNER_TEMP "macrobridge-release-assets"
+          if (Test-Path -LiteralPath $outDir) { Remove-Item -LiteralPath $outDir -Recurse -Force }
+          New-Item -ItemType Directory -Path $outDir -Force | Out-Null
+
+          $exe = Join-Path (Get-Location) "target\release\macrobridge-desktop.exe"
+          $setupName = "MacroBridge_${version}_x64-setup.exe"
+          $setup = Join-Path (Get-Location) "target\release\bundle\nsis\$setupName"
+          if (-not (Test-Path -LiteralPath $exe)) { throw "缺少 Release 主程序：$exe" }
+          if (-not (Test-Path -LiteralPath $setup)) { throw "缺少 NSIS 安装包：$setup" }
+
+          $exeHash = (Get-FileHash -LiteralPath $exe -Algorithm SHA256).Hash.ToLowerInvariant()
+          $setupHash = (Get-FileHash -LiteralPath $setup -Algorithm SHA256).Hash.ToLowerInvariant()
+          $sumsName = "MacroBridge-${version}-SHA256SUMS.txt"
+          $sumsPath = Join-Path $outDir $sumsName
+          $sumsText = "${setupHash}  ${setupName}`r`n${exeHash}  macrobridge-desktop.exe`r`n"
+          [System.IO.File]::WriteAllText($sumsPath, $sumsText, [System.Text.Encoding]::ASCII)
+          Copy-Item -LiteralPath $setup -Destination (Join-Path $outDir $setupName) -Force
+          Copy-Item -LiteralPath $exe -Destination (Join-Path $outDir "macrobridge-desktop.exe") -Force
+
+          $prevTag = ""
+          try {
+            $prevOut = & git describe --tags --abbrev=0 --exclude "v$version" 2>$null
+            if ($LASTEXITCODE -eq 0 -and $prevOut) { $prevTag = [string]($prevOut | Select-Object -First 1) }
+          } catch {
+            $prevTag = ""
+          }
+          $range = if ($prevTag) { "$prevTag..HEAD" } else { "HEAD" }
+          $commitLines = @(& git log $range --no-merges --pretty=format:"- %s (%h)")
+          if ($LASTEXITCODE -ne 0 -or $commitLines.Count -eq 0 -or [string]::IsNullOrWhiteSpace(($commitLines -join "")) {
+            $commitLines = @("- 版本维护与重新构建")
+          }
+
+          $notes = New-Object System.Collections.Generic.List[string]
+          $notes.Add("MacroBridge v$version")
+          $notes.Add("")
+          if ($env:TAG_EXISTS -eq "true") {
+            $notes.Add("本版本为已有 Release 的重新构建与附件更新（标签 v$version 保持不变）。")
+            $notes.Add("")
+          }
+          if ($prevTag) { $notes.Add("自 $prevTag 以来的变更：") } else { $notes.Add("主要变更：") }
+          foreach ($line in $commitLines) { $notes.Add($line) }
+          $notes.Add("")
+          $notes.Add("## 附件")
+          $notes.Add("- $setupName：Windows x64 NSIS 安装包（perMachine 模式，需要管理员权限）")
+          $notes.Add("- macrobridge-desktop.exe：主程序可执行文件（解压即可运行）")
+          $notes.Add("- $sumsName：以上两个文件的 SHA-256 校验和")
+          $notes.Add("")
+          $notes.Add("## 安装与签名说明")
+          $notes.Add("- 本版本由 GitHub Actions 云端自动构建与签名；如系统提示未知发布者或无法启动，请先信任仓库 docs/certs/MacroBridge-Local-CodeSigning.cer（步骤见 README）。")
+          $notes.Add("- 运行要求：Windows 10/11 x64，需安装 WebView2 运行时。")
+          $notes.Add("")
+          $notes.Add("## SHA-256")
+          $notes.Add("- $setupName：$setupHash")
+          $notes.Add("- macrobridge-desktop.exe：$exeHash")
+          $notesPath = Join-Path $outDir "release-notes.md"
+          [System.IO.File]::WriteAllText($notesPath, (($notes -join "`n") + "`n"), (New-Object System.Text.UTF8Encoding($false)))
+
+          "out_dir=$outDir" >> $env:GITHUB_OUTPUT
+          "setup_name=$setupName" >> $env:GITHUB_OUTPUT
+          "sums_name=$sumsName" >> $env:GITHUB_OUTPUT
+          Write-Host "Release assets staged at $outDir"
+          Write-Host "SHA256 setup=$setupHash exe=$exeHash"
+
+      - name: 创建或更新 GitHub Release 并上传附件
+        shell: pwsh
+        env:
+          VERSION: ${{ steps.ver.outputs.version }}
+          RELEASE_EXISTS: ${{ steps.prep.outputs.release_exists }}
+          OUT_DIR: ${{ steps.assets.outputs.out_dir }}
+          SETUP_NAME: ${{ steps.assets.outputs.setup_name }}
+          SUMS_NAME: ${{ steps.assets.outputs.sums_name }}
+        run: |
+          $ErrorActionPreference = "Stop"
+          $tag = "v$($env:VERSION)"
+          $notes = Join-Path $env:OUT_DIR "release-notes.md"
+          $setup = Join-Path $env:OUT_DIR $env:SETUP_NAME
+          $exe = Join-Path $env:OUT_DIR "macrobridge-desktop.exe"
+          $sums = Join-Path $env:OUT_DIR $env:SUMS_NAME
+          if ($env:RELEASE_EXISTS -eq "true") {
+            gh release edit $tag --title "MacroBridge $tag" --notes-file $notes --latest
+            if ($LASTEXITCODE -ne 0) { throw "gh release edit 失败" }
+          } else {
+            gh release create $tag --title "MacroBridge $tag" --notes-file $notes --latest
+            if ($LASTEXITCODE -ne 0) { throw "gh release create 失败" }
+          }
+          gh release upload $tag $setup $exe $sums --clobber
+          if ($LASTEXITCODE -ne 0) { throw "gh release upload 失败" }
+          gh release view $tag --json url,isLatest,tagName,assets --jq '{url,isLatest,tagName,assets:[.assets[]|{name,size,digest}]}'
