@@ -301,4 +301,8 @@ jobs:
           }
           gh release upload $tag $setup $exe $sums --clobber
           if ($LASTEXITCODE -ne 0) { throw "gh release upload 失败" }
-          gh release view $tag --json url,isLatest,tagName,assets --jq '{url,isLatest,tagName,assets:[.assets[]|{name,size,digest}]}'
+          gh release view $tag --json url,tagName,targetCommitish,assets --jq '{url,tagName,targetCommitish,assets:[.assets[]|{name,size,digest}]}'
+          if ($LASTEXITCODE -ne 0) { throw "gh release view 校验失败" }
+          $latestTag = (gh api "repos/$($env:GH_REPO)/releases/latest" --jq .tag_name).Trim()
+          if ($LASTEXITCODE -ne 0) { throw "查询 latest release 失败" }
+          Write-Host "Latest release tag: $latestTag"
