@@ -58,7 +58,7 @@ checksum = "2cb931c189b85683d69a5cfad41d4d418671e1ac413dd209f3f2fc31e3cfd902"
 
 [[package]]
 name = "app-service"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "arc-swap",
  "core-types",
@@ -548,7 +548,7 @@ dependencies = [
 
 [[package]]
 name = "core-types"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "encoding_rs",
  "proptest",
@@ -942,7 +942,7 @@ dependencies = [
 
 [[package]]
 name = "engine"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "core-types",
  "criterion",
@@ -1308,7 +1308,7 @@ dependencies = [
 
 [[package]]
 name = "ghub-lua-runtime"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "core-types",
  "mlua",
@@ -2013,7 +2013,7 @@ dependencies = [
 
 [[package]]
 name = "macrobridge-desktop"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "app-service",
  "core-types",
@@ -2653,7 +2653,7 @@ dependencies = [
 
 [[package]]
 name = "profile-store"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "core-types",
  "criterion",
@@ -3298,7 +3298,7 @@ dependencies = [
 
 [[package]]
 name = "source-ghub-lua"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "core-types",
  "criterion",
@@ -3310,7 +3310,7 @@ dependencies = [
 
 [[package]]
 name = "source-xmbc"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "core-types",
  "criterion",
@@ -4456,7 +4456,7 @@ dependencies = [
 
 [[package]]
 name = "win-platform"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "arc-swap",
  "core-types",
