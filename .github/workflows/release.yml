@@ -242,7 +242,7 @@ jobs:
           }
           $range = if ($prevTag) { "$prevTag..HEAD" } else { "HEAD" }
           $commitLines = @(& git log $range --no-merges --pretty=format:"- %s (%h)")
-          if ($LASTEXITCODE -ne 0 -or $commitLines.Count -eq 0 -or [string]::IsNullOrWhiteSpace(($commitLines -join "")) {
+          if ($LASTEXITCODE -ne 0 -or $commitLines.Count -eq 0 -or [string]::IsNullOrWhiteSpace(($commitLines -join ""))) {
             $commitLines = @("- 版本维护与重新构建")
           }
 
