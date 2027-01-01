@@ -113,6 +113,11 @@ Write-Host "Signing log: $SignLogPath"
 
 # 1. Build the frontend explicitly, then let Tauri build the release exe + NSIS bundle in one
 #    invocation with signCommand injected through a temporary merged config file.
+# Prefer PowerShell 7 (pwsh) for child signing/verification scripts when available: on CI the
+# parent step runs under pwsh, and launching Windows PowerShell 5.1 from it inherits a PS 7
+# PSModulePath that breaks autoloading of Microsoft.PowerShell.Security cmdlets.
+$pwshCommand = Get-Command pwsh -ErrorAction SilentlyContinue
+$signShell = if ($pwshCommand) { "pwsh" } else { "powershell" }
 $signConfigPath = Join-Path $env:TEMP "macrobridge-tauri-sign-config.json"
 $signConfig = [ordered]@{
     build = [ordered]@{
@@ -121,7 +126,7 @@ $signConfig = [ordered]@{
     bundle = [ordered]@{
         windows = [ordered]@{
             signCommand = [ordered]@{
-                cmd = "powershell"
+                cmd = $signShell
                 args = @(
                     "-NoProfile",
                     "-ExecutionPolicy",
@@ -216,7 +221,7 @@ if (-not $restoredAscii.Contains("__TAURI_BUNDLE_TYPE_VAR_UNK")) {
     Fail-Build "Restored release exe does not contain __TAURI_BUNDLE_TYPE_VAR_UNK; unexpected state." 4
 }
 Write-Host "Signing restored UNK release exe ..."
-& powershell -NoProfile -ExecutionPolicy Bypass -File $signScript -FilePath $exePath -LogPath $SignLogPath
+& $signShell -NoProfile -ExecutionPolicy Bypass -File $signScript -FilePath $exePath -LogPath $SignLogPath
 if ($LASTEXITCODE -ne 0) {
     Fail-Build "Signing restored release exe failed with exit code $LASTEXITCODE." 3
 }
@@ -243,7 +248,7 @@ foreach ($path in @($exePath, $setupPath)) {
 
 # 6. Run the post-delivery verification script (checks release exe, installer, and the
 #    installed copy if present). Propagate its non-zero exit code.
-& powershell -NoProfile -ExecutionPolicy Bypass -File $verifyScript
+& $signShell -NoProfile -ExecutionPolicy Bypass -File $verifyScript
 $verifyExit = $LASTEXITCODE
 if ($verifyExit -ne 0) {
     Write-Host "[ERROR] verify-release-artifacts.ps1 reported failures (exit $verifyExit). See PASS/FAIL lines above." -ForegroundColor Red
