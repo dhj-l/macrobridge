@@ -128,6 +128,8 @@ jobs:
           }
           "new_tag=$($newTag.ToString().ToLowerInvariant())" >> $env:GITHUB_OUTPUT
           "release_exists=$($releaseExists.ToString().ToLowerInvariant())" >> $env:GITHUB_OUTPUT
+          # gh release view 探测“Release 不存在”会留下 LASTEXITCODE=1，避免 pwsh 包装器误判步骤失败。
+          $global:LASTEXITCODE = 0
 
       - name: 提交版本号变更并推送 main 与 tag
         if: steps.prep.outputs.new_tag == 'true'
